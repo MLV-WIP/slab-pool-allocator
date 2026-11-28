@@ -87,6 +87,23 @@ namespace spallocator
     // Written at user_ptr − 6; validated (then cleared) on deallocate.
     inline constexpr std::uint8_t kAllocMagic = 0xA7;
 
+    // Compact 8-byte header encoding for align=4/8 size-class allocations
+    // (all live in slabs16; header_size stays 8 bytes with zero footprint growth):
+    //   user - 8 .. -7 : uint16_t block_generation
+    //   user - 6       : uint8_t  kAllocMagic (0xA7)
+    //   user - 5       : uint8_t  kCompactHeader8Flag | class_index (0x80..0x8F)
+    //   user - 4 .. -1 : uint32_t (block_index << 12) | slot_index
+    // Large align=4/8 allocations (SlabProxy) or custom builds exceeding the
+    // 20-bit block_index / 12-bit slot_index widths fall back transparently to
+    // the standard unhinted 8-byte header (header_size = 8, uint32_t alloc_size).
+    inline constexpr std::uint8_t kCompactHeader8Mask = 0xF0u;
+    inline constexpr std::uint8_t kCompactHeader8Flag = 0x80u;
+    inline constexpr unsigned kCompactHeader8SlotBits = 12u;
+    inline constexpr std::uint32_t kCompactHeader8SlotMask =
+        (1u << kCompactHeader8SlotBits) - 1u;
+    inline constexpr std::uint32_t kCompactHeader8MaxBlocks =
+        1u << (32u - kCompactHeader8SlotBits);
+
     inline constexpr std::size_t kLadder16[] = {
         16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
     inline constexpr std::size_t kLadder32[] = {
@@ -96,6 +113,8 @@ namespace spallocator
 
     inline constexpr std::size_t kLadder16Count =
         sizeof(kLadder16) / sizeof(kLadder16[0]);
+    static_assert(kLadder16Count <= 16,
+                  "Compact 8-byte header encodes slabs16 class_index in 4 bits");
     inline constexpr std::size_t kLadder32Count =
         sizeof(kLadder32) / sizeof(kLadder32[0]);
     inline constexpr std::size_t kLadder64Count =
@@ -394,23 +413,48 @@ namespace spallocator
             throw std::invalid_argument("Unsupported alignment requested");
         }
 
-        // Store footprint metadata in a header immediately before the user
-        // pointer.
-        // header_size = max(8, alignment). For align 4/8 this stays 8 (alignment class 16);
-        // for 16/32/64 it equals the request align so free can recover the class.
-        // Layout (from user pointer backward, every field naturally aligned):
-        // uint32 alloc_size at −4…−1, uint8 header_size at −5, uint8 magic at
-        // −6. When header_size ≥ 16, also uint16 block_generation at −8…−7,
-        // uint16 reserved at −10…−9, uint16 slot_index at −12…−11, and uint32
-        // block_index at −16…−13 (O(1) indexed routing hints). Deallocate
-        // validates magic/size then recovers the slot base and re-selects the
-        // slab via (alloc_size, alignment-class-from-header_size).
+        // Store footprint / routing metadata in a header immediately before
+        // the user pointer.
+        // header_size = max(8, alignment). For align 4/8 this stays 8
+        // (alignment class 16); for 16/32/64 it equals the request align.
+        //
+        // Standard layout (header_size = 16/32/64, or fallback 8 for SlabProxy):
+        //   user − 4 … −1 : uint32_t alloc_size
+        //   user − 5      : uint8_t  header_size (8, 16, 32, or 64)
+        //   user − 6      : uint8_t  magic (kAllocMagic)
+        //   (when header_size ≥ 16)
+        //   user − 8 … −7 : uint16_t block_generation
+        //   user −10 … −9 : uint16_t reserved (0)
+        //   user −12 …−11 : uint16_t slot_index
+        //   user −16 …−13 : uint32_t block_index
+        //
+        // Compact 8-byte layout (align 4/8 size-class slabs16 allocations):
+        //   user − 4 … −1 : uint32_t (block_index << 12) | slot_index
+        //   user − 5      : uint8_t  kCompactHeader8Flag | class_index (0x80..0x8F)
+        //   user − 6      : uint8_t  magic (kAllocMagic)
+        //   user − 8 … −7 : uint16_t block_generation
         std::size_t header_size = 8 < alignment ? alignment : 8;
         std::size_t alloc_size = item_size + header_size;
         alloc.size = alloc_size;
 
         const std::size_t alignment_class = nativeAlignmentClass(alignment);
-        ISlab* slab = resolveSlab(alloc_size, alignment_class);
+        const std::size_t class_index = selectClassIndex(alloc_size, alignment_class);
+        ISlab* slab = &large_slab;
+        if (class_index != kSlabIndexNpos)
+        {
+            if (alignment_class <= kSlabNativeAlignment)
+            {
+                slab = slabs16[class_index].get();
+            }
+            else if (alignment_class == 32)
+            {
+                slab = slabs32[class_index].get();
+            }
+            else
+            {
+                slab = slabs64[class_index].get();
+            }
+        }
         debug_println("Allocated {} bytes, alignment_class={}, slab={}",
                       alloc_size, alignment_class,
                       (slab == &large_slab) ? "large_slab" : "size_class");
@@ -432,20 +476,19 @@ namespace spallocator
         ASAN_UNPOISON_MEMORY_REGION(alloc.ptr, header_size);
 #endif
 
-        uint32_t* size_ptr = reinterpret_cast<uint32_t*>(alloc.ptr + header_size - 4);
-        *size_ptr = uint32_t(alloc_size & 0xffffffff);
-
-        uint8_t* header_size_ptr = reinterpret_cast<uint8_t*>(alloc.ptr + header_size - 5);
-        *header_size_ptr = uint8_t(header_size & 0xff);
-
-        uint8_t* magic_ptr = reinterpret_cast<uint8_t*>(alloc.ptr + header_size - 6);
-        *magic_ptr = kAllocMagic;
-
-        // Routing hints (header_size ≥ 16 only). 8-byte headers have no pad.
-        // Slab populates valid (block_index, slot_index, block_generation);
-        // SlabProxy populates (kInvalidBlockIndex, 0, 0), so no branch is needed.
         if (header_size >= 16)
         {
+            uint32_t* size_ptr = reinterpret_cast<uint32_t*>(alloc.ptr + header_size - 4);
+            *size_ptr = uint32_t(alloc_size & 0xffffffff);
+
+            uint8_t* header_size_ptr = reinterpret_cast<uint8_t*>(alloc.ptr + header_size - 5);
+            *header_size_ptr = uint8_t(header_size & 0xff);
+
+            uint8_t* magic_ptr = reinterpret_cast<uint8_t*>(alloc.ptr + header_size - 6);
+            *magic_ptr = kAllocMagic;
+
+            // Slab populates valid (block_index, slot_index, block_generation);
+            // SlabProxy populates (kInvalidBlockIndex, 0, 0), so no branch is needed.
             auto* gen_ptr = reinterpret_cast<std::uint16_t*>(alloc.ptr + header_size - 8);
             auto* reserved_ptr = reinterpret_cast<std::uint16_t*>(alloc.ptr + header_size - 10);
             auto* slot_idx_ptr = reinterpret_cast<std::uint16_t*>(alloc.ptr + header_size - 12);
@@ -454,6 +497,41 @@ namespace spallocator
             *gen_ptr = item.block_generation;
             *slot_idx_ptr = item.slot_index;
             *block_idx_ptr = item.block_index;
+        }
+        else if (class_index != kSlabIndexNpos &&
+                 item.block_index < kCompactHeader8MaxBlocks &&
+                 item.slot_index <= kCompactHeader8SlotMask &&
+                 item.block_generation != 0)
+        {
+            // Compact 8-byte O(1) routed header for slabs16 (align 4/8).
+            auto* packed_ptr = reinterpret_cast<std::uint32_t*>(alloc.ptr + 4);
+            *packed_ptr = (item.block_index << kCompactHeader8SlotBits) |
+                          static_cast<std::uint32_t>(item.slot_index);
+
+            auto* tag_ptr = reinterpret_cast<std::uint8_t*>(alloc.ptr + 3);
+            *tag_ptr = static_cast<std::uint8_t>(kCompactHeader8Flag | class_index);
+
+            auto* magic_ptr = reinterpret_cast<std::uint8_t*>(alloc.ptr + 2);
+            *magic_ptr = kAllocMagic;
+
+            auto* gen_ptr = reinterpret_cast<std::uint16_t*>(alloc.ptr);
+            *gen_ptr = item.block_generation;
+        }
+        else
+        {
+            // Fallback unhinted 8-byte header (SlabProxy large align=4/8 or
+            // extreme custom builds exceeding compact bit widths).
+            auto* size_ptr = reinterpret_cast<std::uint32_t*>(alloc.ptr + 4);
+            *size_ptr = static_cast<std::uint32_t>(alloc_size & 0xffffffffu);
+
+            auto* header_size_ptr = reinterpret_cast<std::uint8_t*>(alloc.ptr + 3);
+            *header_size_ptr = 8;
+
+            auto* magic_ptr = reinterpret_cast<std::uint8_t*>(alloc.ptr + 2);
+            *magic_ptr = kAllocMagic;
+
+            auto* pad_ptr = reinterpret_cast<std::uint16_t*>(alloc.ptr);
+            *pad_ptr = 0;
         }
 
         control_->note_alloc();
@@ -491,121 +569,180 @@ namespace spallocator
 #endif
 
             // Validate header before trusting it to choose a slab (P9).
-            uint8_t header_size = *reinterpret_cast<uint8_t*>(item - 5);
-            if (header_size != 8 && header_size != 16 &&
-                header_size != 32 && header_size != 64)
-            {
-                debug_println("Invalid allocation header_size {} at ptr={}",
-                              header_size, static_cast<void*>(item));
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(item - kHeaderPeek, kHeaderPeek);
-                }
-#endif
-                note_free_fail();
-                return false;
-            }
+            const uint8_t header_tag = *reinterpret_cast<uint8_t*>(item - 5);
+            const bool is_compact8 =
+                (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
 
-#if defined(SPALLOCATOR_HAS_ASAN)
-            if (header_size > kHeaderPeek)
-            {
-                ASAN_UNPOISON_MEMORY_REGION(item - header_size,
-                                            header_size - kHeaderPeek);
-            }
-#endif
-
-            uint8_t magic = *reinterpret_cast<uint8_t*>(item - 6);
-            if (magic != kAllocMagic)
-            {
-                debug_println(
-                    "Invalid allocation magic {:#x} at ptr={} "
-                    "(not a live pool pointer, or double free)",
-                    magic, static_cast<void*>(item));
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
-                }
-#endif
-                note_free_fail();
-                return false;
-            }
-
-            uint32_t alloc_size_u32 = *reinterpret_cast<uint32_t*>(item - 4);
-            std::size_t alloc_size = alloc_size_u32;
-            if (alloc_size < header_size ||
-                alloc_size > kMaxAllocationBytes + kMaxAlignment)
-            {
-                debug_println(
-                    "Invalid allocation size {} in header at ptr={} (header_size={})",
-                    alloc_size, static_cast<void*>(item), header_size);
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
-                }
-#endif
-                note_free_fail();
-                return false;
-            }
-
-            std::byte* original_ptr = item - header_size;
-
-            // header_size 8 or 16 → alignment class 16; 32 → 32; 64 → 64.
-            const std::size_t alignment_class = (header_size <= kSlabNativeAlignment)
-                ? kSlabNativeAlignment
-                : static_cast<std::size_t>(header_size);
-
-            // Fail closed on geometry before freemap / proxy delete: slot bases
-            // are always alignment_class-aligned. Metadata lives only in the
-            // fixed bytes behind the user pointer — do not widen the peek or
-            // scan other addresses to invent ownership.
-            if ((reinterpret_cast<std::uintptr_t>(original_ptr) % alignment_class) !=
-                0)
-            {
-                debug_println(
-                    "Invalid allocation base alignment at ptr={} "
-                    "(header_size={}, alignment_class={})",
-                    static_cast<void*>(item), header_size, alignment_class);
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
-                }
-#endif
-                note_free_fail();
-                return false;
-            }
-
+            std::size_t header_size = kHeaderPeek;
+            std::byte* original_ptr = nullptr;
             std::uint32_t hint_block_index = kInvalidBlockIndex;
             std::uint16_t hint_slot_index = 0;
             std::uint16_t hint_gen = 0;
-            if (header_size >= 16)
-            {
-                hint_gen = *reinterpret_cast<std::uint16_t*>(item - 8);
-                hint_slot_index = *reinterpret_cast<std::uint16_t*>(item - 12);
-                hint_block_index = *reinterpret_cast<std::uint32_t*>(item - 16);
-            }
+            std::uint32_t saved_compact_packed = 0;
+            ISlab* slab = nullptr;
 
-            // Invalidate header before freemap (double-free while free runs).
-            // If slab reject throws, restore below so the live slot stays usable.
-            *reinterpret_cast<uint8_t*>(item - 6) = 0;
-            if (header_size >= 16)
+            if (is_compact8)
             {
+                const std::size_t class_index =
+                    static_cast<std::size_t>(header_tag & 0x0Fu);
+                const uint8_t magic = *reinterpret_cast<uint8_t*>(item - 6);
+                original_ptr = item - kHeaderPeek;
+                if (class_index >= kLadder16Count ||
+                    magic != kAllocMagic ||
+                    (reinterpret_cast<std::uintptr_t>(original_ptr) &
+                     (kSlabNativeAlignment - 1)) != 0) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid compact-8 header at ptr={} (tag={:#x}, magic={:#x})",
+                        static_cast<void*>(item), header_tag, magic);
+#if defined(SPALLOCATOR_HAS_ASAN)
+                    if (header_was_poisoned)
+                    {
+                        ASAN_POISON_MEMORY_REGION(item - kHeaderPeek, kHeaderPeek);
+                    }
+#endif
+                    note_free_fail();
+                    return false;
+                }
+
+                hint_gen = *reinterpret_cast<std::uint16_t*>(item - 8);
+                saved_compact_packed = *reinterpret_cast<std::uint32_t*>(item - 4);
+                hint_block_index = saved_compact_packed >> kCompactHeader8SlotBits;
+                hint_slot_index = static_cast<std::uint16_t>(
+                    saved_compact_packed & kCompactHeader8SlotMask);
+
+                *reinterpret_cast<uint8_t*>(item - 6) = 0;
                 *reinterpret_cast<std::uint16_t*>(item - 8) = 0;
-                *reinterpret_cast<std::uint16_t*>(item - 12) = 0;
-                *reinterpret_cast<std::uint32_t*>(item - 16) = kInvalidBlockIndex;
-            }
+                *reinterpret_cast<std::uint32_t*>(item - 4) = 0;
 
 #if defined(SPALLOCATOR_HAS_ASAN)
-            ASAN_POISON_MEMORY_REGION(original_ptr, header_size);
+                ASAN_POISON_MEMORY_REGION(original_ptr, kHeaderPeek);
+#endif
+                slab = slabs16[class_index].get();
+                debug_println(
+                    "Deallocating compact-8 class {} at ptr={}, hint=({}/{}, gen={})",
+                    class_index, static_cast<void*>(original_ptr),
+                    hint_block_index, hint_slot_index, hint_gen);
+            }
+            else
+            {
+                header_size = header_tag;
+                if (header_size != 8 && header_size != 16 &&
+                    header_size != 32 && header_size != 64) [[unlikely]]
+                {
+                    debug_println("Invalid allocation header_size {} at ptr={}",
+                                  header_size, static_cast<void*>(item));
+#if defined(SPALLOCATOR_HAS_ASAN)
+                    if (header_was_poisoned)
+                    {
+                        ASAN_POISON_MEMORY_REGION(item - kHeaderPeek, kHeaderPeek);
+                    }
+#endif
+                    note_free_fail();
+                    return false;
+                }
+
+#if defined(SPALLOCATOR_HAS_ASAN)
+                if (header_size > kHeaderPeek)
+                {
+                    ASAN_UNPOISON_MEMORY_REGION(item - header_size,
+                                                header_size - kHeaderPeek);
+                }
 #endif
 
-            ISlab* slab = resolveSlab(alloc_size, alignment_class);
-            debug_println("Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
-                          alloc_size, static_cast<void*>(original_ptr), alignment_class,
-                          (slab == &large_slab) ? "large_slab" : "size_class");
+                const uint8_t magic = *reinterpret_cast<uint8_t*>(item - 6);
+                if (magic != kAllocMagic) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid allocation magic {:#x} at ptr={} "
+                        "(not a live pool pointer, or double free)",
+                        magic, static_cast<void*>(item));
+#if defined(SPALLOCATOR_HAS_ASAN)
+                    if (header_was_poisoned)
+                    {
+                        ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
+                    }
+#endif
+                    note_free_fail();
+                    return false;
+                }
+
+                const uint32_t alloc_size_u32 =
+                    *reinterpret_cast<uint32_t*>(item - 4);
+                const std::size_t alloc_size = alloc_size_u32;
+                if (alloc_size < header_size ||
+                    alloc_size > kMaxAllocationBytes + kMaxAlignment) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid allocation size {} in header at ptr={} (header_size={})",
+                        alloc_size, static_cast<void*>(item), header_size);
+#if defined(SPALLOCATOR_HAS_ASAN)
+                    if (header_was_poisoned)
+                    {
+                        ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
+                    }
+#endif
+                    note_free_fail();
+                    return false;
+                }
+
+                original_ptr = item - header_size;
+
+                // header_size 8 or 16 → alignment class 16; 32 → 32; 64 → 64.
+                const std::size_t alignment_class =
+                    (header_size <= kSlabNativeAlignment)
+                    ? kSlabNativeAlignment
+                    : header_size;
+
+                // Fail closed on geometry before freemap / proxy delete: slot bases
+                // are always alignment_class-aligned. Metadata lives only in the
+                // fixed bytes behind the user pointer — do not widen the peek or
+                // scan other addresses to invent ownership.
+                if ((reinterpret_cast<std::uintptr_t>(original_ptr) &
+                     (alignment_class - 1)) != 0) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid allocation base alignment at ptr={} "
+                        "(header_size={}, alignment_class={})",
+                        static_cast<void*>(item), header_size, alignment_class);
+#if defined(SPALLOCATOR_HAS_ASAN)
+                    if (header_was_poisoned)
+                    {
+                        ASAN_POISON_MEMORY_REGION(item - header_size, header_size);
+                    }
+#endif
+                    note_free_fail();
+                    return false;
+                }
+
+                if (header_size >= 16)
+                {
+                    hint_gen = *reinterpret_cast<std::uint16_t*>(item - 8);
+                    hint_slot_index = *reinterpret_cast<std::uint16_t*>(item - 12);
+                    hint_block_index = *reinterpret_cast<std::uint32_t*>(item - 16);
+                }
+
+                // Invalidate header before freemap (double-free while free runs).
+                // If slab reject throws, restore below so the live slot stays usable.
+                *reinterpret_cast<uint8_t*>(item - 6) = 0;
+                if (header_size >= 16)
+                {
+                    *reinterpret_cast<std::uint16_t*>(item - 8) = 0;
+                    *reinterpret_cast<std::uint16_t*>(item - 12) = 0;
+                    *reinterpret_cast<std::uint32_t*>(item - 16) = kInvalidBlockIndex;
+                }
+
+#if defined(SPALLOCATOR_HAS_ASAN)
+                ASAN_POISON_MEMORY_REGION(original_ptr, header_size);
+#endif
+
+                slab = resolveSlab(alloc_size, alignment_class);
+                debug_println(
+                    "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
+                    alloc_size, static_cast<void*>(original_ptr), alignment_class,
+                    (slab == &large_slab) ? "large_slab" : "size_class");
+            }
+
             try
             {
                 slab->deallocateItem(original_ptr,
@@ -619,7 +756,12 @@ namespace spallocator
                 ASAN_UNPOISON_MEMORY_REGION(original_ptr, header_size);
 #endif
                 *reinterpret_cast<uint8_t*>(item - 6) = kAllocMagic;
-                if (header_size >= 16)
+                if (is_compact8)
+                {
+                    *reinterpret_cast<std::uint16_t*>(item - 8) = hint_gen;
+                    *reinterpret_cast<std::uint32_t*>(item - 4) = saved_compact_packed;
+                }
+                else if (header_size >= 16)
                 {
                     *reinterpret_cast<std::uint16_t*>(item - 8) = hint_gen;
                     *reinterpret_cast<std::uint16_t*>(item - 12) = hint_slot_index;

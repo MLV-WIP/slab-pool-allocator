@@ -1374,23 +1374,115 @@ TEST(PoolTest, DeallocateRejectsInconsistentRoutingHint)
 }
 
 
-TEST(PoolTest, Align8FreeWithoutRoutingHints)
+TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
 {
     Pool pool;
-    // Grow across multiple Blocks so O(log m) unhinted lookup is exercised too.
+    // 8-byte request with align=8 has alloc_size=16 -> kLadder16[0] (zero footprint growth).
+    auto* tiny = pool.allocate(8, 8);
+    ASSERT_NE(tiny, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(tiny - 5),
+              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+    EXPECT_NE(*reinterpret_cast<std::uint16_t*>(tiny - 8), 0u);
+    EXPECT_NO_THROW(pool.deallocate(tiny));
+
+    // align=4 also uses compact 8-byte header in slabs16.
+    auto* a4 = pool.allocate(4, 4);
+    ASSERT_NE(a4, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(a4 - 5),
+              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+    EXPECT_NO_THROW(pool.deallocate(a4));
+
+    // Grow across multiple Blocks (16 + 8 = 24 -> kLadder16[1] = 32, 256 slots/Block),
+    // free via compact O(1) hints, trim empty Blocks, then refill and verify bumped gen.
     std::vector<std::byte*> ptrs;
     ptrs.reserve(600);
     for (int i = 0; i < 600; ++i)
     {
         auto* p = pool.allocate(16, 8);
         ASSERT_NE(p, nullptr);
-        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), 8);
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                  static_cast<std::uint8_t>(kCompactHeader8Flag | 1u));
+        const auto packed = *reinterpret_cast<std::uint32_t*>(p - 4);
+        const auto blk_idx = packed >> kCompactHeader8SlotBits;
+        const auto slot_idx = packed & kCompactHeader8SlotMask;
+        EXPECT_LT(blk_idx, kCompactHeader8MaxBlocks);
+        EXPECT_LT(slot_idx, 256u);
+        EXPECT_NE(*reinterpret_cast<std::uint16_t*>(p - 8), 0u);
         ptrs.push_back(p);
     }
     for (auto* p : ptrs)
     {
         EXPECT_NO_THROW(pool.deallocate(p));
     }
+    EXPECT_GT(pool.trim(1), 0u);
+
+    // Refill after trim to verify compact header carries bumped generation cleanly.
+    ptrs.clear();
+    for (int i = 0; i < 600; ++i)
+    {
+        auto* p = pool.allocate(16, 8);
+        ASSERT_NE(p, nullptr);
+        ptrs.push_back(p);
+    }
+    for (auto* p : ptrs)
+    {
+        EXPECT_NO_THROW(pool.deallocate(p));
+    }
+
+    // Large align=8 (> kLadder16 max 4096) falls back cleanly to standard header_size=8.
+    auto* large = pool.allocate(8192, 8);
+    ASSERT_NE(large, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), 8u);
+    EXPECT_NO_THROW(pool.deallocate(large));
+}
+
+
+TEST(PoolTest, Align8CompactDeallocateRejectsForgedHeader)
+{
+    Pool pool;
+    auto* p = pool.allocate(16, 8);
+    ASSERT_NE(p, nullptr);
+
+    const auto good_tag = *reinterpret_cast<std::uint8_t*>(p - 5);
+    const auto good_gen = *reinterpret_cast<std::uint16_t*>(p - 8);
+    const auto good_packed = *reinterpret_cast<std::uint32_t*>(p - 4);
+
+    // Stale generation must fail closed and restore header.
+    *reinterpret_cast<std::uint16_t*>(p - 8) =
+        static_cast<std::uint16_t>(good_gen + 1u);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+    EXPECT_EQ(*reinterpret_cast<std::uint16_t*>(p - 8),
+              static_cast<std::uint16_t>(good_gen + 1u));
+    *reinterpret_cast<std::uint16_t*>(p - 8) = good_gen;
+
+    // Zero generation must fail closed (inconsistent hint).
+    *reinterpret_cast<std::uint16_t*>(p - 8) = 0;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint16_t*>(p - 8) = good_gen;
+
+    // Forged block_index must fail closed.
+    *reinterpret_cast<std::uint32_t*>(p - 4) =
+        good_packed + (42u << kCompactHeader8SlotBits);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint32_t*>(p - 4),
+              good_packed + (42u << kCompactHeader8SlotBits));
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed;
+
+    // Forged slot_index must fail closed.
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed ^ 1u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed;
+
+    // Forged class_index pointing to a different slabs16 rung must fail closed.
+    *reinterpret_cast<std::uint8_t*>(p - 5) =
+        static_cast<std::uint8_t>(kCompactHeader8Flag | 0u);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint8_t*>(p - 5) = good_tag;
+
+    // Valid free succeeds, and immediate double-free fails closed.
+    EXPECT_TRUE(pool.try_deallocate(p));
+    EXPECT_FALSE(pool.try_deallocate(p));
 }
 
 
