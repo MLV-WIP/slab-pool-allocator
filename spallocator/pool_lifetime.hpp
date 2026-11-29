@@ -55,11 +55,11 @@ namespace spallocator
     // Shared side state for Pool lifetime vs handles / deleters.
     // Heap-allocated; outlives Pool when block_refs remain (arena path).
     //
-    // Live-allocation tracking is dispersed into each Slab / SlabProxy (updated
-    // under its own existing lock). PoolControlBlock maintains only a 49-bit
-    // non_empty_slabs_ bitmask (bits 0..47 = size classes, bit 48 = large_slab)
-    // flipped exclusively on 0->1 and 1->0 slab transitions — zero per-op
-    // Pool-global atomics in steady state.
+    // Live-allocation tracking is dispersed into each Slab / SlabProxy (stored
+    // per-Block / per-SlabProxy under its own lock). PoolControlBlock maintains
+    // only a sticky 49-bit active_slabs_ bitmask (bits 0..47 = size classes,
+    // bit 48 = large_slab) latched once per slab on its first allocation — zero
+    // per-op Pool-global atomics and zero 0<->1 transition fences in steady state.
     class PoolControlBlock
     {
     public: // methods
@@ -98,15 +98,13 @@ namespace spallocator
         PoolControlBlock(PoolControlBlock&&) = delete;
         PoolControlBlock& operator=(PoolControlBlock&&) = delete;
 
-        // If heap-owned, alive, and both handle_refs_ and non_empty_slabs_ are
-        // zero: claim death and return Pool*.
-        Pool* try_retire() noexcept;
-
     private: // data members
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> handle_refs_{0};
         std::atomic<std::uint64_t> non_empty_slabs_{0};
+        std::atomic<std::uint64_t> retire_epoch_{0};
         std::atomic<bool> alive_{false};
+        std::atomic<bool> retiring_{false};
         bool heap_owned_{false};
         Pool* pool_{nullptr};
     };
@@ -276,40 +274,6 @@ namespace spallocator
     {
         alive_.store(false, std::memory_order_release);
         pool_ = nullptr;
-    }
-
-
-    inline Pool* PoolControlBlock::try_retire() noexcept
-    {
-        if (!heap_owned_)
-        {
-            return nullptr;
-        }
-        if (handle_refs_.load(std::memory_order_seq_cst) != 0 ||
-            non_empty_slabs_.load(std::memory_order_seq_cst) != 0)
-        {
-            return nullptr;
-        }
-
-        bool expected = true;
-        if (!alive_.compare_exchange_strong(
-                expected, false,
-                std::memory_order_seq_cst, std::memory_order_acquire))
-        {
-            return nullptr;
-        }
-
-        // Lost a race with a new handle or alloc — undo and abort retire.
-        if (handle_refs_.load(std::memory_order_seq_cst) != 0 ||
-            non_empty_slabs_.load(std::memory_order_seq_cst) != 0)
-        {
-            alive_.store(true, std::memory_order_release);
-            return nullptr;
-        }
-
-        Pool* doomed = pool_;
-        pool_ = nullptr;
-        return doomed;
     }
 
 

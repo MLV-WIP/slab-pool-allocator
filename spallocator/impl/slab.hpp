@@ -34,6 +34,8 @@
 #define SPALLOCATOR_IMPL_SLAB_HPP_
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -45,12 +47,20 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "impl/block.hpp"
 #include "impl/helper.hpp"
 #include "impl/islab.hpp"
 #include "impl/slab_mutex.hpp"
+
+// Toggle for Stage B2-split sub-variant benchmarking:
+//   1 = B2-split-affinity (1-lock fast path via thread-local preferred Block hint)
+//   0 = B2-split-basic    (2-step slab_lock -> block.lock on every allocateItem)
+#ifndef SPALLOCATOR_SPLIT_TLS_AFFINITY
+#  define SPALLOCATOR_SPLIT_TLS_AFFINITY 1
+#endif
 
 
 namespace spallocator
@@ -80,13 +90,34 @@ namespace spallocator
         {
             throw std::invalid_argument(msg);
         }
+
+        // Direct-mapped thread-local Block affinity cache shared across all Slab
+        // instances on this thread. `slab` is compared for pointer identity only
+        // and never dereferenced, so no cleanup or epoch synchronization is needed
+        // on ~Slab() or thread exit; every hint is validated against block_capacity_
+        // and LockedBlock::block.isLive()/hasFree() under the Block's own lock.
+        struct ThreadBlockHint
+        {
+            const void* slab{nullptr};
+            std::uint32_t block_index{0};
+        };
+
+        inline constexpr std::size_t kThreadBlockHintSlots = 64;
+
+        inline ThreadBlockHint& threadBlockHintSlot(const void* slab) noexcept
+        {
+            static thread_local std::array<ThreadBlockHint, kThreadBlockHintSlots> table{};
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(slab);
+            const std::size_t slot = ((addr >> 6) ^ (addr >> 12)) & (kThreadBlockHintSlots - 1);
+            return table[slot];
+        }
     } // namespace detail
 
 
     // Runtime-sized bit vector over uint64_t words. Used for per-Slab Block
-    // availability and empty-live tracking so empty size classes do not embed
-    // bitset<max_blocks> (~128 KiB for 4 KiB Blocks). Word ops are load/mask/
-    // store; find_next_set scans 64 blocks per word with std::countr_zero.
+    // availability tracking so empty size classes do not embed bitset<max_blocks>
+    // (~128 KiB for 4 KiB Blocks). Word ops are load/mask/store; find_next_set
+    // scans 64 blocks per word with std::countr_zero.
     class DynBitset
     {
     public:
@@ -129,6 +160,17 @@ namespace spallocator
 
     // Compound key: every slot is Alignment-aligned because each Block uses
     // align_val_t{Alignment} and ElemSize is a multiple of Alignment.
+    //
+    // Concurrency architecture (Stage B2-split):
+    //   - Pointer-stable geometric Block directory (`segments_`): once allocated,
+    //     a LockedBlock never moves until ~Slab(), allowing lock-free O(1)
+    //     blockAt(idx) lookup after an acquire load of block_capacity_.
+    //   - Strict lock hierarchy:
+    //       Level 1: slab_lock        (directory growth, availability map, trim, address_index)
+    //       Level 2: LockedBlock.lock (Block freemap, live_count_, buffer_, alloc_cursor_slot;
+    //                                  when locking two Blocks in trim relocation, lower idx first)
+    //   - Steady-state allocateItem (via TLS hint) and hinted deallocateItem touch
+    //     ONLY the target Block's lock (zero slab_lock and zero Pool-global atomics).
     template<std::size_t ElemSize,
              std::size_t Alignment = 16,
              mlvlib::BasicLockable Lock = DefaultSlabLock>
@@ -149,10 +191,10 @@ namespace spallocator
         constexpr std::size_t getElemSize() const noexcept { return ElemSize; }
         constexpr std::size_t getAlignment() const noexcept { return Alignment; }
         constexpr std::size_t getAllocSize() const noexcept { return block_bytes; }
-        std::size_t getAllocatedMemory() const override { return live_block_count_ * block_bytes; }
-        std::size_t getAvailabilityMapBytes() const noexcept { return block_available_map_.bytes(); }
-        std::size_t getBlockCount() const noexcept { return live_block_count_; }
-        std::size_t getBlockCapacity() const noexcept { return blocks_.size(); }
+        std::size_t getAllocatedMemory() const override { return getBlockCount() * block_bytes; }
+        std::size_t getAvailabilityMapBytes() const noexcept;
+        std::size_t getBlockCount() const noexcept { return live_block_count_.load(std::memory_order_relaxed); }
+        std::size_t getBlockCapacity() const noexcept { return block_capacity_.load(std::memory_order_acquire); }
         std::uint64_t liveAllocationCount() const override;
 
         bool isThreadSafe() const noexcept override { return lock_traits::is_thread_safe; }
@@ -176,6 +218,22 @@ namespace spallocator
         ~Slab() override;
 
     private: // types
+        // Per-Block wrapper adding a per-Block lock and local next-fit cursor.
+        // For thread-safe locks, align to 64 B so adjacent Blocks never false-share
+        // a cache line; for NullLock, keep tight alignment for ST spatial locality.
+        struct alignas(lock_traits::is_thread_safe ? 64 : alignof(block_type)) LockedBlock
+        {
+            block_type block{};
+            std::uint16_t alloc_cursor_slot{0};
+
+            // True while block_available_map_[idx] == 0 for a live, previously-full
+            // Block (guarded by lb.lock; reconciled under slab_lock -> lb.lock once
+            // free slots reach kReuseThreshold).
+            bool unlisted_full{false};
+
+            MLVLIB_NO_UNIQUE_ADDRESS mutable Lock lock{};
+        };
+
         struct BlockAddrEntry
         {
             std::byte* base{nullptr};
@@ -188,23 +246,12 @@ namespace spallocator
 
             RawBufferGuard() noexcept = default;
             explicit RawBufferGuard(std::byte* p) noexcept : ptr(p) {}
-            ~RawBufferGuard() noexcept
-            {
-                if (ptr != nullptr)
-                {
-                    block_type::freeRawBuffer(ptr);
-                }
-            }
+            ~RawBufferGuard() noexcept;
 
             RawBufferGuard(const RawBufferGuard&) = delete;
             RawBufferGuard& operator=(const RawBufferGuard&) = delete;
 
-            std::byte* release() noexcept
-            {
-                std::byte* p = ptr;
-                ptr = nullptr;
-                return p;
-            }
+            std::byte* release() noexcept;
         };
 
     private: // methods
@@ -213,30 +260,48 @@ namespace spallocator
         Slab(Slab&&) = delete;
         Slab& operator=(Slab&&) = delete;
 
-        // Try to allocate one slot from an existing live Block. Caller holds slab_lock.
-        // Returns AllocateItemResult{} (ptr == nullptr) when no live Block has a free slot.
-        // Returning the 16-byte struct directly avoids both an out-parameter and
-        // std::optional's 24-byte stack-return (sret) ABI on x86-64.
-        SPALLOCATOR_ALWAYS_INLINE AllocateItemResult tryAllocateFromExistingLocked() noexcept;
+        // Geometric 2-level directory helpers: segment s holds (8 << s) LockedBlocks.
+        static constexpr std::size_t segmentSize(std::size_t seg) noexcept { return kFirstSegmentSize << seg; }
+        static constexpr std::size_t segmentIndex(std::size_t idx) noexcept;
+        static constexpr std::size_t segmentOffset(std::size_t idx, std::size_t seg) noexcept;
 
-        // Cold block-availability word scan (called when alloc_cursor_block_ is full).
+        // O(1) lock-free lookup. Caller must have observed idx < block_capacity_.load(acquire)
+        // or hold slab_lock.
+        SPALLOCATOR_ALWAYS_INLINE LockedBlock& blockAt(std::size_t idx) noexcept;
+        SPALLOCATOR_ALWAYS_INLINE const LockedBlock& blockAt(std::size_t idx) const noexcept;
+
+        // Ensure segment `seg` is allocated. Caller must hold slab_lock.
+        void ensureSegmentLocked(std::size_t seg);
+
+        // Try to allocate one slot directly from `block_index` using ONLY lb.lock.
+        // Updates PoolControlBlock bit on 0->1 and syncs availability on non-full->full.
+        SPALLOCATOR_ALWAYS_INLINE AllocateItemResult tryAllocateFromBlock(std::size_t block_index) noexcept;
+
+        // Reconcile block_available_map_[block_index] with lb.block.hasFree()
+        // under strict slab_lock -> lb.lock ordering.
+        SPALLOCATOR_COLD_NOINLINE void syncBlockAvailability(std::size_t block_index) noexcept;
+
+        // Latch this Slab's bit in PoolControlBlock::non_empty_slabs_ once on
+        // the very first allocation into this Slab (never runs again in steady state).
+        SPALLOCATOR_COLD_NOINLINE void publishSlabActive() noexcept;
+
+        // Called while holding lb.lock when a Block reaches 0 live slots on a
+        // heap-owned Pool: checks whether handle_refs == 0 (orphaned Pool) and
+        // pins handle_refs before lb.lock unlocks so Pool::try_deallocate can
+        // probe retirement safely via release_handle_ref().
+        SPALLOCATOR_COLD_NOINLINE bool pinIfOrphanedHeapPoolLocked() const noexcept;
+
+        // Cold block-availability word scan. Caller holds slab_lock.
         SPALLOCATOR_COLD_NOINLINE std::size_t
         findAvailableBlockLocked(std::size_t start, std::size_t nblocks) const noexcept;
 
-        // Cold growth path: allocates backing buffer outside slab_lock, publishes
-        // (or reuses a concurrently grown Block), and allocates one slot.
+        // Cold miss / growth path: picks another available Block or allocates a new
+        // backing buffer outside all locks, publishes it, and allocates one slot.
         SPALLOCATOR_COLD_NOINLINE AllocateItemResult allocateSlow();
 
-        // Unhinted free path (align-8 Pool frees and direct unhinted Slab calls).
-        // Split out with NOINLINE (not COLD) so the hinted O(1) fast path in
-        // deallocateItem() stays compact while unhinted free still gets full -O3.
-        // Caller must hold slab_lock. Returns true iff 1->0 pinned handle_refs.
-        SPALLOCATOR_NOINLINE bool deallocateUnhintedLocked(std::byte* item);
-
-        // Decrement per-slab live counter and clear PoolControlBlock's non-empty
-        // bit on 1->0 while holding slab_lock. Returns true iff a heap-owned Pool
-        // was pinned via handle_refs (caller releases after guard unlocks).
-        SPALLOCATOR_ALWAYS_INLINE bool noteFreeLocked() noexcept;
+        // Unhinted free path (direct unhinted Slab calls or fallback).
+        // Acquires slab_lock -> lb.lock.
+        SPALLOCATOR_NOINLINE bool deallocateUnhinted(std::byte* item);
 
         // Lookup owning Block index via address_index_, lazily sorting if needed.
         // Caller must hold slab_lock.
@@ -246,12 +311,14 @@ namespace spallocator
         std::optional<std::size_t> binarySearchAddressIndex(std::byte* slot_base) const noexcept;
 
         // Publish a pre-allocated buffer into a trimmed Block (O(1)) or append
-        // a new Block. Caller must hold slab_lock.
-        std::size_t publishBlockBuffer(RawBufferGuard& raw_buf);
+        // a new Block. Caller must hold slab_lock. If allocate_first_slot is true,
+        // allocates slot 0 atomically under lb.lock and returns it alongside the
+        // published Block index.
+        std::pair<std::size_t, AllocateItemResult>
+        publishBlockBuffer(RawBufferGuard& raw_buf, bool allocate_first_slot);
 
         // Append a (base, block_index) pair to address_index_ in O(1), marking
-        // address_index_sorted_ false if out of ascending order (sorted lazily
-        // only if an unhinted free / lookup actually runs). Caller must have
+        // address_index_sorted_ false if out of ascending order. Caller must have
         // reserved capacity so append cannot throw.
         void appendAddressEntryNoThrow(std::byte* base, std::uint32_t block_index) noexcept;
 
@@ -259,52 +326,58 @@ namespace spallocator
         static constexpr std::size_t block_bytes{block_type::block_bytes};
         static constexpr std::size_t slots_per_block{block_type::slots_per_block};
         static constexpr std::size_t max_blocks{kMaxClassBytes / block_bytes};
+        // Minimum free slots before a previously-full (unlisted) Block re-enters
+        // block_available_map_. Prevents (N-1)<->N edge thrashing on slab_lock
+        // under random-index eviction while capping extra headroom at <= 25% (<= 32 slots).
+        static constexpr std::size_t kReuseThreshold{
+            !lock_traits::is_thread_safe
+                ? 1
+                : ((slots_per_block / 4 > 32)
+                       ? 32
+                       : ((slots_per_block / 4 > 0) ? (slots_per_block / 4) : 1))};
+        static constexpr std::size_t kFirstSegmentShift{3}; // segment 0 holds 8 Blocks
+        static constexpr std::size_t kFirstSegmentSize{std::size_t{1} << kFirstSegmentShift};
+        static constexpr std::size_t kMaxSegments{18};      // up to 2,097,144 Blocks
+        static constexpr std::size_t kMaxDirectoryBlocks{
+            kFirstSegmentSize * ((std::size_t{1} << kMaxSegments) - 1)};
         static_assert(max_blocks >= 1,
             "kMaxClassBytes must allow at least one Block of this ElemSize");
         static_assert(max_blocks <= std::numeric_limits<std::uint32_t>::max(),
             "max_blocks must fit in uint32_t block_index routing hint");
+        static_assert(max_blocks <= kMaxDirectoryBlocks,
+            "kMaxSegments too small for max_blocks");
 
-        // Hot-first layout: alloc & hinted-free fields sit in the first two
-        // 64-byte cache lines (vptr + blocks_ + block_available_map_ + cursors
-        // + slab_lock), keeping cold growth/trim/unhinted-lookup metadata separate.
+        // Read-mostly hot directory (written only on growth/trim; read on every
+        // fast-path alloc and hinted free without taking slab_lock).
+        std::atomic<std::size_t> block_capacity_{0};
+        std::array<std::atomic<LockedBlock*>, kMaxSegments> segments_{};
 
-        // Index-stable collection of Blocks. Trimmed Blocks keep buffer_ == nullptr
-        // and are recycled via trimmed_blocks_ without shifting indices.
-        std::vector<block_type> blocks_;
-
-        // Bit i == 1 iff blocks_[i].hasFree() (live buffer and >= 1 free slot).
-        DynBitset block_available_map_;
-
-        // Next-fit cursors for allocateItem (indices into blocks_ / freemap).
+        // Next-fit / round-robin Block cursor (used directly on NullLock fast path
+        // and as round-robin start index under slab_lock on thread-safe misses).
         std::size_t alloc_cursor_block_{0};
-        std::size_t alloc_cursor_slot_{0};
 
-        // Per-slab live allocation count, protected by slab_lock (non-atomic).
-        std::uint64_t live_allocs_{0};
+        // Placed between 8-byte-aligned fields so [[no_unique_address]] collapses
+        // NullLock to 0 bytes in NDEBUG while keeping sizeof(NullLock) < sizeof(SpinLock).
+        MLVLIB_NO_UNIQUE_ADDRESS mutable Lock slab_lock{};
 
-        // Placed right after 8-byte aligned hot fields so [[no_unique_address]]
-        // collapses empty Lock types (NullLock in release) to 0 bytes while keeping
-        // SpinLock/std::mutex inside cache line 1 alongside the cursors.
-        MLVLIB_NO_UNIQUE_ADDRESS mutable Lock slab_lock;
-
-        // Cold metadata (touched on growth, trim, stats, or unhinted free only).
-        std::size_t live_block_count_{0};
+        // Slab-lock-protected metadata (cold in steady state; touched only on
+        // Block full<->available edges, growth, trim, stats, or unhinted free).
+        DynBitset block_available_map_;
+        std::atomic<std::size_t> live_block_count_{0};
 
         // Sorted contiguous (base, block_index) array used ONLY for hint-less frees
-        // (align-8 Pool frees and direct unhinted Slab::deallocateItem) and
-        // findBlockForSlot(). Replaces std::map to eliminate RB-tree pointer chasing
-        // and per-node heap allocations.
+        // and findBlockForSlot().
         std::vector<BlockAddrEntry> address_index_;
 
         // LIFO stack of trimmed Block indices (buffer_ == nullptr) for O(1) refill.
         std::vector<std::uint32_t> trimmed_blocks_;
 
-        // Non-owning hook into PoolControlBlock's 49-bit non_empty_slabs mask.
-        // Touched ONLY on 0->1 and 1->0 transitions of live_allocs_.
+        // Non-owning hook into PoolControlBlock's sticky active-slab mask.
+        // Bit is latched once on the very first allocation (`slab_published_`);
+        // steady-state 0 <-> 1 transitions do zero atomics on stack Pools.
         SlabLifetimeHook lifetime_{};
-
+        std::atomic<bool> slab_published_{false};
         std::uint16_t next_block_generation_{1};
-
         bool address_index_sorted_{true};
     };
 
@@ -447,38 +520,142 @@ namespace spallocator
 
 
     // ---------------------------------------------------------------------------
+    // Slab::RawBufferGuard
+    // ---------------------------------------------------------------------------
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline Slab<ElemSize, Alignment, Lock>::RawBufferGuard::~RawBufferGuard() noexcept
+    {
+        if (ptr != nullptr)
+        {
+            block_type::freeRawBuffer(ptr);
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::byte* Slab<ElemSize, Alignment, Lock>::RawBufferGuard::release() noexcept
+    {
+        std::byte* p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+
+
+    // ---------------------------------------------------------------------------
     // Slab
     // ---------------------------------------------------------------------------
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    constexpr std::size_t
+    Slab<ElemSize, Alignment, Lock>::segmentIndex(std::size_t idx) noexcept
+    {
+        return static_cast<std::size_t>(std::bit_width(idx + kFirstSegmentSize))
+            - (kFirstSegmentShift + 1);
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    constexpr std::size_t
+    Slab<ElemSize, Alignment, Lock>::segmentOffset(std::size_t idx, std::size_t seg) noexcept
+    {
+        return (idx + kFirstSegmentSize) - (kFirstSegmentSize << seg);
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<ElemSize, Alignment, Lock>::LockedBlock&
+    Slab<ElemSize, Alignment, Lock>::blockAt(std::size_t idx) noexcept
+    {
+        const std::size_t seg = segmentIndex(idx);
+        const std::size_t off = segmentOffset(idx, seg);
+        return segments_[seg].load(std::memory_order_relaxed)[off];
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline const typename Slab<ElemSize, Alignment, Lock>::LockedBlock&
+    Slab<ElemSize, Alignment, Lock>::blockAt(std::size_t idx) const noexcept
+    {
+        const std::size_t seg = segmentIndex(idx);
+        const std::size_t off = segmentOffset(idx, seg);
+        return segments_[seg].load(std::memory_order_relaxed)[off];
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<ElemSize, Alignment, Lock>::ensureSegmentLocked(std::size_t seg)
+    {
+        mlvlib::assert_lock_held(slab_lock);
+        if (segments_[seg].load(std::memory_order_relaxed) == nullptr)
+        {
+            LockedBlock* seg_ptr = new LockedBlock[segmentSize(seg)];
+            segments_[seg].store(seg_ptr, std::memory_order_release);
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::getAvailabilityMapBytes() const noexcept
+    {
+        typename lock_traits::guard_type guard(slab_lock);
+        return block_available_map_.bytes();
+    }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::uint64_t Slab<ElemSize, Alignment, Lock>::liveAllocationCount() const
     {
         typename lock_traits::guard_type guard(slab_lock);
-        return live_allocs_;
+        const std::size_t cap = block_capacity_.load(std::memory_order_relaxed);
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < cap; ++i)
+        {
+            const LockedBlock& lb = blockAt(i);
+            typename lock_traits::guard_type blk_guard(lb.lock);
+            total += lb.block.liveCount();
+        }
+        return total;
     }
 
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<ElemSize, Alignment, Lock>::publishSlabActive() noexcept
+    {
+        if (lifetime_.non_empty_mask)
+        {
+            lifetime_.non_empty_mask->fetch_or(lifetime_.bit, std::memory_order_release);
+        }
+        slab_published_.store(true, std::memory_order_relaxed);
+    }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline bool Slab<ElemSize, Alignment, Lock>::noteFreeLocked() noexcept
+    inline bool Slab<ElemSize, Alignment, Lock>::pinIfOrphanedHeapPoolLocked() const noexcept
     {
-        if (--live_allocs_ == 0 && lifetime_.non_empty_mask) [[unlikely]]
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (lifetime_.handle_refs->load(std::memory_order_relaxed) == 0) [[unlikely]]
         {
-            bool pinned = false;
-            if (*lifetime_.heap_owned)
-            {
-                lifetime_.handle_refs->fetch_add(1, std::memory_order_relaxed);
-                pinned = true;
-            }
-            lifetime_.non_empty_mask->fetch_and(
-                ~lifetime_.bit, std::memory_order_seq_cst);
-            return pinned;
+            lifetime_.handle_refs->fetch_add(1, std::memory_order_relaxed);
+            return true;
         }
         return false;
     }
 
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<ElemSize, Alignment, Lock>::syncBlockAvailability(std::size_t block_index) noexcept
+    {
+        typename lock_traits::guard_type guard(slab_lock);
+        if (block_index < block_available_map_.size())
+        {
+            LockedBlock& lb = blockAt(block_index);
+            typename lock_traits::guard_type blk_guard(lb.lock);
+            if (lb.block.hasFree())
+            {
+                block_available_map_.set(block_index);
+                lb.unlisted_full = false;
+            }
+            else
+            {
+                block_available_map_.reset(block_index);
+                lb.unlisted_full = lb.block.isLive();
+            }
+        }
+    }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::size_t
+    inline std::size_t
     Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(std::size_t start,
                                                               std::size_t nblocks) const noexcept
     {
@@ -492,91 +669,146 @@ namespace spallocator
         return block_index;
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    AllocateItemResult Slab<ElemSize, Alignment, Lock>::tryAllocateFromExistingLocked() noexcept
+    inline AllocateItemResult
+    Slab<ElemSize, Alignment, Lock>::tryAllocateFromBlock(std::size_t block_index) noexcept
     {
-        mlvlib::assert_lock_held(slab_lock);
-
-        // block_available_map_.size() == blocks_.size() by invariant; reading the
-        // stored size avoids dividing (end - begin) by non-power-of-two sizeof(Block).
-        const std::size_t nblocks = block_available_map_.size();
-        if (nblocks == 0)
+        const std::size_t cap = block_capacity_.load(
+            lock_traits::is_thread_safe ? std::memory_order_acquire : std::memory_order_relaxed);
+        if (block_index >= cap) [[unlikely]]
         {
             return {};
         }
 
-        if (alloc_cursor_block_ >= nblocks)
-        {
-            alloc_cursor_block_ = 0;
-            alloc_cursor_slot_ = 0;
-        }
+        LockedBlock& lb = blockAt(block_index);
+        typename lock_traits::guard_type blk_guard(lb.lock);
 
-        std::size_t block_index = alloc_cursor_block_;
-        std::size_t slot_start = alloc_cursor_slot_;
-
-        // O(1) cursor fast path (common LIFO / sequential steady state).
-        if (!block_available_map_.test(block_index))
-        {
-            block_index = findAvailableBlockLocked(block_index, nblocks);
-            if (block_index >= nblocks)
-            {
-                return {};
-            }
-            slot_start = 0;
-        }
-
-        auto& blk = blocks_[block_index];
-        const std::size_t item_index = blk.allocateSlot(slot_start);
-        if (item_index >= slots_per_block)
+        const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
+        if (item_index >= slots_per_block) [[unlikely]]
         {
             return {};
         }
 
-        // Only update availability bitmap on non-full -> full transition.
-        if (blk.isFull())
-        {
-            block_available_map_.reset(block_index);
-        }
+        lb.alloc_cursor_slot = static_cast<std::uint16_t>(
+            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
 
-        // Advance next-fit cursor.
-        alloc_cursor_block_ = block_index;
-        alloc_cursor_slot_ = item_index + 1;
-        if (alloc_cursor_slot_ >= slots_per_block)
+        if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
         {
-            alloc_cursor_slot_ = 0;
-            alloc_cursor_block_ = block_index + 1;
-            if (alloc_cursor_block_ >= nblocks)
-            {
-                alloc_cursor_block_ = 0;
-            }
-        }
-
-        if (live_allocs_++ == 0 && lifetime_.non_empty_mask) [[unlikely]]
-        {
-            lifetime_.non_empty_mask->fetch_or(lifetime_.bit, std::memory_order_seq_cst);
+            publishSlabActive();
         }
 
         debug_println("Item allocated ({}/{}), block.freemap<{},{}>: {}",
                       block_index, item_index, ElemSize, Alignment,
-                      printHex(blk.freemap()));
+                      printHex(lb.block.freemap()));
 
         return AllocateItemResult{
-            .ptr = blk.slotAddress(item_index),
+            .ptr = lb.block.slotAddress(item_index),
             .block_index = static_cast<std::uint32_t>(block_index),
             .slot_index = static_cast<std::uint16_t>(item_index),
-            .block_generation = blk.generation(),
+            .block_generation = lb.block.generation(),
         };
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow()
+    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow()
     {
-        // Declared BEFORE lock so any redundant staged buffer is freed AFTER
-        // slab_lock is released (both on normal return and on exception).
-        RawBufferGuard staged_buf;
+        // Phase 1: scan block_available_map_ under slab_lock -> lb.lock.
+        // Stale 1-bits (from tryAllocateFromBlock filling a Block without taking
+        // slab_lock) are lazily cleared here and marked unlisted_full = true.
+        {
+            typename lock_traits::guard_type guard(slab_lock);
+            const std::size_t nblocks = block_available_map_.size();
+            while (nblocks > 0)
+            {
+                const std::size_t start =
+                    (alloc_cursor_block_ < nblocks) ? alloc_cursor_block_ : 0;
+                const std::size_t found = findAvailableBlockLocked(start, nblocks);
+                if (found >= nblocks)
+                {
+                    break;
+                }
 
+                LockedBlock& lb = blockAt(found);
+                typename lock_traits::guard_type blk_guard(lb.lock);
+                const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
+                if (item_index < slots_per_block)
+                {
+                    lb.alloc_cursor_slot = static_cast<std::uint16_t>(
+                        (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+                    if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+                    {
+                        publishSlabActive();
+                    }
+                    const bool now_full = lb.block.isFull();
+                    if (now_full)
+                    {
+                        block_available_map_.reset(found);
+                        lb.unlisted_full = true;
+                    }
+                    if constexpr (lock_traits::is_thread_safe)
+                    {
+                        // Round-robin across available Blocks so concurrent threads
+                        // settle on distinct preferred Blocks.
+                        alloc_cursor_block_ = (found + 1 < nblocks) ? (found + 1) : 0;
+#if SPALLOCATOR_SPLIT_TLS_AFFINITY
+                        if (!now_full)
+                        {
+                            detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
+                            hint.slab = this;
+                            hint.block_index = static_cast<std::uint32_t>(found);
+                        }
+#endif
+                    }
+                    else
+                    {
+                        alloc_cursor_block_ = found;
+                    }
+                    return AllocateItemResult{
+                        .ptr = lb.block.slotAddress(item_index),
+                        .block_index = static_cast<std::uint32_t>(found),
+                        .slot_index = static_cast<std::uint16_t>(item_index),
+                        .block_generation = lb.block.generation(),
+                    };
+                }
+
+                // Stale availability bit; lazily clear and mark unlisted_full so
+                // frees re-list once free slots reach kReuseThreshold.
+                block_available_map_.reset(found);
+                lb.unlisted_full = lb.block.isLive();
+            }
+
+            // Before growing (or failing at max_blocks), if at max_blocks check
+            // unlisted Blocks so hysteresis never causes a false bad_alloc.
+            if (live_block_count_.load(std::memory_order_relaxed) >= max_blocks) [[unlikely]]
+            {
+                for (std::size_t idx = 0; idx < nblocks; ++idx)
+                {
+                    LockedBlock& lb = blockAt(idx);
+                    typename lock_traits::guard_type blk_guard(lb.lock);
+                    const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
+                    if (item_index < slots_per_block)
+                    {
+                        lb.alloc_cursor_slot = static_cast<std::uint16_t>(
+                            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+                        if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+                        {
+                            publishSlabActive();
+                        }
+                        return AllocateItemResult{
+                            .ptr = lb.block.slotAddress(item_index),
+                            .block_index = static_cast<std::uint32_t>(idx),
+                            .slot_index = static_cast<std::uint16_t>(item_index),
+                            .block_generation = lb.block.generation(),
+                        };
+                    }
+                }
+                detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
+            }
+        }
+
+        // Phase 2: grow by one Block. Declared BEFORE lock so any redundant staged
+        // buffer is freed AFTER slab_lock is released (both normal and exception).
+        RawBufferGuard staged_buf;
         for (;;)
         {
             if (staged_buf.ptr == nullptr)
@@ -586,35 +818,96 @@ namespace spallocator
 
             typename lock_traits::guard_type guard(slab_lock);
 
-            // Another thread may have grown or freed a slot while we allocated
-            // outside the lock. If so, consume it and let staged_buf free after
-            // guard releases slab_lock.
-            if (AllocateItemResult result = tryAllocateFromExistingLocked(); result.ptr != nullptr)
+            // Re-check for a Block that became available while we allocated outside
+            // slab_lock; allocate directly under slab_lock -> lb.lock so we consume it
+            // immediately and let staged_buf free outside slab_lock.
+            const std::size_t nblocks = block_available_map_.size();
+            while (nblocks > 0)
             {
-                return result;
+                const std::size_t start =
+                    (alloc_cursor_block_ < nblocks) ? alloc_cursor_block_ : 0;
+                const std::size_t found = findAvailableBlockLocked(start, nblocks);
+                if (found >= nblocks)
+                {
+                    break;
+                }
+
+                LockedBlock& lb = blockAt(found);
+                typename lock_traits::guard_type blk_guard(lb.lock);
+                const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
+                if (item_index < slots_per_block)
+                {
+                    lb.alloc_cursor_slot = static_cast<std::uint16_t>(
+                        (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+                    if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+                    {
+                        publishSlabActive();
+                    }
+                    const bool now_full = lb.block.isFull();
+                    if (now_full)
+                    {
+                        block_available_map_.reset(found);
+                        lb.unlisted_full = true;
+                    }
+                    if constexpr (lock_traits::is_thread_safe)
+                    {
+                        alloc_cursor_block_ = (found + 1 < nblocks) ? (found + 1) : 0;
+#if SPALLOCATOR_SPLIT_TLS_AFFINITY
+                        if (!now_full)
+                        {
+                            detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
+                            hint.slab = this;
+                            hint.block_index = static_cast<std::uint32_t>(found);
+                        }
+#endif
+                    }
+                    else
+                    {
+                        alloc_cursor_block_ = found;
+                    }
+                    return AllocateItemResult{
+                        .ptr = lb.block.slotAddress(item_index),
+                        .block_index = static_cast<std::uint32_t>(found),
+                        .slot_index = static_cast<std::uint16_t>(item_index),
+                        .block_generation = lb.block.generation(),
+                    };
+                }
+
+                // Stale availability bit; clear it and re-scan.
+                block_available_map_.reset(found);
+                lb.unlisted_full = lb.block.isLive();
             }
 
-            if (live_block_count_ >= max_blocks)
+            if (live_block_count_.load(std::memory_order_relaxed) >= max_blocks)
             {
                 detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
             }
 
-            const std::size_t published_index = publishBlockBuffer(staged_buf);
-            alloc_cursor_block_ = published_index;
-            alloc_cursor_slot_ = 0;
-            debug_println("New block<{},{}> published at index {}, live blocks: {}",
-                          ElemSize, Alignment, published_index, live_block_count_);
-
-            if (AllocateItemResult result = tryAllocateFromExistingLocked(); result.ptr != nullptr)
+            const auto [published_index, result] = publishBlockBuffer(staged_buf, true);
+            if constexpr (lock_traits::is_thread_safe)
             {
-                return result;
+                const std::size_t new_n = block_available_map_.size();
+                alloc_cursor_block_ =
+                    (published_index + 1 < new_n) ? (published_index + 1) : 0;
+#if SPALLOCATOR_SPLIT_TLS_AFFINITY
+                detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
+                hint.slab = this;
+                hint.block_index = static_cast<std::uint32_t>(published_index);
+#endif
             }
+            else
+            {
+                alloc_cursor_block_ = published_index;
+            }
+            debug_println("New block<{},{}> published at index {}, live blocks: {}",
+                          ElemSize, Alignment, published_index,
+                          live_block_count_.load(std::memory_order_relaxed));
+            return result;
         }
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateItem(std::size_t size)
+    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateItem(std::size_t size)
     {
         // Must remain active in release builds: an oversized request would
         // otherwise be placed in a too-small slot (silent overrun).
@@ -623,26 +916,34 @@ namespace spallocator
             detail::throwSizeExceedsElemSize(size, ElemSize);
         }
 
+        if constexpr (lock_traits::is_thread_safe)
         {
-            typename lock_traits::guard_type guard(slab_lock);
-
-            if (AllocateItemResult result = tryAllocateFromExistingLocked(); result.ptr != nullptr)
+#if SPALLOCATOR_SPLIT_TLS_AFFINITY
+            const detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
+            if (hint.slab == this) [[likely]]
             {
-                return result;
+                if (AllocateItemResult res = tryAllocateFromBlock(hint.block_index);
+                    res.ptr != nullptr) [[likely]]
+                {
+                    return res;
+                }
             }
-
-            if (live_block_count_ >= max_blocks) [[unlikely]]
+#endif
+        }
+        else
+        {
+            if (AllocateItemResult res = tryAllocateFromBlock(alloc_cursor_block_);
+                res.ptr != nullptr) [[likely]]
             {
-                detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
+                return res;
             }
         }
 
         return allocateSlow();
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::optional<std::size_t>
+    inline std::optional<std::size_t>
     Slab<ElemSize, Alignment, Lock>::binarySearchAddressIndex(std::byte* slot_base) const noexcept
     {
         const std::size_t n = address_index_.size();
@@ -699,9 +1000,8 @@ namespace spallocator
         return std::nullopt;
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::optional<std::size_t>
+    inline std::optional<std::size_t>
     Slab<ElemSize, Alignment, Lock>::findBlockForSlotLocked(std::byte* slot_base) noexcept
     {
         mlvlib::assert_lock_held(slab_lock);
@@ -714,17 +1014,16 @@ namespace spallocator
         return binarySearchAddressIndex(slot_base);
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::optional<std::size_t> Slab<ElemSize, Alignment, Lock>::findBlockForSlot(std::byte* slot_base) const
+    inline std::optional<std::size_t>
+    Slab<ElemSize, Alignment, Lock>::findBlockForSlot(std::byte* slot_base) const
     {
+        typename lock_traits::guard_type guard(slab_lock);
         if (address_index_sorted_)
         {
             return binarySearchAddressIndex(slot_base);
         }
 
-        // Read-only const fallback if Blocks were published out of ascending
-        // address order and no locked unhinted free has sorted address_index_ yet.
         for (const BlockAddrEntry& entry : address_index_)
         {
             if (!std::ranges::less{}(slot_base, entry.base) &&
@@ -736,140 +1035,186 @@ namespace spallocator
         return std::nullopt;
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    bool Slab<ElemSize, Alignment, Lock>::deallocateUnhintedLocked(std::byte* item)
+    inline bool Slab<ElemSize, Alignment, Lock>::deallocateUnhinted(std::byte* item)
     {
-        mlvlib::assert_lock_held(slab_lock);
-
-        std::size_t resolved_block = 0;
-        if (block_available_map_.size() == 1 && blocks_[0].isLive())
+        bool pinned = false;
         {
-            // Direct single-Block fast path: skip address_index_ completely when
-            // Block 0 is the only entry (steady-state single-Block LIFO/churn).
-            if (!blocks_[0].containsAddress(item)) [[unlikely]]
+            typename lock_traits::guard_type guard(slab_lock);
+
+            std::size_t resolved_block = 0;
+            if (block_available_map_.size() == 1 && blockAt(0).block.isLive())
             {
-                debug_println(
-                    "Invalid item pointer; not within sole block: item={}",
-                    static_cast<void*>(item));
+                if (!blockAt(0).block.containsAddress(item)) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; not within sole block: item={}",
+                        static_cast<void*>(item));
+                    detail::throwInvalidArgument(
+                        "Invalid item pointer; no corresponding block found");
+                }
+                resolved_block = 0;
+            }
+            else
+            {
+                const auto block_index_opt = findBlockForSlotLocked(item);
+                if (!block_index_opt.has_value()) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; no corresponding block found: item={}",
+                        static_cast<void*>(item));
+                    detail::throwInvalidArgument(
+                        "Invalid item pointer; no corresponding block found");
+                }
+                resolved_block = *block_index_opt;
+            }
+
+            LockedBlock& lb = blockAt(resolved_block);
+            typename lock_traits::guard_type blk_guard(lb.lock);
+            std::byte* const block_start = lb.block.buffer();
+            if (block_start == nullptr) [[unlikely]]
+            {
                 detail::throwInvalidArgument(
                     "Invalid item pointer; no corresponding block found");
             }
-            resolved_block = 0;
-        }
-        else
-        {
-            const auto block_index_opt = findBlockForSlotLocked(item);
-            if (!block_index_opt.has_value()) [[unlikely]]
+
+            const auto offset = item - block_start;
+            if (offset < 0) [[unlikely]]
             {
-                debug_println(
-                    "Invalid item pointer; no corresponding block found: item={}",
-                    static_cast<void*>(item));
                 detail::throwInvalidArgument(
-                    "Invalid item pointer; no corresponding block found");
+                    "Invalid item pointer; address is before block start");
             }
-            resolved_block = *block_index_opt;
+            const std::size_t byte_offset = static_cast<std::size_t>(offset);
+            const std::size_t item_index = byte_offset / ElemSize;
+            if (item_index >= slots_per_block || item != lb.block.slotAddress(item_index)) [[unlikely]]
+            {
+                detail::throwInvalidArgument(
+                    "Invalid item pointer; not aligned to a slot boundary");
+            }
+
+            if (!lb.block.testSlot(item_index)) [[unlikely]]
+            {
+                detail::throwInvalidArgument("Item is already free");
+            }
+
+            lb.block.deallocateSlot(item_index);
+            if (lb.unlisted_full &&
+                (slots_per_block - lb.block.liveCount()) >= kReuseThreshold)
+            {
+                block_available_map_.set(resolved_block);
+                lb.unlisted_full = false;
+            }
+            if (lb.block.isEmpty() && lifetime_.heap_owned && *lifetime_.heap_owned) [[unlikely]]
+            {
+                pinned = pinIfOrphanedHeapPoolLocked();
+            }
+            debug_println("Item freed ({}/{}), block.freemap: {}",
+                          resolved_block, item_index, printHex(lb.block.freemap()));
         }
 
-        auto& blk = blocks_[resolved_block];
-        std::byte* const block_start = blk.buffer();
-
-        // Require an exact slot base. Integer division alone would map an
-        // interior pointer (e.g. slot + 1) onto the wrong bit and corrupt
-        // the freemap — or free a live neighbor.
-        const auto offset = item - block_start;
-        if (offset < 0) [[unlikely]]
-        {
-            detail::throwInvalidArgument(
-                "Invalid item pointer; address is before block start");
-        }
-        const std::size_t byte_offset = static_cast<std::size_t>(offset);
-        const std::size_t item_index = byte_offset / ElemSize;
-        if (item_index >= slots_per_block || item != blk.slotAddress(item_index)) [[unlikely]]
-        {
-            detail::throwInvalidArgument(
-                "Invalid item pointer; not aligned to a slot boundary");
-        }
-
-        if (!blk.testSlot(item_index)) [[unlikely]]
-        {
-            detail::throwInvalidArgument("Item is already free");
-        }
-
-        blk.deallocateSlot(item_index);
-        if (blk.liveCount() == slots_per_block - 1)
-        {
-            block_available_map_.set(resolved_block);
-        }
-        debug_println("Item freed ({}/{}), block.freemap: {}",
-                      resolved_block, item_index, printHex(blk.freemap()));
-        return noteFreeLocked();
+        return pinned;
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    bool Slab<ElemSize, Alignment, Lock>::deallocateItem(std::byte* item,
-                                                         std::uint32_t block_index,
-                                                         std::uint16_t slot_index,
-                                                         std::uint16_t block_generation)
+    inline bool Slab<ElemSize, Alignment, Lock>::deallocateItem(std::byte* item,
+                                                                std::uint32_t block_index,
+                                                                std::uint16_t slot_index,
+                                                                std::uint16_t block_generation)
     {
         if (!item) [[unlikely]]
         {
             return false;
         }
 
-        typename lock_traits::guard_type guard(slab_lock);
-
         const bool has_index = (block_index != kInvalidBlockIndex);
         const bool has_gen = (block_generation != 0);
 
         if (has_index && has_gen) [[likely]]
         {
-            // O(1) indexed fast path: zero address-index lookup, zero integer division.
-            if (block_index >= block_available_map_.size()) [[unlikely]]
+            // O(1) indexed fast path: zero slab_lock, zero address-index lookup,
+            // zero integer division.
+            const std::size_t cap = block_capacity_.load(
+                lock_traits::is_thread_safe ? std::memory_order_acquire
+                                            : std::memory_order_relaxed);
+            if (block_index >= cap) [[unlikely]]
             {
                 detail::throwInvalidArgument(
                     "Invalid item pointer; block_index out of range");
             }
 
-            auto& blk = blocks_[block_index];
-            if (!blk.isLive() || blk.generation() != block_generation) [[unlikely]]
+            LockedBlock& lb = blockAt(block_index);
+            bool should_relist = false;
+            bool pinned = false;
             {
-                debug_println(
-                    "Invalid item pointer; Block not live or generation mismatch: "
-                    "block_index={}, live={}, blk_gen={}, hint_gen={}",
-                    block_index, blk.isLive(), blk.generation(), block_generation);
-                detail::throwInvalidArgument(
-                    "Invalid item pointer; block generation mismatch");
+                typename lock_traits::guard_type blk_guard(lb.lock);
+
+                if (!lb.block.isLive() || lb.block.generation() != block_generation) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; Block not live or generation mismatch: "
+                        "block_index={}, live={}, blk_gen={}, hint_gen={}",
+                        block_index, lb.block.isLive(), lb.block.generation(), block_generation);
+                    detail::throwInvalidArgument(
+                        "Invalid item pointer; block generation mismatch");
+                }
+
+                if (slot_index >= slots_per_block || item != lb.block.slotAddress(slot_index)) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; slot_index address mismatch: "
+                        "slot_index={}, blk_addr={}, blk_slot_addr={}",
+                        slot_index, static_cast<void*>(item),
+                        static_cast<void*>(lb.block.slotAddress(slot_index)));
+                    detail::throwInvalidArgument(
+                        "Invalid item pointer; slot_index address mismatch");
+                }
+
+                if (!lb.block.testSlot(slot_index)) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; slot already free: "
+                        "block_index={}, slot_index={}",
+                        block_index, slot_index);
+                    detail::throwInvalidArgument("Item is already free");
+                }
+
+                lb.block.deallocateSlot(slot_index);
+                should_relist =
+                    lb.unlisted_full &&
+                    (slots_per_block - lb.block.liveCount()) >= kReuseThreshold;
+
+                // Pin heap-owned Pool BEFORE unlocking lb.lock if either:
+                //   - should_relist: we still need slab_lock in syncBlockAvailability(), OR
+                //   - isEmpty(): this Block hit 0 and handle_refs may already be 0
+                //     (orphaned heap Pool ready to probe retirement).
+                // On stack Pools (*heap_owned == false) or mid-Block frees, zero
+                // extra work runs here.
+                if (should_relist) [[unlikely]]
+                {
+                    // Claim relist under lb.lock so concurrent frees on the same
+                    // Block don't also queue up on syncBlockAvailability().
+                    lb.unlisted_full = false;
+                    if (lifetime_.heap_owned && *lifetime_.heap_owned) [[unlikely]]
+                    {
+                        lifetime_.handle_refs->fetch_add(1, std::memory_order_relaxed);
+                        pinned = true;
+                    }
+                }
+                else if (lb.block.isEmpty() && lifetime_.heap_owned && *lifetime_.heap_owned) [[unlikely]]
+                {
+                    pinned = pinIfOrphanedHeapPoolLocked();
+                }
+
+                debug_println("Item freed via hint ({}/{}), block.freemap: {}",
+                              block_index, slot_index, printHex(lb.block.freemap()));
             }
 
-            if (slot_index >= slots_per_block || item != blk.slotAddress(slot_index)) [[unlikely]]
+            if (should_relist) [[unlikely]]
             {
-                debug_println(
-                    "Invalid item pointer; slot_index address mismatch: "
-                    "slot_index={}, blk_addr={}, blk_slot_addr={}",
-                    slot_index, static_cast<void*>(item), static_cast<void*>(blk.slotAddress(slot_index)));
-                detail::throwInvalidArgument(
-                    "Invalid item pointer; slot_index address mismatch");
+                syncBlockAvailability(block_index);
             }
 
-            if (!blk.testSlot(slot_index)) [[unlikely]]
-            {
-                debug_println(
-                    "Invalid item pointer; slot already free: "
-                    "block_index={}, slot_index={}",
-                    block_index, slot_index);
-                detail::throwInvalidArgument("Item is already free");
-            }
-
-            blk.deallocateSlot(slot_index);
-            if (blk.liveCount() == slots_per_block - 1)
-            {
-                block_available_map_.set(block_index);
-            }
-            debug_println("Item freed via hint ({}/{}), block.freemap: {}",
-                          block_index, slot_index, printHex(blk.freemap()));
-            return noteFreeLocked();
+            return pinned;
         }
 
         if (has_index != has_gen) [[unlikely]]
@@ -882,13 +1227,17 @@ namespace spallocator
                 "Invalid item pointer; inconsistent block routing hint");
         }
 
-        return deallocateUnhintedLocked(item);
+        return deallocateUnhinted(item);
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    Slab<ElemSize, Alignment, Lock>::Slab(bool preallocate_first_block)
+    inline Slab<ElemSize, Alignment, Lock>::Slab(bool preallocate_first_block)
     {
+        for (auto& seg : segments_)
+        {
+            seg.store(nullptr, std::memory_order_relaxed);
+        }
+
         debug_println(
             "Slab created with element size: {}, alignment: {}, allocation size: {}, "
             "preallocate_first_block={}",
@@ -898,53 +1247,59 @@ namespace spallocator
         {
             RawBufferGuard staged_buf(block_type::allocateRawBuffer());
             typename lock_traits::guard_type guard(slab_lock);
-            publishBlockBuffer(staged_buf);
+            (void)publishBlockBuffer(staged_buf, false);
         }
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    Slab<ElemSize, Alignment, Lock>::~Slab()
+    inline Slab<ElemSize, Alignment, Lock>::~Slab()
     {
         debug_println("Slab destroyed, freeing {} bytes of memory", getAllocatedMemory());
-        // Each live Block's RAII destructor frees its aligned backing buffer.
+        for (auto& seg : segments_)
+        {
+            delete[] seg.load(std::memory_order_relaxed);
+        }
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::size_t Slab<ElemSize, Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
     {
-        // Retain at least one live Block so the class stays warm for the next alloc.
         if (keep_min < 1)
         {
             keep_min = 1;
         }
 
-        // Declared BEFORE lock so backing buffers are deleted OUTSIDE slab_lock.
+        // Declared BEFORE lock so backing buffers are deleted OUTSIDE all locks.
         std::vector<std::byte*> to_free;
         {
             typename lock_traits::guard_type guard(slab_lock);
 
+            std::size_t live_count = live_block_count_.load(std::memory_order_relaxed);
+            std::size_t cap = block_capacity_.load(std::memory_order_relaxed);
+
             // Scan high-to-low so lower-indexed empty Blocks are kept first,
             // maximizing trailing empty Block shells that can be popped below
             // without shifting any surviving live Block's durable index.
-            std::size_t scan = blocks_.size();
-            while (live_block_count_ > keep_min && scan > 0)
+            std::size_t scan = cap;
+            while (live_count > keep_min && scan > 0)
             {
                 const std::size_t idx = block_available_map_.find_prev_set(scan);
-                if (idx >= blocks_.size())
+                if (idx >= cap)
                 {
                     break;
                 }
                 scan = idx;
 
-                auto& blk = blocks_[idx];
-                if (!blk.isLive() || !blk.isEmpty())
+                LockedBlock& lb = blockAt(idx);
+                typename lock_traits::guard_type blk_guard(lb.lock);
+                if (!lb.block.isLive() || !lb.block.isEmpty())
                 {
                     continue;
                 }
 
                 // Reserve/push metadata before mutating Block state so bad_alloc
                 // leaves the Slab consistent without leaking or double-freeing.
-                to_free.push_back(blk.buffer());
+                to_free.push_back(lb.block.buffer());
                 try
                 {
                     trimmed_blocks_.push_back(static_cast<std::uint32_t>(idx));
@@ -955,23 +1310,26 @@ namespace spallocator
                     throw;
                 }
 
-                (void)blk.detachBuffer();
+                (void)lb.block.detachBuffer();
+                lb.alloc_cursor_slot = 0;
+                lb.unlisted_full = false;
                 block_available_map_.reset(idx);
-                --live_block_count_;
+                --live_count;
 
                 if (alloc_cursor_block_ == idx)
                 {
-                    alloc_cursor_slot_ = 0;
+                    alloc_cursor_block_ = 0;
                 }
             }
+            live_block_count_.store(live_count, std::memory_order_relaxed);
 
             // Batch-remove all detached entries from address_index_ in one
-            // linear pass (preserving sortedness if already sorted) BEFORE
-            // popping trailing Block shells so every e.block_index is in bounds.
+            // linear pass BEFORE shrinking block_capacity_. All writes to
+            // block.buffer_ hold slab_lock, so reading isLive() here is safe.
             if (!to_free.empty())
             {
                 std::erase_if(address_index_, [this](const BlockAddrEntry& e) {
-                    return !blocks_[e.block_index].isLive();
+                    return !blockAt(e.block_index).block.isLive();
                 });
                 if (address_index_.size() <= 1)
                 {
@@ -979,74 +1337,76 @@ namespace spallocator
                 }
             }
 
-            // Compact trailing trimmed Block shells (only in trim(), never on
-            // deallocateItem). Surviving live Blocks keep their durable indices;
-            // next_block_generation_ stays monotonic so re-appended indices
-            // still reject stale routing hints.
-            const std::size_t old_capacity = blocks_.size();
-            while (!blocks_.empty() && !blocks_.back().isLive())
+            // Compact trailing trimmed Block shells (logical capacity shrinks;
+            // backing segment arrays stay pointer-stable until ~Slab()).
+            const std::size_t old_capacity = cap;
+            while (cap > 0 && !blockAt(cap - 1).block.isLive())
             {
-                blocks_.pop_back();
+                --cap;
                 block_available_map_.pop_back();
             }
 
             // If the Slab is completely idle (exactly one live Block, and it is
-            // empty) but that sole Block sits above trimmed shells (e.g. a high-
-            // index straggler was pinned during an earlier trim and later freed),
-            // relocate its empty backing buffer into index 0 with a fresh
-            // generation (zero OS heap calls) and pop the remaining shells.
-            if (live_block_count_ == 1 && blocks_.size() > 1 &&
-                blocks_.back().isLive() && blocks_.back().isEmpty())
+            // empty) but sits above trimmed shells, relocate its empty backing
+            // buffer into index 0 under both Block locks (strict 0 < last order).
+            if (live_count == 1 && cap > 1)
             {
-                const std::uint16_t gen = next_block_generation_;
-                std::uint16_t next_gen = static_cast<std::uint16_t>(gen + 1);
-                if (next_gen == 0)
+                LockedBlock& lb0 = blockAt(0);
+                LockedBlock& lb_last = blockAt(cap - 1);
+                typename lock_traits::guard_type guard0(lb0.lock);
+                typename lock_traits::guard_type guard_last(lb_last.lock);
+                if (!lb0.block.isLive() && lb_last.block.isLive() && lb_last.block.isEmpty())
                 {
-                    next_gen = 1; // 0 reserved for "no hint"
-                }
+                    const std::uint16_t gen = next_block_generation_;
+                    std::uint16_t next_gen = static_cast<std::uint16_t>(gen + 1);
+                    if (next_gen == 0)
+                    {
+                        next_gen = 1; // 0 reserved for "no hint"
+                    }
 
-                std::byte* const buf = blocks_.back().detachBuffer();
-                block_available_map_.reset(blocks_.size() - 1);
-                blocks_[0].attachBuffer(buf, gen);
-                address_index_[0].block_index = 0;
-                block_available_map_.set(0);
-                next_block_generation_ = next_gen;
+                    std::byte* const buf = lb_last.block.detachBuffer();
+                    lb_last.alloc_cursor_slot = 0;
+                    lb_last.unlisted_full = false;
+                    block_available_map_.reset(cap - 1);
+                    lb0.block.attachBuffer(buf, gen);
+                    lb0.alloc_cursor_slot = 0;
+                    lb0.unlisted_full = false;
+                    address_index_[0].block_index = 0;
+                    block_available_map_.set(0);
+                    next_block_generation_ = next_gen;
 
-                while (blocks_.size() > 1)
-                {
-                    blocks_.pop_back();
-                    block_available_map_.pop_back();
+                    while (cap > 1)
+                    {
+                        --cap;
+                        block_available_map_.pop_back();
+                    }
+                    trimmed_blocks_.clear();
+                    alloc_cursor_block_ = 0;
                 }
-                trimmed_blocks_.clear();
-                alloc_cursor_block_ = 0;
-                alloc_cursor_slot_ = 0;
             }
 
-            const std::size_t new_capacity = blocks_.size();
-            if (new_capacity < old_capacity)
+            if (cap < old_capacity)
             {
+                block_capacity_.store(cap, std::memory_order_release);
                 if (!trimmed_blocks_.empty())
                 {
-                    std::erase_if(trimmed_blocks_, [new_capacity](std::uint32_t idx) {
-                        return idx >= new_capacity;
+                    std::erase_if(trimmed_blocks_, [cap](std::uint32_t idx) {
+                        return idx >= cap;
                     });
                 }
-                if (alloc_cursor_block_ >= new_capacity)
+                if (alloc_cursor_block_ >= cap)
                 {
                     alloc_cursor_block_ = 0;
-                    alloc_cursor_slot_ = 0;
                 }
             }
 
-            // Release excess metadata vector capacity after large one-time spikes
-            // (4x hysteresis avoids thrashing across normal burst/trim cycles).
+            // Release excess metadata vector capacity after large one-time spikes.
             constexpr std::size_t kMinShrinkCapacity = 64;
-            if (blocks_.capacity() > kMinShrinkCapacity &&
-                blocks_.capacity() >= 4 * std::max<std::size_t>(new_capacity, 1))
+            if (trimmed_blocks_.capacity() > kMinShrinkCapacity &&
+                trimmed_blocks_.capacity() >= 4 * std::max<std::size_t>(cap, 1))
             {
                 try
                 {
-                    blocks_.shrink_to_fit();
                     trimmed_blocks_.shrink_to_fit();
                     address_index_.shrink_to_fit();
                     block_available_map_.shrink_to_fit();
@@ -1059,7 +1419,7 @@ namespace spallocator
 
             debug_println(
                 "reclaimEmptyBlocks<{},{}>: detached {}, remaining live blocks={} (capacity={})",
-                ElemSize, Alignment, to_free.size(), live_block_count_, blocks_.size());
+                ElemSize, Alignment, to_free.size(), live_count, cap);
         }
 
         for (std::byte* doomed : to_free)
@@ -1069,9 +1429,8 @@ namespace spallocator
         return to_free.size();
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    void Slab<ElemSize, Alignment, Lock>::appendAddressEntryNoThrow(
+    inline void Slab<ElemSize, Alignment, Lock>::appendAddressEntryNoThrow(
         std::byte* base, std::uint32_t block_index) noexcept
     {
         if (address_index_sorted_ && !address_index_.empty() &&
@@ -1082,9 +1441,10 @@ namespace spallocator
         address_index_.push_back(BlockAddrEntry{base, block_index});
     }
 
-
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::size_t Slab<ElemSize, Alignment, Lock>::publishBlockBuffer(RawBufferGuard& raw_buf)
+    inline std::pair<std::size_t, AllocateItemResult>
+    Slab<ElemSize, Alignment, Lock>::publishBlockBuffer(RawBufferGuard& raw_buf,
+                                                        bool allocate_first_slot)
     {
         mlvlib::assert_lock_held(slab_lock);
 
@@ -1110,32 +1470,89 @@ namespace spallocator
             const std::size_t idx = trimmed_blocks_.back();
             trimmed_blocks_.pop_back();
             appendAddressEntryNoThrow(raw_buf.ptr, static_cast<std::uint32_t>(idx));
-            blocks_[idx].attachBuffer(raw_buf.release(), gen);
-            block_available_map_.set(idx);
+
+            LockedBlock& lb = blockAt(idx);
+            bool now_full = false;
+            AllocateItemResult result{};
+            {
+                typename lock_traits::guard_type blk_guard(lb.lock);
+                lb.block.attachBuffer(raw_buf.release(), gen);
+                lb.alloc_cursor_slot = 0;
+                lb.unlisted_full = false;
+                if (allocate_first_slot)
+                {
+                    const std::size_t item_index = lb.block.allocateSlot(0);
+                    lb.alloc_cursor_slot = static_cast<std::uint16_t>(item_index + 1);
+                    if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+                    {
+                        publishSlabActive();
+                    }
+                    now_full = lb.block.isFull();
+                    lb.unlisted_full = now_full;
+                    result = AllocateItemResult{
+                        .ptr = lb.block.slotAddress(item_index),
+                        .block_index = static_cast<std::uint32_t>(idx),
+                        .slot_index = static_cast<std::uint16_t>(item_index),
+                        .block_generation = gen,
+                    };
+                }
+            }
+            if (!now_full)
+            {
+                block_available_map_.set(idx);
+            }
             next_block_generation_ = next_gen;
-            ++live_block_count_;
-            return idx;
+            live_block_count_.store(
+                live_block_count_.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+            return {idx, result};
         }
 
-        // Append a new Block with strong exception safety: do all potentially-
-        // throwing reserves before mutating any container size.
-        // Grow blocks_ geometrically so reserve() preserves O(1) amortized append.
-        const std::size_t idx = blocks_.size();
-        if (blocks_.capacity() <= idx)
-        {
-            const std::size_t grown =
-                blocks_.capacity() == 0 ? 1 : blocks_.capacity() * 2;
-            blocks_.reserve(grown > (idx + 1) ? grown : (idx + 1));
-        }
+        // Append a new Block with strong exception safety: allocate backing
+        // segment and reserve bitset capacity before mutating any state.
+        const std::size_t idx = block_capacity_.load(std::memory_order_relaxed);
+        ensureSegmentLocked(segmentIndex(idx));
         block_available_map_.reserve(idx + 1);
 
-        // Non-throwing final commit (all capacities >= idx + 1).
+        // Non-throwing final commit.
         appendAddressEntryNoThrow(raw_buf.ptr, static_cast<std::uint32_t>(idx));
-        blocks_.emplace_back(raw_buf.release(), gen);
+        LockedBlock& lb = blockAt(idx);
+        bool now_full = false;
+        AllocateItemResult result{};
+        {
+            typename lock_traits::guard_type blk_guard(lb.lock);
+            lb.block.attachBuffer(raw_buf.release(), gen);
+            lb.alloc_cursor_slot = 0;
+            lb.unlisted_full = false;
+            if (allocate_first_slot)
+            {
+                const std::size_t item_index = lb.block.allocateSlot(0);
+                lb.alloc_cursor_slot = static_cast<std::uint16_t>(item_index + 1);
+                if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+                {
+                    publishSlabActive();
+                }
+                now_full = lb.block.isFull();
+                lb.unlisted_full = now_full;
+                result = AllocateItemResult{
+                    .ptr = lb.block.slotAddress(item_index),
+                    .block_index = static_cast<std::uint32_t>(idx),
+                    .slot_index = static_cast<std::uint16_t>(item_index),
+                    .block_generation = gen,
+                };
+            }
+        }
         block_available_map_.push_set();
+        if (now_full)
+        {
+            block_available_map_.reset(idx);
+        }
         next_block_generation_ = next_gen;
-        ++live_block_count_;
-        return idx;
+        live_block_count_.store(
+            live_block_count_.load(std::memory_order_relaxed) + 1,
+            std::memory_order_relaxed);
+        block_capacity_.store(idx + 1, std::memory_order_release);
+        return {idx, result};
     }
 
 } // namespace spallocator

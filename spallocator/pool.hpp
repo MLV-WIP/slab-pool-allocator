@@ -350,13 +350,58 @@ namespace spallocator
 
     inline void PoolControlBlock::release_handle_ref() noexcept
     {
-        if (handle_refs_.fetch_sub(1, std::memory_order_seq_cst) == 1)
+        // Keep PoolControlBlock alive until this function returns, even if a
+        // concurrent or winning retirement deletes Pool (which drops Pool's
+        // own block_ref).
+        add_block_ref();
+
+        if (handle_refs_.fetch_sub(1, std::memory_order_seq_cst) == 1 && heap_owned_)
         {
-            if (Pool* doomed = try_retire())
+            retire_epoch_.fetch_add(1, std::memory_order_seq_cst);
+
+            for (;;)
             {
-                delete doomed;
+                bool expected = false;
+                if (!retiring_.compare_exchange_strong(
+                        expected, true,
+                        std::memory_order_seq_cst, std::memory_order_acquire))
+                {
+                    break;
+                }
+
+                const std::uint64_t seen_epoch =
+                    retire_epoch_.load(std::memory_order_seq_cst);
+
+                if (!alive_.load(std::memory_order_acquire))
+                {
+                    retiring_.store(false, std::memory_order_release);
+                    break;
+                }
+
+                Pool* p = pool_;
+                const bool idle =
+                    (handle_refs_.load(std::memory_order_seq_cst) == 0) &&
+                    (p != nullptr && p->live_allocation_count() == 0) &&
+                    (handle_refs_.load(std::memory_order_seq_cst) == 0);
+
+                if (idle)
+                {
+                    alive_.store(false, std::memory_order_release);
+                    pool_ = nullptr;
+                    retiring_.store(false, std::memory_order_release);
+                    delete p;
+                    break;
+                }
+
+                retiring_.store(false, std::memory_order_seq_cst);
+                if (retire_epoch_.load(std::memory_order_seq_cst) == seen_epoch)
+                {
+                    break;
+                }
             }
         }
+
+        release_block_ref();
     }
 
 

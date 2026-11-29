@@ -33,6 +33,7 @@
 #ifndef SPALLOCATOR_IMPL_SLAB_PROXY_HPP_
 #define SPALLOCATOR_IMPL_SLAB_PROXY_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -86,11 +87,11 @@ namespace spallocator
 
     private: // data members
         std::uint64_t live_allocs_{0};
-        SlabLifetimeHook lifetime_{};
-
-        // Placed after 8-byte-aligned fields so [[no_unique_address]] collapses
+        // Placed between 8-byte-aligned fields so [[no_unique_address]] collapses
         // empty Lock types (NullLock in release) to 0 bytes.
         MLVLIB_NO_UNIQUE_ADDRESS mutable Lock live_lock_{};
+        SlabLifetimeHook lifetime_{};
+        bool slab_published_{false};
     };
 
 
@@ -131,9 +132,11 @@ namespace spallocator
         std::byte* item = new(std::align_val_t{kProxyAlignment}) std::byte[elem_size];
         {
             typename lock_traits::guard_type guard(live_lock_);
-            if (live_allocs_++ == 0 && lifetime_.non_empty_mask) [[unlikely]]
+            ++live_allocs_;
+            if (!slab_published_ && lifetime_.non_empty_mask) [[unlikely]]
             {
-                lifetime_.non_empty_mask->fetch_or(lifetime_.bit, std::memory_order_seq_cst);
+                slab_published_ = true;
+                lifetime_.non_empty_mask->fetch_or(lifetime_.bit, std::memory_order_release);
             }
         }
         debug_println("Allocated {} bytes via SlabProxy (align={}), ptr={}",
@@ -157,16 +160,15 @@ namespace spallocator
         ::operator delete[](item, std::align_val_t{kProxyAlignment});
 
         typename lock_traits::guard_type guard(live_lock_);
-        if (live_allocs_ > 0 && --live_allocs_ == 0 && lifetime_.non_empty_mask) [[unlikely]]
+        if (live_allocs_ > 0 && --live_allocs_ == 0 &&
+            lifetime_.heap_owned && *lifetime_.heap_owned) [[unlikely]]
         {
-            bool pinned = false;
-            if (*lifetime_.heap_owned)
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (lifetime_.handle_refs->load(std::memory_order_relaxed) == 0) [[unlikely]]
             {
                 lifetime_.handle_refs->fetch_add(1, std::memory_order_relaxed);
-                pinned = true;
+                return true;
             }
-            lifetime_.non_empty_mask->fetch_and(~lifetime_.bit, std::memory_order_seq_cst);
-            return pinned;
         }
         return false;
     }
