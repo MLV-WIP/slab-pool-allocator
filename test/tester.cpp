@@ -3009,6 +3009,259 @@ TEST(SlabTest, AddressIndexLazySortAndRefill)
 }
 
 
+// ===========================================================================
+// Track B: Multi-thread randomized-order churn, concurrent trim, and
+// full->available orphaned heap-Pool retirement stress tests
+// ===========================================================================
+
+namespace
+{
+    template<mlvlib::BasicLockable Lock>
+    void runRandomizedSizeAndOrderChurn()
+    {
+        Pool pool(std::in_place_type<Lock>);
+        constexpr std::size_t kThreads = 4;
+        constexpr std::size_t kWorkingSet = 384; // spans multiple Blocks per class
+        constexpr std::size_t kStepsPerThread = 2500;
+        constexpr std::size_t kAlignments[] = {8, 16, 32, 64};
+
+        struct LiveAlloc
+        {
+            std::byte* ptr{nullptr};
+            std::size_t size{0};
+            std::uint8_t tag{0};
+        };
+
+        std::vector<std::vector<LiveAlloc>> leftovers(kThreads);
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+
+        for (std::size_t t = 0; t < kThreads; ++t)
+        {
+            workers.emplace_back([&pool, &leftovers, t]() {
+                std::mt19937 gen(static_cast<std::uint32_t>(0xB2511u + t * 7919u));
+                std::uniform_int_distribution<std::size_t> align_dist(0, 3);
+                std::uniform_int_distribution<std::size_t> size_bucket(0, 99);
+
+                auto next_size = [&](std::size_t align) -> std::size_t {
+                    const std::size_t r = size_bucket(gen);
+                    if (r < 50) return 8 + (gen() % 56);          // 8..63 B (hot small classes)
+                    if (r < 85) return 64 + (gen() % 448);        // 64..511 B
+                    if (r < 97) return 512 + (gen() % 3072);      // 512..3583 B
+                    return (align <= 16) ? 6000u : 18000u;        // occasional SlabProxy large
+                };
+
+                std::vector<LiveAlloc> live;
+                live.reserve(kWorkingSet);
+
+                for (std::size_t step = 0; step < kStepsPerThread; ++step)
+                {
+                    if (live.size() >= kWorkingSet || (!live.empty() && (gen() & 1u) == 0 && live.size() > kWorkingSet / 2))
+                    {
+                        // Random-index eviction: frees scatter out of allocation order
+                        // across Blocks and size classes.
+                        const std::size_t idx = gen() % live.size();
+                        const LiveAlloc& victim = live[idx];
+                        ASSERT_EQ(static_cast<std::uint8_t>(victim.ptr[0]), victim.tag);
+                        ASSERT_EQ(static_cast<std::uint8_t>(victim.ptr[victim.size - 1]), victim.tag);
+                        pool.deallocate(victim.ptr);
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+
+                    const std::size_t align = kAlignments[align_dist(gen)];
+                    const std::size_t sz = next_size(align);
+                    std::byte* p = pool.allocate(sz, align);
+                    ASSERT_NE(p, nullptr);
+                    ASSERT_EQ(reinterpret_cast<std::uintptr_t>(p) % align, 0u);
+                    const std::uint8_t tag = static_cast<std::uint8_t>((t * 53u + step) & 0xFFu);
+                    p[0] = static_cast<std::byte>(tag);
+                    p[sz - 1] = static_cast<std::byte>(tag);
+                    live.push_back(LiveAlloc{p, sz, tag});
+                }
+
+                leftovers[t] = std::move(live);
+            });
+        }
+
+        for (auto& w : workers)
+        {
+            w.join();
+        }
+
+        // Cross-thread shuffled handoff: merge all surviving allocations, shuffle,
+        // and let kThreads consumers verify sentinels and free across Blocks.
+        std::vector<LiveAlloc> all_leftovers;
+        for (auto& vec : leftovers)
+        {
+            all_leftovers.insert(all_leftovers.end(), vec.begin(), vec.end());
+        }
+        std::mt19937 shuf_gen(0xC0FFEE42u);
+        std::shuffle(all_leftovers.begin(), all_leftovers.end(), shuf_gen);
+
+        std::vector<std::thread> consumers;
+        consumers.reserve(kThreads);
+        const std::size_t total = all_leftovers.size();
+        for (std::size_t t = 0; t < kThreads; ++t)
+        {
+            const std::size_t begin = (total * t) / kThreads;
+            const std::size_t end = (total * (t + 1)) / kThreads;
+            consumers.emplace_back([&pool, &all_leftovers, begin, end]() {
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    const LiveAlloc& a = all_leftovers[i];
+                    ASSERT_EQ(static_cast<std::uint8_t>(a.ptr[0]), a.tag);
+                    ASSERT_EQ(static_cast<std::uint8_t>(a.ptr[a.size - 1]), a.tag);
+                    pool.deallocate(a.ptr);
+                }
+            });
+        }
+        for (auto& c : consumers)
+        {
+            c.join();
+        }
+
+        EXPECT_EQ(pool.live_allocation_count(), 0u);
+    }
+
+    template<mlvlib::BasicLockable Lock>
+    void runRandomizedChurnWithTrimStorm()
+    {
+        Pool pool(std::in_place_type<Lock>);
+        constexpr std::size_t kWorkers = 4;
+        constexpr std::size_t kRounds = 40;
+        constexpr std::size_t kBurst = 192; // forces multi-Block growth & complete drains
+
+        std::atomic<bool> stop_trim{false};
+        std::thread trimmer([&pool, &stop_trim]() {
+            while (!stop_trim.load(std::memory_order_relaxed))
+            {
+                (void)pool.trim(1);
+                std::this_thread::yield();
+            }
+        });
+
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (std::size_t t = 0; t < kWorkers; ++t)
+        {
+            workers.emplace_back([&pool, t]() {
+                std::mt19937 gen(static_cast<std::uint32_t>(0x7713u + t * 3571u));
+                constexpr std::size_t kSizes[] = {16, 24, 48, 96, 200};
+                std::vector<std::pair<std::byte*, std::uint8_t>> live;
+                live.reserve(kBurst);
+
+                for (std::size_t r = 0; r < kRounds; ++r)
+                {
+                    for (std::size_t i = 0; i < kBurst; ++i)
+                    {
+                        const std::size_t sz = kSizes[gen() % 5];
+                        const std::size_t align = ((i & 3u) == 0) ? 8u : 16u;
+                        std::byte* p = pool.allocate(sz, align);
+                        ASSERT_NE(p, nullptr);
+                        const std::uint8_t tag = static_cast<std::uint8_t>((t + r + i) & 0xFFu);
+                        p[0] = static_cast<std::byte>(tag);
+                        live.emplace_back(p, tag);
+                    }
+                    // Free in randomized order so Blocks drain unevenly while trim() runs.
+                    std::shuffle(live.begin(), live.end(), gen);
+                    for (const auto& [p, tag] : live)
+                    {
+                        ASSERT_EQ(static_cast<std::uint8_t>(p[0]), tag);
+                        pool.deallocate(p);
+                    }
+                    live.clear();
+                }
+            });
+        }
+
+        for (auto& w : workers)
+        {
+            w.join();
+        }
+        stop_trim.store(true, std::memory_order_relaxed);
+        trimmer.join();
+
+        EXPECT_EQ(pool.live_allocation_count(), 0u);
+        (void)pool.trim(1);
+    }
+} // namespace
+
+TEST(PoolTest, MultiThreadRandomizedSizeAndOrderChurn)
+{
+    runRandomizedSizeAndOrderChurn<mlvlib::SpinLock>();
+    runRandomizedSizeAndOrderChurn<std::mutex>();
+}
+
+TEST(PoolTest, MultiThreadRandomizedChurnWithConcurrentTrimStorm)
+{
+    runRandomizedChurnWithTrimStorm<mlvlib::SpinLock>();
+    runRandomizedChurnWithTrimStorm<std::mutex>();
+}
+
+TEST(PoolTest, MultiThreadHeapPoolRetiresAfterFullToAvailableEdge)
+{
+    // Fill several full Blocks in a heap-owned PoolHandle, drop the handle so
+    // the Pool is orphaned, and free all slots concurrently from 4 threads so
+    // full->available (was_full) and last-slot (was_last) edges race directly.
+    PoolHandle handle = PoolHandle::create();
+    ASSERT_NE(handle.get(), nullptr);
+    if (!handle.get()->isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-thread retirement requires thread-safe Pool";
+    }
+
+    PoolLifetimeToken token = handle.lifetime_token();
+    Pool* raw_pool = handle.get();
+    ASSERT_TRUE(token.alive());
+
+    constexpr std::size_t kThreads = 4;
+    constexpr std::size_t kItems = 4096; // >= 16 full Blocks for 32-byte class
+
+    std::vector<std::byte*> items;
+    items.reserve(kItems);
+    for (std::size_t i = 0; i < kItems; ++i)
+    {
+        std::byte* p = raw_pool->allocate(16, 16);
+        ASSERT_NE(p, nullptr);
+        items.push_back(p);
+    }
+
+    // Orphan the Pool: only live allocations keep it alive.
+    handle = PoolHandle{};
+    ASSERT_TRUE(token.alive());
+
+    std::mt19937 gen(0xFA11ED01u);
+    std::shuffle(items.begin(), items.end(), gen);
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        const std::size_t begin = (kItems * t) / kThreads;
+        const std::size_t end = (kItems * (t + 1)) / kThreads;
+        threads.emplace_back([raw_pool, &items, &go, begin, end]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                raw_pool->deallocate(items[i]);
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_FALSE(token.alive());
+}
+
+
 void pre_test()
 {
     println("Running pre-test setup...");
