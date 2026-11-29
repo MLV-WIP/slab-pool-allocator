@@ -553,7 +553,7 @@ public:
 | `deallocateItem(item, block_base=nullptr, block_generation=0)` | Free an **Item** (a **slot base** for `Slab`). When `block_base` is set (Pool free with header hints), uses an exact-base lookup and checks `block_generation`; otherwise searches by address. Rejects unknown, interior, stale-hint, or already-free addresses (`std::invalid_argument`). |
 | `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). Default base implementation is a no-op; `Slab` overrides. Returns how many Blocks were deleted. |
 | `getAllocatedMemory()` | Bytes retained by this Slab’s **Blocks** (default `0`). |
-| `isThreadSafe()` / `lockPolicyName()` | Report the backend’s lock thread-safety (`mlvlib::lock_traits<Lock>::is_thread_safe` for `Slab`, `true` for `SlabProxy`) and name (`mlvlib::lock_traits<Lock>::name` or `"system"`). |
+| `isThreadSafe()` / `lockPolicyName()` | Report the backend’s lock thread-safety (`mlvlib::lock_traits<Lock>::is_thread_safe`) and name (`mlvlib::lock_traits<Lock>::name`) for both `Slab` and `SlabProxy`. |
 
 Copy/move of `ISlab` are deleted.
 
@@ -590,6 +590,7 @@ monotonic growth for alloc/free latency.
 ### `SlabProxy`
 
 ```cpp
+template<mlvlib::BasicLockable Lock = DefaultSlabLock>
 class SlabProxy : public ISlab;
 ```
 
@@ -597,7 +598,10 @@ Large / overflow path: each `allocateItem` is a distinct aligned `new[]`;
 `deallocateItem` always `delete[]`s that pointer. No freemap, no retention
 across frees. Returns a **slot base** equivalent (allocation base); the Pool
 still attaches its usual allocation header and returns the **user pointer**.
-`isThreadSafe()` returns `true` and `lockPolicyName()` returns `"system"`.
+Uses `Lock` (with `MLVLIB_NO_UNIQUE_ADDRESS`) to guard only its per-proxy live
+counter and `0 <-> 1` pool lifetime-mask transitions (never held across
+`new[]`/`delete[]`). `isThreadSafe()` and `lockPolicyName()` report
+`mlvlib::lock_traits<Lock>::is_thread_safe` and `mlvlib::lock_traits<Lock>::name`.
 
 ### `DynBitset`
 

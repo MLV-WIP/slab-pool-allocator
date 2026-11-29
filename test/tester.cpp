@@ -32,8 +32,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -722,8 +724,10 @@ TEST(PoolTest, StatsCountsAllocAndFreeFailures)
 
 TEST(PoolTest, LiveHwmTracksPeakWithoutCallingStatsMidFlight)
 {
-    // Why: live_hwm uses a cheap on-alloc relaxed max (not stats()-only), so a
-    // post-churn stats() still sees the peak after live drops to zero.
+    // Why: with kPoolCountersEnabled, live_hwm tracks exact on-alloc peaks
+    // from alloc_ok_ - free_ok_, so a post-churn stats() still sees the peak
+    // after live drops to zero (without counters, live_hwm is stats()-observed).
+    ASSERT_TRUE(kPoolCountersEnabled);
     Pool pool;
     auto* a = pool.allocate(16);
     auto* b = pool.allocate(32);
@@ -732,6 +736,263 @@ TEST(PoolTest, LiveHwmTracksPeakWithoutCallingStatsMidFlight)
     PoolStats s = pool.stats();
     EXPECT_EQ(s.live_allocations, 0u);
     EXPECT_EQ(s.live_hwm, 2u);
+}
+
+
+TEST(PoolTest, SingleThreadPhaseThenMultiThreadPreservesHwm)
+{
+    Pool pool;
+    if (!pool.isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-threaded HWM transition requires thread-safe Pool";
+    }
+
+    std::vector<std::byte*> ptrs;
+    ptrs.reserve(50);
+    for (int i = 0; i < 50; ++i)
+    {
+        ptrs.push_back(pool.allocate(24));
+    }
+    for (std::byte* p : ptrs)
+    {
+        pool.deallocate(p);
+    }
+
+    // Second thread allocates/frees; HWM from prior phase must be preserved.
+    std::thread t([&] {
+        std::byte* p = pool.allocate(24);
+        pool.deallocate(p);
+    });
+    t.join();
+
+    const PoolStats s = pool.stats();
+    EXPECT_EQ(s.live_allocations, 0u);
+    if constexpr (kPoolCountersEnabled)
+    {
+        EXPECT_GE(s.live_hwm, 50u);
+    }
+}
+
+
+TEST(PoolTest, LiveHwmBoundedUnderCrossThreadProducerConsumerHandoff)
+{
+    Pool pool;
+    if (!pool.isThreadSafe())
+    {
+        GTEST_SKIP() << "Cross-thread handoff requires thread-safe Pool";
+    }
+
+    constexpr std::size_t kTotal = 4000;
+    constexpr std::size_t kMaxDepth = 32;
+
+    std::mutex q_mtx;
+    std::condition_variable cv_not_full;
+    std::condition_variable cv_not_empty;
+    std::deque<std::byte*> q;
+    bool done = false;
+
+    std::thread producer([&] {
+        for (std::size_t i = 0; i < kTotal; ++i)
+        {
+            std::byte* p = pool.allocate(24, (i & 1) ? 8 : 16);
+            std::unique_lock<std::mutex> lk(q_mtx);
+            cv_not_full.wait(lk, [&] { return q.size() < kMaxDepth; });
+            q.push_back(p);
+            lk.unlock();
+            cv_not_empty.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            done = true;
+        }
+        cv_not_empty.notify_all();
+    });
+
+    std::thread consumer([&] {
+        for (;;)
+        {
+            std::unique_lock<std::mutex> lk(q_mtx);
+            cv_not_empty.wait(lk, [&] { return !q.empty() || done; });
+            if (q.empty() && done)
+            {
+                break;
+            }
+            std::byte* p = q.front();
+            q.pop_front();
+            lk.unlock();
+            cv_not_full.notify_one();
+            ASSERT_TRUE(pool.try_deallocate(p));
+        }
+    });
+
+    producer.join();
+    consumer.join();
+
+    const PoolStats s = pool.stats();
+    EXPECT_EQ(s.live_allocations, 0u);
+    if constexpr (kPoolCountersEnabled)
+    {
+        EXPECT_GE(s.live_hwm, 1u);
+    }
+    // Must reflect bounded live depth (~<= kMaxDepth + 1), never total_allocs (4000).
+    EXPECT_LE(s.live_hwm, 128u);
+}
+
+
+TEST(PoolTest, MultiThreadHeapPoolRetiresOnLastCrossThreadFree)
+{
+    PoolHandle h = PoolHandle::create();
+    ASSERT_NE(h.get(), nullptr);
+    if (!h.get()->isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-thread retirement requires thread-safe Pool";
+    }
+
+    PoolLifetimeToken token = h.lifetime_token();
+    Pool* raw_pool = h.get();
+    ASSERT_TRUE(token.alive());
+
+    constexpr std::size_t kProducers = 3;
+    constexpr std::size_t kConsumers = 3;
+    constexpr std::size_t kPerProducer = 1500;
+    constexpr std::size_t kHoldBeforeDrop = 200;
+
+    std::mutex q_mtx;
+    std::condition_variable cv;
+    std::deque<std::byte*> q;
+    std::atomic<std::size_t> producers_done{0};
+
+    // Pin a batch of live pointers that outlive the PoolHandle so retirement
+    // MUST happen on the final cross-thread free, never prematurely.
+    std::vector<std::byte*> held;
+    held.reserve(kHoldBeforeDrop);
+    for (std::size_t i = 0; i < kHoldBeforeDrop; ++i)
+    {
+        held.push_back(raw_pool->allocate(32, (i & 1) ? 8 : 16));
+    }
+
+    std::vector<std::thread> producers;
+    std::vector<std::thread> consumers;
+
+    for (std::size_t p = 0; p < kProducers; ++p)
+    {
+        producers.emplace_back([&, p] {
+            for (std::size_t i = 0; i < kPerProducer; ++i)
+            {
+                std::byte* ptr = raw_pool->allocate(16 + ((p + i) % 5) * 24,
+                                                    (i & 1) ? 8 : 16);
+                {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    q.push_back(ptr);
+                }
+                cv.notify_one();
+            }
+            if (producers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == kProducers)
+            {
+                cv.notify_all();
+            }
+        });
+    }
+
+    for (std::size_t c = 0; c < kConsumers; ++c)
+    {
+        consumers.emplace_back([&] {
+            for (;;)
+            {
+                std::byte* ptr = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(q_mtx);
+                    cv.wait(lk, [&] {
+                        return !q.empty() ||
+                               producers_done.load(std::memory_order_acquire) == kProducers;
+                    });
+                    if (q.empty())
+                    {
+                        break;
+                    }
+                    ptr = q.front();
+                    q.pop_front();
+                }
+                ASSERT_TRUE(raw_pool->try_deallocate(ptr));
+            }
+        });
+    }
+
+    for (auto& t : producers)
+    {
+        t.join();
+    }
+    // Drop the last PoolHandle while consumers are still draining AND `held`
+    // pointers are still live!
+    h = PoolHandle{};
+
+    for (auto& t : consumers)
+    {
+        t.join();
+    }
+
+    // Pool must STILL be alive because `held` allocations have not been freed.
+    EXPECT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), kHoldBeforeDrop);
+
+    // Free all held pointers across 4 distinct threads; the very last free
+    // must retire the heap-owned Pool cleanly (verified by ASan/LSan + TSan).
+    std::vector<std::thread> drainers;
+    constexpr std::size_t kDrainers = 4;
+    for (std::size_t d = 0; d < kDrainers; ++d)
+    {
+        drainers.emplace_back([&, d] {
+            for (std::size_t i = d; i < held.size(); i += kDrainers)
+            {
+                ASSERT_TRUE(raw_pool->try_deallocate(held[i]));
+            }
+        });
+    }
+    for (auto& t : drainers)
+    {
+        t.join();
+    }
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(token.control()->live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
+{
+    PoolHandle h = PoolHandle::create();
+    ASSERT_NE(h.get(), nullptr);
+    PoolLifetimeToken token = h.lifetime_token();
+    Pool* raw_pool = h.get();
+
+    // Mix across slabs16, slabs32, slabs64, and SlabProxy (>16 KiB -> bit 48).
+    std::byte* p16 = raw_pool->allocate(24, 8);
+    std::byte* p32 = raw_pool->allocate(64, 32);
+    std::byte* p64 = raw_pool->allocate(128, 64);
+    std::byte* plarge1 = raw_pool->allocate(32_KB, 16);
+    std::byte* plarge2 = raw_pool->allocate(64_KB, 64);
+    ASSERT_EQ(raw_pool->live_allocation_count(), 5u);
+
+    // Drop the last PoolHandle while all 4 tiers are non-empty.
+    h = PoolHandle{};
+    ASSERT_TRUE(token.alive());
+
+    ASSERT_TRUE(raw_pool->try_deallocate(p16));
+    ASSERT_TRUE(raw_pool->try_deallocate(p32));
+    ASSERT_TRUE(raw_pool->try_deallocate(p64));
+    ASSERT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), 2u);
+
+    ASSERT_TRUE(raw_pool->try_deallocate(plarge1));
+    ASSERT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), 1u);
+
+    // Final SlabProxy free flips bit 48 1->0 and retires the heap Pool.
+    ASSERT_TRUE(raw_pool->try_deallocate(plarge2));
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(token.control()->live_allocation_count(), 0u);
 }
 
 
@@ -2161,9 +2422,11 @@ TYPED_TEST(LockPolicyTest, MetadataAndSlabProxy)
     EXPECT_EQ(pool.isThreadSafe(), Traits::is_thread_safe);
     EXPECT_EQ(pool.lockPolicyName(), Traits::name);
 
-    SlabProxy proxy;
-    EXPECT_TRUE(proxy.isThreadSafe());
-    EXPECT_EQ(proxy.lockPolicyName(), "system");
+    SlabProxy<Lock> proxy;
+    EXPECT_EQ(proxy.isThreadSafe(), expected_thread_safe);
+    EXPECT_EQ(proxy.lockPolicyName(), expected_name);
+    EXPECT_EQ(proxy.isThreadSafe(), Traits::is_thread_safe);
+    EXPECT_EQ(proxy.lockPolicyName(), Traits::name);
 }
 
 TYPED_TEST(LockPolicyTest, SlabLifecycleKnownBaseFreeAndReclaim)
@@ -2336,11 +2599,20 @@ TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
                   "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release Slab");
     static_assert(sizeof(Slab<64, 16, mlvlib::NullLock>) <
                   sizeof(Slab<64, 16, std::mutex>));
+    static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
+                  sizeof(SlabProxy<mlvlib::SpinLock>),
+                  "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release SlabProxy");
+    static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
+                  sizeof(SlabProxy<std::mutex>));
     EXPECT_LT(sizeof(Slab<64, 16, mlvlib::NullLock>),
               sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    EXPECT_LT(sizeof(SlabProxy<mlvlib::NullLock>),
+              sizeof(SlabProxy<mlvlib::SpinLock>));
 #else
     EXPECT_LE(sizeof(Slab<64, 16, mlvlib::NullLock>),
               sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    EXPECT_LE(sizeof(SlabProxy<mlvlib::NullLock>),
+              sizeof(SlabProxy<mlvlib::SpinLock>));
 #endif
 }
 

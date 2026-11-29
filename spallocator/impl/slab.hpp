@@ -82,6 +82,7 @@ namespace spallocator
         }
     } // namespace detail
 
+
     // Runtime-sized bit vector over uint64_t words. Used for per-Slab Block
     // availability and empty-live tracking so empty size classes do not embed
     // bitset<max_blocks> (~128 KiB for 4 KiB Blocks). Word ops are load/mask/
@@ -140,7 +141,7 @@ namespace spallocator
 
     public: // methods
         AllocateItemResult allocateItem(std::size_t size) override;
-        void deallocateItem(std::byte* item,
+        bool deallocateItem(std::byte* item,
                             std::uint32_t block_index = kInvalidBlockIndex,
                             std::uint16_t slot_index = 0,
                             std::uint16_t block_generation = 0) override;
@@ -152,6 +153,7 @@ namespace spallocator
         std::size_t getAvailabilityMapBytes() const noexcept { return block_available_map_.bytes(); }
         std::size_t getBlockCount() const noexcept { return live_block_count_; }
         std::size_t getBlockCapacity() const noexcept { return blocks_.size(); }
+        std::uint64_t liveAllocationCount() const override;
 
         bool isThreadSafe() const noexcept override { return lock_traits::is_thread_safe; }
         std::string_view lockPolicyName() const noexcept override { return lock_traits::name; }
@@ -164,6 +166,8 @@ namespace spallocator
         // `slot_base` must be an exact Slot start (not a Pool user pointer).
         // O(1) when 1 live Block; O(log m) contiguous binary search via address_index_.
         std::optional<std::size_t> findBlockForSlot(std::byte* slot_base) const;
+
+        void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept override { lifetime_ = hook; }
 
         // preallocate_first_block: map one data block at construction (warm
         // start). false leaves the engine empty until the first allocateItem
@@ -226,8 +230,13 @@ namespace spallocator
         // Unhinted free path (align-8 Pool frees and direct unhinted Slab calls).
         // Split out with NOINLINE (not COLD) so the hinted O(1) fast path in
         // deallocateItem() stays compact while unhinted free still gets full -O3.
-        // Caller must hold slab_lock.
-        SPALLOCATOR_NOINLINE void deallocateUnhintedLocked(std::byte* item);
+        // Caller must hold slab_lock. Returns true iff 1->0 pinned handle_refs.
+        SPALLOCATOR_NOINLINE bool deallocateUnhintedLocked(std::byte* item);
+
+        // Decrement per-slab live counter and clear PoolControlBlock's non-empty
+        // bit on 1->0 while holding slab_lock. Returns true iff a heap-owned Pool
+        // was pinned via handle_refs (caller releases after guard unlocks).
+        SPALLOCATOR_ALWAYS_INLINE bool noteFreeLocked() noexcept;
 
         // Lookup owning Block index via address_index_, lazily sorting if needed.
         // Caller must hold slab_lock.
@@ -270,10 +279,13 @@ namespace spallocator
         std::size_t alloc_cursor_block_{0};
         std::size_t alloc_cursor_slot_{0};
 
+        // Per-slab live allocation count, protected by slab_lock (non-atomic).
+        std::uint64_t live_allocs_{0};
+
         // Placed right after 8-byte aligned hot fields so [[no_unique_address]]
         // collapses empty Lock types (NullLock in release) to 0 bytes while keeping
         // SpinLock/std::mutex inside cache line 1 alongside the cursors.
-        MLVLIB_NO_UNIQUE_ADDRESS Lock slab_lock;
+        MLVLIB_NO_UNIQUE_ADDRESS mutable Lock slab_lock;
 
         // Cold metadata (touched on growth, trim, stats, or unhinted free only).
         std::size_t live_block_count_{0};
@@ -287,7 +299,12 @@ namespace spallocator
         // LIFO stack of trimmed Block indices (buffer_ == nullptr) for O(1) refill.
         std::vector<std::uint32_t> trimmed_blocks_;
 
+        // Non-owning hook into PoolControlBlock's 49-bit non_empty_slabs mask.
+        // Touched ONLY on 0->1 and 1->0 transitions of live_allocs_.
+        SlabLifetimeHook lifetime_{};
+
         std::uint16_t next_block_generation_{1};
+
         bool address_index_sorted_{true};
     };
 
@@ -434,6 +451,33 @@ namespace spallocator
     // ---------------------------------------------------------------------------
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint64_t Slab<ElemSize, Alignment, Lock>::liveAllocationCount() const
+    {
+        typename lock_traits::guard_type guard(slab_lock);
+        return live_allocs_;
+    }
+
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline bool Slab<ElemSize, Alignment, Lock>::noteFreeLocked() noexcept
+    {
+        if (--live_allocs_ == 0 && lifetime_.non_empty_mask) [[unlikely]]
+        {
+            bool pinned = false;
+            if (*lifetime_.heap_owned)
+            {
+                lifetime_.handle_refs->fetch_add(1, std::memory_order_relaxed);
+                pinned = true;
+            }
+            lifetime_.non_empty_mask->fetch_and(
+                ~lifetime_.bit, std::memory_order_seq_cst);
+            return pinned;
+        }
+        return false;
+    }
+
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     std::size_t
     Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(std::size_t start,
                                                               std::size_t nblocks) const noexcept
@@ -506,6 +550,11 @@ namespace spallocator
             {
                 alloc_cursor_block_ = 0;
             }
+        }
+
+        if (live_allocs_++ == 0 && lifetime_.non_empty_mask) [[unlikely]]
+        {
+            lifetime_.non_empty_mask->fetch_or(lifetime_.bit, std::memory_order_seq_cst);
         }
 
         debug_println("Item allocated ({}/{}), block.freemap<{},{}>: {}",
@@ -689,7 +738,7 @@ namespace spallocator
 
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    void Slab<ElemSize, Alignment, Lock>::deallocateUnhintedLocked(std::byte* item)
+    bool Slab<ElemSize, Alignment, Lock>::deallocateUnhintedLocked(std::byte* item)
     {
         mlvlib::assert_lock_held(slab_lock);
 
@@ -754,18 +803,19 @@ namespace spallocator
         }
         debug_println("Item freed ({}/{}), block.freemap: {}",
                       resolved_block, item_index, printHex(blk.freemap()));
+        return noteFreeLocked();
     }
 
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    void Slab<ElemSize, Alignment, Lock>::deallocateItem(std::byte* item,
+    bool Slab<ElemSize, Alignment, Lock>::deallocateItem(std::byte* item,
                                                          std::uint32_t block_index,
                                                          std::uint16_t slot_index,
                                                          std::uint16_t block_generation)
     {
         if (!item) [[unlikely]]
         {
-            return;
+            return false;
         }
 
         typename lock_traits::guard_type guard(slab_lock);
@@ -819,7 +869,7 @@ namespace spallocator
             }
             debug_println("Item freed via hint ({}/{}), block.freemap: {}",
                           block_index, slot_index, printHex(blk.freemap()));
-            return;
+            return noteFreeLocked();
         }
 
         if (has_index != has_gen) [[unlikely]]
@@ -832,7 +882,7 @@ namespace spallocator
                 "Invalid item pointer; inconsistent block routing hint");
         }
 
-        deallocateUnhintedLocked(item);
+        return deallocateUnhintedLocked(item);
     }
 
 
