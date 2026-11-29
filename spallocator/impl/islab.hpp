@@ -39,25 +39,39 @@
 #include <limits>
 #include <string_view>
 
+#include "impl/helper.hpp"
+
+
 namespace spallocator
 {
 
     inline constexpr std::uint32_t kInvalidBlockIndex =
         std::numeric_limits<std::uint32_t>::max();
 
+
     // Optional PoolControlBlock hook bound once during Pool construction.
-    // Each slab owns a unique bit in non_empty_mask and flips it ONLY on
-    // 0->1 and 1->0 transitions (while holding its own slab lock), eliminating
-    // per-op Pool-global atomic counters. On 1->0 of a heap-owned Pool, the
-    // slab bumps handle_refs before clearing its bit so the Pool cannot be
-    // retired until deallocateItem unlocks and Pool::try_deallocate drops the pin.
+    // Each slab owns a unique bit in non_empty_mask, latched once on its first
+    // allocation (zero per-op Pool-global atomics in steady state). When a
+    // heap-owned Pool's Block or SlabProxy drains to 0 live items while
+    // handle_refs == 0, the slab pins handle_refs before unlocking so
+    // Pool::try_deallocate can safely probe retirement via release_handle_ref().
     struct SlabLifetimeHook
     {
         std::atomic<std::uint64_t>* non_empty_mask{nullptr};
         std::atomic<std::uint64_t>* handle_refs{nullptr};
         const bool* heap_owned{nullptr};
         std::uint64_t bit{0};
+
+        void publishActive() const noexcept;
+        bool isHeapOwned() const noexcept { return heap_owned != nullptr && *heap_owned; }
+        void pinHandleRef() const noexcept;
+
+        // Called while holding the slab/block lock after a live count hits 0 on a
+        // heap-owned Pool. Fences seq_cst against handle_refs and pins handle_refs
+        // iff the Pool is currently orphaned (handle_refs == 0).
+        SPALLOCATOR_COLD_NOINLINE bool tryPinIfOrphanedHeapPool() const noexcept;
     };
+
 
     // Result of allocateItem. For Slab, (block_index, slot_index,
     // block_generation) identify the owning Block and Slot so Pool can stash
@@ -76,19 +90,21 @@ namespace spallocator
         operator std::byte*() const noexcept { return ptr; }
     };
 
+
     class ISlab
     {
-    public: // methods
+    public: // core allocation & reclamation
+        virtual ~ISlab() = default;
+
         virtual AllocateItemResult allocateItem(std::size_t size) = 0;
 
         // Optional (block_index, slot_index, block_generation) hints: when
         // provided (Pool free with header_size >= 16 or compact-8), Slab indexes
-        // directly into blocks_[block_index] in O(1) and verifies generation +
+        // directly into its Block directory in O(1) and verifies generation +
         // exact slot address. When omitted (kInvalidBlockIndex / gen 0), Slab
         // falls back to O(log m) address-range lookup.
-        // Returns true iff this free transitioned a heap-owned Pool's slab from
-        // 1 -> 0 and temporarily pinned handle_refs (caller must release it
-        // after finishing all accesses to Pool).
+        // Returns true iff this free pinned handle_refs on a heap-owned Pool
+        // (caller must call release_handle_ref() after finishing all Pool accesses).
         virtual bool deallocateItem(std::byte* item,
                                     std::uint32_t block_index = kInvalidBlockIndex,
                                     std::uint16_t slot_index = 0,
@@ -98,6 +114,7 @@ namespace spallocator
         // (SlabProxy). Returns the number of Blocks deleted.
         virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
 
+    public: // observability & lifetime integration
         virtual std::size_t getAllocatedMemory() const { return 0; }
         virtual std::uint64_t liveAllocationCount() const = 0;
 
@@ -107,17 +124,47 @@ namespace spallocator
 
         virtual void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept = 0;
 
-        virtual ~ISlab() = default;
+        // --- Internal implementation ---
 
-    protected: // methods
+    protected: // construction
         ISlab() = default;
 
-    private: // methods
+    private: // non-copyable / non-movable
         ISlab(const ISlab&) = delete;
         ISlab& operator=(const ISlab&) = delete;
         ISlab(ISlab&&) = delete;
         ISlab& operator=(ISlab&&) = delete;
     };
+
+
+    // ---------------------------------------------------------------------------
+    // SlabLifetimeHook
+    // ---------------------------------------------------------------------------
+
+    inline void SlabLifetimeHook::publishActive() const noexcept
+    {
+        if (non_empty_mask != nullptr)
+        {
+            non_empty_mask->fetch_or(bit, std::memory_order_release);
+        }
+    }
+
+    inline void SlabLifetimeHook::pinHandleRef() const noexcept
+    {
+        handle_refs->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    inline bool SlabLifetimeHook::tryPinIfOrphanedHeapPool() const noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (handle_refs->load(std::memory_order_relaxed) == 0) [[unlikely]]
+        {
+            handle_refs->fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+
 
     // ---------------------------------------------------------------------------
     // AllocateItemResult
@@ -127,6 +174,7 @@ namespace spallocator
     {
         return block_index != kInvalidBlockIndex && block_generation != 0;
     }
+
 
     // ---------------------------------------------------------------------------
     // ISlab
