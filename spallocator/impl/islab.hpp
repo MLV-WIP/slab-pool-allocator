@@ -33,6 +33,7 @@
 #ifndef SPALLOCATOR_IMPL_ISLAB_HPP_
 #define SPALLOCATOR_IMPL_ISLAB_HPP_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -43,6 +44,20 @@ namespace spallocator
 
     inline constexpr std::uint32_t kInvalidBlockIndex =
         std::numeric_limits<std::uint32_t>::max();
+
+    // Optional PoolControlBlock hook bound once during Pool construction.
+    // Each slab owns a unique bit in non_empty_mask and flips it ONLY on
+    // 0->1 and 1->0 transitions (while holding its own slab lock), eliminating
+    // per-op Pool-global atomic counters. On 1->0 of a heap-owned Pool, the
+    // slab bumps handle_refs before clearing its bit so the Pool cannot be
+    // retired until deallocateItem unlocks and Pool::try_deallocate drops the pin.
+    struct SlabLifetimeHook
+    {
+        std::atomic<std::uint64_t>* non_empty_mask{nullptr};
+        std::atomic<std::uint64_t>* handle_refs{nullptr};
+        const bool* heap_owned{nullptr};
+        std::uint64_t bit{0};
+    };
 
     // Result of allocateItem. For Slab, (block_index, slot_index,
     // block_generation) identify the owning Block and Slot so Pool can stash
@@ -55,10 +70,7 @@ namespace spallocator
         std::uint16_t slot_index = 0;
         std::uint16_t block_generation = 0;
 
-        constexpr bool hasRoutingHint() const noexcept
-        {
-            return block_index != kInvalidBlockIndex && block_generation != 0;
-        }
+        constexpr bool hasRoutingHint() const noexcept;
 
         // Convenience for call sites that only need the slot / allocation base.
         operator std::byte*() const noexcept { return ptr; }
@@ -70,11 +82,14 @@ namespace spallocator
         virtual AllocateItemResult allocateItem(std::size_t size) = 0;
 
         // Optional (block_index, slot_index, block_generation) hints: when
-        // provided (Pool free with header_size >= 16), Slab indexes directly
-        // into blocks_[block_index] in O(1) and verifies generation + exact
-        // slot address. When omitted (kInvalidBlockIndex / gen 0), Slab falls
-        // back to O(log m) address-range lookup.
-        virtual void deallocateItem(std::byte* item,
+        // provided (Pool free with header_size >= 16 or compact-8), Slab indexes
+        // directly into blocks_[block_index] in O(1) and verifies generation +
+        // exact slot address. When omitted (kInvalidBlockIndex / gen 0), Slab
+        // falls back to O(log m) address-range lookup.
+        // Returns true iff this free transitioned a heap-owned Pool's slab from
+        // 1 -> 0 and temporarily pinned handle_refs (caller must release it
+        // after finishing all accesses to Pool).
+        virtual bool deallocateItem(std::byte* item,
                                     std::uint32_t block_index = kInvalidBlockIndex,
                                     std::uint16_t slot_index = 0,
                                     std::uint16_t block_generation = 0) = 0;
@@ -82,11 +97,15 @@ namespace spallocator
         // Release fully empty Blocks back to the OS. Default: no-op
         // (SlabProxy). Returns the number of Blocks deleted.
         virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
+
         virtual std::size_t getAllocatedMemory() const { return 0; }
+        virtual std::uint64_t liveAllocationCount() const = 0;
 
         // Read-only concurrency contract metadata for this backend.
         virtual bool isThreadSafe() const noexcept = 0;
         virtual std::string_view lockPolicyName() const noexcept = 0;
+
+        virtual void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept = 0;
 
         virtual ~ISlab() = default;
 
@@ -99,6 +118,15 @@ namespace spallocator
         ISlab(ISlab&&) = delete;
         ISlab& operator=(ISlab&&) = delete;
     };
+
+    // ---------------------------------------------------------------------------
+    // AllocateItemResult
+    // ---------------------------------------------------------------------------
+
+    inline constexpr bool AllocateItemResult::hasRoutingHint() const noexcept
+    {
+        return block_index != kInvalidBlockIndex && block_generation != 0;
+    }
 
     // ---------------------------------------------------------------------------
     // ISlab

@@ -36,11 +36,14 @@
 #include <atomic>
 #include <cstdint>
 
+#include "impl/islab.hpp"
+
 // Pool lifetime meta-management: control block, lifetime tokens, and handles.
 // Separated from pool.hpp so the allocator facade stays focused on routing.
 //
-// Methods that require a complete Pool (PoolHandle::create, and deleting a
-// heap-owned Pool on last handle drop) are defined in pool.hpp after class Pool.
+// Methods that require a complete Pool (PoolHandle::create, live_allocation_count,
+// and deleting a heap-owned Pool on last handle drop) are defined in pool.hpp
+// after class Pool.
 
 
 namespace spallocator
@@ -51,6 +54,12 @@ namespace spallocator
 
     // Shared side state for Pool lifetime vs handles / deleters.
     // Heap-allocated; outlives Pool when block_refs remain (arena path).
+    //
+    // Live-allocation tracking is dispersed into each Slab / SlabProxy (updated
+    // under its own existing lock). PoolControlBlock maintains only a 49-bit
+    // non_empty_slabs_ bitmask (bits 0..47 = size classes, bit 48 = large_slab)
+    // flipped exclusively on 0->1 and 1->0 slab transitions — zero per-op
+    // Pool-global atomics in steady state.
     class PoolControlBlock
     {
     public: // methods
@@ -64,15 +73,15 @@ namespace spallocator
         // Defined in pool.hpp (needs complete Pool).
         void release_handle_ref() noexcept;
 
-        void note_alloc() noexcept;
-        // Drops live_allocs; returns heap Pool to delete if handles also idle
-        // (caller must delete — may be `this` of an in-progress free).
-        Pool* note_free() noexcept;
+        // Bind a slab's disjoint bit in non_empty_slabs_ during Pool construction.
+        SlabLifetimeHook make_slab_hook(std::uint64_t bit) noexcept;
 
         bool is_alive() const noexcept;
         bool is_heap_owned() const noexcept;
         void set_heap_owned() noexcept;
         Pool* pool() const noexcept;
+        std::uint64_t non_empty_slabs() const noexcept;
+        // Defined in pool.hpp (delegates to Pool::live_allocation_count when alive).
         std::uint64_t live_allocation_count() const noexcept;
         std::uint64_t handle_ref_count() const noexcept;
         std::uint64_t block_ref_count() const noexcept;
@@ -89,13 +98,14 @@ namespace spallocator
         PoolControlBlock(PoolControlBlock&&) = delete;
         PoolControlBlock& operator=(PoolControlBlock&&) = delete;
 
-        // If heap-owned, alive, and both counts zero: claim death and return Pool*.
+        // If heap-owned, alive, and both handle_refs_ and non_empty_slabs_ are
+        // zero: claim death and return Pool*.
         Pool* try_retire() noexcept;
 
     private: // data members
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> handle_refs_{0};
-        std::atomic<std::uint64_t> live_allocs_{0};
+        std::atomic<std::uint64_t> non_empty_slabs_{0};
         std::atomic<bool> alive_{false};
         bool heap_owned_{false};
         Pool* pool_{nullptr};
@@ -149,7 +159,7 @@ namespace spallocator
         PoolHandle& operator=(PoolHandle&& other) noexcept;
 
         // Heap domain: new Pool marked heap-owned; retired when handle_refs and
-        // live_allocs are both zero. Defined in pool.hpp (needs complete Pool).
+        // non_empty_slabs are both zero. Defined in pool.hpp (needs complete Pool).
         static PoolHandle create();
 
         // nullptr if empty handle or pool already marked dead.
@@ -209,19 +219,14 @@ namespace spallocator
     }
 
 
-    inline void PoolControlBlock::note_alloc() noexcept
+    inline SlabLifetimeHook PoolControlBlock::make_slab_hook(std::uint64_t bit) noexcept
     {
-        live_allocs_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-
-    inline Pool* PoolControlBlock::note_free() noexcept
-    {
-        if (live_allocs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            return try_retire();
-        }
-        return nullptr;
+        return SlabLifetimeHook{
+            .non_empty_mask = &non_empty_slabs_,
+            .handle_refs = &handle_refs_,
+            .heap_owned = &heap_owned_,
+            .bit = bit,
+        };
     }
 
 
@@ -249,9 +254,9 @@ namespace spallocator
     }
 
 
-    inline std::uint64_t PoolControlBlock::live_allocation_count() const noexcept
+    inline std::uint64_t PoolControlBlock::non_empty_slabs() const noexcept
     {
-        return live_allocs_.load(std::memory_order_acquire);
+        return non_empty_slabs_.load(std::memory_order_acquire);
     }
 
 
@@ -280,11 +285,8 @@ namespace spallocator
         {
             return nullptr;
         }
-        if (handle_refs_.load(std::memory_order_acquire) != 0)
-        {
-            return nullptr;
-        }
-        if (live_allocs_.load(std::memory_order_acquire) != 0)
+        if (handle_refs_.load(std::memory_order_seq_cst) != 0 ||
+            non_empty_slabs_.load(std::memory_order_seq_cst) != 0)
         {
             return nullptr;
         }
@@ -292,14 +294,14 @@ namespace spallocator
         bool expected = true;
         if (!alive_.compare_exchange_strong(
                 expected, false,
-                std::memory_order_acq_rel, std::memory_order_acquire))
+                std::memory_order_seq_cst, std::memory_order_acquire))
         {
             return nullptr;
         }
 
         // Lost a race with a new handle or alloc — undo and abort retire.
-        if (handle_refs_.load(std::memory_order_acquire) != 0 ||
-            live_allocs_.load(std::memory_order_acquire) != 0)
+        if (handle_refs_.load(std::memory_order_seq_cst) != 0 ||
+            non_empty_slabs_.load(std::memory_order_seq_cst) != 0)
         {
             alive_.store(true, std::memory_order_release);
             return nullptr;

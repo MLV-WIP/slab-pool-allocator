@@ -35,6 +35,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -215,14 +216,16 @@ namespace spallocator
     }
 
 
-    // Hot-path success/fail tallies (alloc_ok / free_ok / *_fail). Off by
-    // default — each bump is a locked atomic RMW on every op. Enable with
-    // -DSPALLOCATOR_POOL_COUNTERS=1 or ./configure --enable-pool-counters.
-    // live_allocs_ (lifetime) and live_hwm_ (cheap relaxed max) stay on.
+    // Hot-path success/fail tallies (alloc_ok / free_ok / *_fail) and exact
+    // mid-flight live_hwm. Off by default — each bump is a locked atomic RMW on
+    // every op. Enable with -DSPALLOCATOR_POOL_COUNTERS=1 or
+    // ./configure --enable-pool-counters. When off, live_hwm tracks the peak
+    // live_allocations observed at stats() calls (matching retained_hwm).
 #ifndef SPALLOCATOR_POOL_COUNTERS
 #  define SPALLOCATOR_POOL_COUNTERS 0
 #endif
     inline constexpr bool kPoolCountersEnabled = (SPALLOCATOR_POOL_COUNTERS != 0);
+
 
     // Best-effort ops snapshot. Counters use relaxed atomics; fields may
     // not form a single transactional freeze under concurrency.
@@ -234,7 +237,7 @@ namespace spallocator
         std::uint64_t alloc_fail{0};           // size/align/cap/slab throws
         std::uint64_t free_ok{0};              // successful non-null frees
         std::uint64_t free_fail{0};            // try_deallocate returned false
-        std::uint64_t live_hwm{0};             // peak live_allocations (relaxed max)
+        std::uint64_t live_hwm{0};             // peak live_allocations (exact if kPoolCountersEnabled, else stats()-observed)
         std::uint64_t retained_hwm{0};         // peak retained_mapped_bytes observed
     };
 
@@ -300,10 +303,12 @@ namespace spallocator
         void initSlabs();
 
         ISlab* resolveSlab(std::size_t alloc_size, std::size_t alignment_class);
+        const ISlab* slabByBit(std::size_t bit) const noexcept;
 
         void note_alloc_ok() noexcept;
         void note_alloc_fail() noexcept;
         void note_free_ok() noexcept;
+        void undo_free_ok() noexcept;
         void note_free_fail() noexcept;
         void observe_live_hwm(std::uint64_t live) noexcept;
         void observe_retained_hwm(std::uint64_t retained_bytes) noexcept;
@@ -326,7 +331,7 @@ namespace spallocator
         std::array<std::unique_ptr<ISlab>, kLadder16Count> slabs16{};
         std::array<std::unique_ptr<ISlab>, kLadder32Count> slabs32{};
         std::array<std::unique_ptr<ISlab>, kLadder64Count> slabs64{};
-        SlabProxy large_slab;
+        std::unique_ptr<ISlab> large_slab;
 
 #if SPALLOCATOR_POOL_COUNTERS
         std::atomic<std::uint64_t> alloc_ok_{0};
@@ -345,13 +350,25 @@ namespace spallocator
 
     inline void PoolControlBlock::release_handle_ref() noexcept
     {
-        if (handle_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        if (handle_refs_.fetch_sub(1, std::memory_order_seq_cst) == 1)
         {
             if (Pool* doomed = try_retire())
             {
                 delete doomed;
             }
         }
+    }
+
+
+    inline std::uint64_t PoolControlBlock::live_allocation_count() const noexcept
+    {
+        if (!alive_.load(std::memory_order_acquire) ||
+            non_empty_slabs_.load(std::memory_order_acquire) == 0)
+        {
+            return 0;
+        }
+        Pool* p = pool_;
+        return p ? p->live_allocation_count() : 0;
     }
 
 
@@ -372,7 +389,7 @@ namespace spallocator
         const std::size_t index = selectClassIndex(alloc_size, alignment_class);
         if (index == kSlabIndexNpos)
         {
-            return &large_slab;
+            return large_slab.get();
         }
 
         // All alignment-class engines are eager and immutable for the pool lifetime.
@@ -439,7 +456,7 @@ namespace spallocator
 
         const std::size_t alignment_class = nativeAlignmentClass(alignment);
         const std::size_t class_index = selectClassIndex(alloc_size, alignment_class);
-        ISlab* slab = &large_slab;
+        ISlab* slab = large_slab.get();
         if (class_index != kSlabIndexNpos)
         {
             if (alignment_class <= kSlabNativeAlignment)
@@ -457,7 +474,7 @@ namespace spallocator
         }
         debug_println("Allocated {} bytes, alignment_class={}, slab={}",
                       alloc_size, alignment_class,
-                      (slab == &large_slab) ? "large_slab" : "size_class");
+                      (slab == large_slab.get()) ? "large_slab" : "size_class");
 
         AllocateItemResult item;
         try
@@ -534,7 +551,6 @@ namespace spallocator
             *pad_ptr = 0;
         }
 
-        control_->note_alloc();
         note_alloc_ok();
         return alloc.ptr + header_size;
     }
@@ -740,18 +756,29 @@ namespace spallocator
                 debug_println(
                     "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
                     alloc_size, static_cast<void*>(original_ptr), alignment_class,
-                    (slab == &large_slab) ? "large_slab" : "size_class");
+                    (slab == large_slab.get()) ? "large_slab" : "size_class");
             }
 
+            // Cache control_ and record free_ok_ BEFORE slab->deallocateItem():
+            // once deallocateItem unlocks the slab (and possibly clears its
+            // non_empty_slabs_ bit), another thread may retire and delete `this`
+            // immediately. Accessing `this` before deallocateItem establishes a
+            // strict happens-before edge (via slab_lock / non_empty_slabs_) with
+            // any concurrent deletion, and guarantees zero accesses to `this`
+            // after deallocateItem returns.
+            PoolControlBlock* const ctrl = control_;
+            note_free_ok();
+            bool pinned_for_retire = false;
             try
             {
-                slab->deallocateItem(original_ptr,
-                                     hint_block_index,
-                                     hint_slot_index,
-                                     hint_gen);
+                pinned_for_retire = slab->deallocateItem(original_ptr,
+                                                         hint_block_index,
+                                                         hint_slot_index,
+                                                         hint_gen);
             }
             catch (...)
             {
+                undo_free_ok();
 #if defined(SPALLOCATOR_HAS_ASAN)
                 ASAN_UNPOISON_MEMORY_REGION(original_ptr, header_size);
 #endif
@@ -775,13 +802,9 @@ namespace spallocator
 #endif
                 throw;
             }
-            // May return `this` for heap-owned idle pools — delete only after
-            // this method is done touching members.
-            Pool* doomed = control_->note_free();
-            note_free_ok();
-            if (doomed)
+            if (pinned_for_retire) [[unlikely]]
             {
-                delete doomed;
+                ctrl->release_handle_ref();
             }
             return true;
         }
@@ -857,9 +880,57 @@ namespace spallocator
     }
 
 
+    inline const ISlab* Pool::slabByBit(std::size_t bit) const noexcept
+    {
+        if (bit < kLadder16Count)
+        {
+            return slabs16[bit].get();
+        }
+        bit -= kLadder16Count;
+        if (bit < kLadder32Count)
+        {
+            return slabs32[bit].get();
+        }
+        bit -= kLadder32Count;
+        if (bit < kLadder64Count)
+        {
+            return slabs64[bit].get();
+        }
+        bit -= kLadder64Count;
+        if (bit == 0)
+        {
+            return large_slab.get();
+        }
+        return nullptr;
+    }
+
+
     inline std::uint64_t Pool::live_allocation_count() const noexcept
     {
-        return control_ ? control_->live_allocation_count() : 0;
+        std::uint64_t mask = control_ ? control_->non_empty_slabs() : 0;
+        std::uint64_t total = 0;
+        while (mask != 0)
+        {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            if (const ISlab* slab = slabByBit(bit))
+            {
+                total += slab->liveAllocationCount();
+            }
+            mask &= (mask - 1);
+        }
+        return total;
+    }
+
+
+    inline void Pool::observe_live_hwm(std::uint64_t live) noexcept
+    {
+        std::uint64_t cur = live_hwm_.load(std::memory_order_relaxed);
+        while (live > cur &&
+               !live_hwm_.compare_exchange_weak(
+                   cur, live,
+                   std::memory_order_relaxed, std::memory_order_relaxed))
+        {
+        }
     }
 
 
@@ -875,24 +946,16 @@ namespace spallocator
     }
 
 
-    inline void Pool::observe_live_hwm(std::uint64_t live) noexcept
-    {
-        // Best-effort peak: relaxed load/store (no CAS). Concurrent allocs may
-        // rarely under-report HWM; PoolStats already documents that looseness.
-        const std::uint64_t cur = live_hwm_.load(std::memory_order_relaxed);
-        if (live > cur)
-        {
-            live_hwm_.store(live, std::memory_order_relaxed);
-        }
-    }
-
-
     inline void Pool::note_alloc_ok() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
-        alloc_ok_.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t a = alloc_ok_.fetch_add(1, std::memory_order_relaxed) + 1;
+        const std::uint64_t f = free_ok_.load(std::memory_order_relaxed);
+        if (a > f)
+        {
+            observe_live_hwm(a - f);
+        }
 #endif
-        observe_live_hwm(live_allocation_count());
     }
 
 
@@ -908,6 +971,14 @@ namespace spallocator
     {
 #if SPALLOCATOR_POOL_COUNTERS
         free_ok_.fetch_add(1, std::memory_order_relaxed);
+#endif
+    }
+
+
+    inline void Pool::undo_free_ok() noexcept
+    {
+#if SPALLOCATOR_POOL_COUNTERS
+        free_ok_.fetch_sub(1, std::memory_order_relaxed);
 #endif
     }
 
@@ -1036,6 +1107,26 @@ namespace spallocator
         slabs64[13] = makePoolSlab<8192, 64, Lock>();
         slabs64[14] = makePoolSlab<12288, 64, Lock>();
         slabs64[15] = makePoolSlab<16384, 64, Lock>();
+        large_slab = std::make_unique<SlabProxy<Lock>>();
+
+        // Bind each slab to its disjoint bit in control_->non_empty_slabs_:
+        // bits 0..15 = slabs16, 16..31 = slabs32, 32..47 = slabs64, 48 = large_slab.
+        static_assert(kLadder16Count + kLadder32Count + kLadder64Count + 1 <= 64,
+            "PoolControlBlock::non_empty_slabs_ holds at most 64 slab bits");
+        std::size_t bit_index = 0;
+        for (auto& slab : slabs16)
+        {
+            slab->bindLifetimeHook(control_->make_slab_hook(std::uint64_t{1} << bit_index++));
+        }
+        for (auto& slab : slabs32)
+        {
+            slab->bindLifetimeHook(control_->make_slab_hook(std::uint64_t{1} << bit_index++));
+        }
+        for (auto& slab : slabs64)
+        {
+            slab->bindLifetimeHook(control_->make_slab_hook(std::uint64_t{1} << bit_index++));
+        }
+        large_slab->bindLifetimeHook(control_->make_slab_hook(std::uint64_t{1} << bit_index));
     }
 
 
