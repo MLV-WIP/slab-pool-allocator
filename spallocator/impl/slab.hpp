@@ -34,18 +34,21 @@
 #define SPALLOCATOR_IMPL_SLAB_HPP_
 
 #include <algorithm>
-#include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -53,14 +56,25 @@
 #include "impl/dyn_bitset.hpp"
 #include "impl/helper.hpp"
 #include "impl/islab.hpp"
-#include "impl/segmented_array.hpp"
 #include "impl/slab_mutex.hpp"
 
-// Toggle for Stage B2-split sub-variant benchmarking:
-//   1 = B2-split-affinity (1-lock fast path via thread-local preferred Block hint)
-//   0 = B2-split-basic    (2-step slab_lock -> block.lock on every allocateItem)
-#ifndef SPALLOCATOR_SPLIT_TLS_AFFINITY
-#  define SPALLOCATOR_SPLIT_TLS_AFFINITY 1
+// Number of independent sub-slab shards per thread-safe Slab:
+//   0 (default): auto-size at runtime from std::thread::hardware_concurrency(),
+//                rounded up to a power of two (2x cores, clamped to
+//                [SPALLOCATOR_MIN_AUTO_SLAB_SHARDS, SPALLOCATOR_MAX_SLAB_SHARDS]).
+//   1..64 (power of two): force a fixed shard count for thread-safe policies.
+// Non-thread-safe policies (NullLock) always compile with 1 shard so sharding,
+// thread-id lookup, and shard-id bit-packing compile out completely.
+#ifndef SPALLOCATOR_SLAB_SHARDS
+#  define SPALLOCATOR_SLAB_SHARDS 0
+#endif
+
+#ifndef SPALLOCATOR_MIN_AUTO_SLAB_SHARDS
+#  define SPALLOCATOR_MIN_AUTO_SLAB_SHARDS 8
+#endif
+
+#ifndef SPALLOCATOR_MAX_SLAB_SHARDS
+#  define SPALLOCATOR_MAX_SLAB_SHARDS 64
 #endif
 
 
@@ -92,25 +106,77 @@ namespace spallocator
             throw std::invalid_argument(msg);
         }
 
-        // Direct-mapped thread-local Block affinity cache shared across all Slab
-        // instances on this thread. `slab` is compared for pointer identity only
-        // and never dereferenced, so no cleanup or epoch synchronization is needed
-        // on ~Slab() or thread exit; every hint is validated against blocks_.capacity()
-        // and LockedBlock::block.isLive()/hasFree() under the Block's own lock.
-        struct ThreadBlockHint
+        // Per-thread preferred shard hint. Initialized from a monotonic counter
+        // so the main thread starts on shard 0 and the first K threads start on
+        // disjoint shards with zero collisions. Updated adaptively when try_lock()
+        // hopping moves a thread away from a contended or preempted shard.
+        inline std::size_t& currentThreadShardHint() noexcept
         {
-            const void* slab{nullptr};
-            std::uint32_t block_index{0};
-        };
+            static std::atomic<std::size_t> next_index{0};
+            static thread_local std::size_t my_shard =
+                next_index.fetch_add(1, std::memory_order_relaxed);
+            return my_shard;
+        }
 
-        inline constexpr std::size_t kThreadBlockHintSlots = 64;
-
-        inline ThreadBlockHint& threadBlockHintSlot(const void* slab) noexcept
+        // Resolve the default runtime shard count for thread-safe Slabs (cached
+        // once per process). Over-sizing to ~2x hardware_concurrency() gives
+        // try_lock() hopping immediate uncontended headroom even under heavy
+        // oversubscription, while lazy secondary-shard allocation keeps unused
+        // shards at 0 mapped Blocks.
+        inline std::size_t defaultShardCount() noexcept
         {
-            static thread_local std::array<ThreadBlockHint, kThreadBlockHintSlots> table{};
-            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(slab);
-            const std::size_t slot = ((addr >> 6) ^ (addr >> 12)) & (kThreadBlockHintSlots - 1);
-            return table[slot];
+            static constexpr std::size_t kConfigured =
+                static_cast<std::size_t>(SPALLOCATOR_SLAB_SHARDS);
+            static constexpr std::size_t kMinAuto =
+                static_cast<std::size_t>(SPALLOCATOR_MIN_AUTO_SLAB_SHARDS);
+            static constexpr std::size_t kMaxShards =
+                static_cast<std::size_t>(SPALLOCATOR_MAX_SLAB_SHARDS);
+
+            if constexpr (kConfigured != 0)
+            {
+                return kConfigured;
+            }
+            else
+            {
+                static const std::size_t detected = []() noexcept -> std::size_t {
+                    const unsigned int hw = std::thread::hardware_concurrency();
+                    if (hw == 0)
+                    {
+                        return kMinAuto;
+                    }
+                    const std::size_t target = std::bit_ceil(static_cast<std::size_t>(hw) * 2u);
+                    return std::clamp(target, kMinAuto, kMaxShards);
+                }();
+                return detected;
+            }
+        }
+
+        inline std::size_t normalizeShardCount(std::size_t requested) noexcept
+        {
+            static constexpr std::size_t kMaxShards =
+                static_cast<std::size_t>(SPALLOCATOR_MAX_SLAB_SHARDS);
+            if (requested == 0)
+            {
+                return defaultShardCount();
+            }
+            if (requested >= kMaxShards)
+            {
+                return kMaxShards;
+            }
+            return std::bit_ceil(requested);
+        }
+
+        // Geometric capacity reservation so pre-reserving for strong exception
+        // safety preserves O(1) amortized growth (std::vector::reserve(n + 1)
+        // grows linearly on libstdc++).
+        template<typename Vec>
+        inline void reserveGeometric(Vec& vec, std::size_t min_cap)
+        {
+            if (vec.capacity() < min_cap)
+            {
+                const std::size_t doubled = vec.capacity() * 2;
+                vec.reserve(doubled > min_cap ? doubled : min_cap);
+            }
         }
     } // namespace detail
 
@@ -118,16 +184,44 @@ namespace spallocator
     // Compound key: every slot is Alignment-aligned because each Block uses
     // align_val_t{Alignment} and ElemSize is a multiple of Alignment.
     //
-    // Concurrency architecture (Stage B2-split):
-    //   - Pointer-stable geometric Block directory (`blocks_`): once allocated,
-    //     a LockedBlock never moves until ~Slab(), allowing lock-free O(1)
-    //     blocks_[idx] lookup after an acquire load of blocks_.capacity().
-    //   - Strict lock hierarchy:
-    //       Level 1: slab_lock        (directory growth, availability map, trim, address_index)
-    //       Level 2: LockedBlock.lock (Block freemap, live_count_, buffer_, alloc_cursor_slot;
-    //                                  when locking two Blocks in trim relocation, lower idx first)
-    //   - Steady-state allocateItem (via TLS hint) and hinted deallocateItem touch
-    //     ONLY the target Block's lock (zero slab_lock and zero Pool-global atomics).
+    // Relationship between Slab, Shard, and Block:
+    //
+    //   Slab<ElemSize, Alignment, Lock>
+    //    ├── primary_shard_ (Shard[0], inline — zero extra heap alloc in ST)
+    //    └── shard_dir_.secondary_shards (Shard[1..K-1], lazily allocated on first MT touch)
+    //          │
+    //          ▼   Each Shard (64B cache-line aligned, owns one independent Lock)
+    //         Shard[s]
+    //          ├── lock, blocks_, alloc_cursor_{block,slot}_, live_allocs_   [hot]
+    //          ├── block_available_map_, address_index_, trimmed_blocks_     [cold]
+    //          └── blocks_[0 .. M-1]
+    //                │
+    //                ▼   Each live Block owns one aligned OS buffer (block_bytes)
+    //               Block[local_idx]
+    //                ├── freemap_ (bitmask of occupied slots), generation_
+    //                └── buffer_ ──► [ Slot 0 | Slot 1 | ... | Slot N-1 ]
+    //                                 (each slot is ElemSize bytes, Alignment-aligned)
+    //
+    //   Encoded routing hint: block_index = (local_idx << shard_dir_.shard_bits) | s
+    //
+    // Concurrency architecture (Stage B2-sharded, dynamic lazy shards + hopping):
+    //   - Thread-safe Slabs partition Blocks across K cache-line-aligned Shards,
+    //     where K defaults to clamp(bit_ceil(2 * hardware_concurrency()), 8, 64)
+    //     (or an explicit SPALLOCATOR_SLAB_SHARDS / constructor override).
+    //     NullLock compiles with K = 1 so all sharding compiles out completely.
+    //   - Shard 0 lives inline inside Slab; Shards 1..K-1 are heap-allocated once
+    //     on first multi-threaded touch (wait-free acquire load on the fast path),
+    //     and each shard's blocks_ remains empty until allocated from, preserving
+    //     cold / single-threaded RSS and compact sizeof(Slab).
+    //   - Steady-state allocateItem() tries shard.lock.try_lock() on the thread's
+    //     preferred shard; on contention (thread collision or lock-holder
+    //     preemption under oversubscription), it hops across up to kMaxHopProbes
+    //     neighboring shards with try_lock() and updates its preferred shard,
+    //     blocking only when all probed shards are simultaneously busy.
+    //   - Routing hints pack `(local_idx << shard_bits_) | shard_id` into
+    //     block_index so shard 0 / local 0 encodes as 0, and even at K = 64
+    //     (6 shard bits) the 20-bit compact-8 header still addresses 16,384
+    //     Blocks/shard (128 MiB/shard, 8 GiB/class) with zero header expansion.
     template<std::size_t ElemSize,
              std::size_t Alignment = 16,
              mlvlib::BasicLockable Lock = DefaultSlabLock>
@@ -139,10 +233,13 @@ namespace spallocator
         using block_type = Block<ElemSize, Alignment>;
 
     public: // Pool / ISlab interface
-        // preallocate_first_block: map one data block at construction (warm
-        // start). false leaves the engine empty until the first allocateItem
-        // (Pool uses this for large / high-align classes — see pool.hpp).
-        explicit Slab(bool preallocate_first_block = false);
+        // preallocate_first_block: map one data block in primary_shard_ (shard 0)
+        // at construction (warm start). false leaves all shards empty until the
+        // first allocateItem.
+        // shard_count: 0 selects defaultShardCount() (runtime hw_concurrency or
+        // SPALLOCATOR_SLAB_SHARDS); non-zero overrides K for this Slab (rounded
+        // up to a power of two in [1, kMaxShardCount], ignored for NullLock).
+        explicit Slab(bool preallocate_first_block = false, std::size_t shard_count = 0);
         ~Slab() override;
 
         AllocateItemResult allocateItem(std::size_t size) override;
@@ -152,8 +249,9 @@ namespace spallocator
                             std::uint16_t block_generation = 0) override;
 
         // Release backing buffers of fully empty Blocks back to the OS while
-        // retaining at least keep_min live Blocks (clamped to >= 1). Block
-        // indices remain stable; trimmed shells are reused in O(1) on growth.
+        // retaining at least keep_min total live Blocks (clamped to >= 1).
+        // Shards are reclaimed high-to-low so secondary shards drain completely
+        // to 0 Blocks while shard 0 retains the warm Block.
         std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1) override;
 
         std::size_t getAllocatedMemory() const override { return getBlockCount() * block_bytes; }
@@ -168,51 +266,99 @@ namespace spallocator
         constexpr std::size_t getElemSize() const noexcept { return ElemSize; }
         constexpr std::size_t getAlignment() const noexcept { return Alignment; }
         constexpr std::size_t getAllocSize() const noexcept { return block_bytes; }
-        std::size_t getBlockCount() const noexcept { return live_block_count_.load(std::memory_order_relaxed); }
-        std::size_t getBlockCapacity() const noexcept { return blocks_.capacity(); }
+        std::size_t getShardCount() const noexcept;
+        std::size_t getBlockCount() const noexcept { return total_live_blocks_.load(std::memory_order_relaxed); }
+        std::size_t getBlockCapacity() const noexcept;
         std::size_t getAvailabilityMapBytes() const noexcept;
 
         // `slot_base` must be an exact Slot start (not a Pool user pointer).
-        // O(1) when 1 live Block; O(log m) contiguous binary search via address_index_.
+        // Returns the encoded block_index matching AllocateItemResult::block_index.
         std::optional<std::size_t> findBlockForSlot(std::byte* slot_base) const;
 
         // --- Internal implementation ---
 
     private: // types
-        // Per-Block wrapper adding a per-Block lock and local next-fit cursor.
-        // For thread-safe locks, align to 64 B so adjacent Blocks never false-share
-        // a cache line; for NullLock, keep tight alignment for ST spatial locality.
-        struct alignas(lock_traits::is_thread_safe ? 64 : alignof(block_type)) LockedBlock
-        {
-            block_type block{};
-            std::uint16_t alloc_cursor_slot{0};
-
-            // True while block_available_map_[idx] == 0 for a live, previously-full
-            // Block (guarded by lb.lock; reconciled under slab_lock -> lb.lock once
-            // free slots reach kReuseThreshold).
-            bool unlisted_full{false};
-
-            MLVLIB_NO_UNIQUE_ADDRESS mutable Lock lock{};
-        };
-
+        // Compact {base, local_block_index} entry stored in each shard's
+        // lazily-sorted address_index_ so unhinted deallocateItem() and
+        // findBlockForSlot() can resolve any slot pointer to its local Block
+        // via binary search without scanning blocks_.
         struct BlockAddrEntry
         {
             std::byte* base{nullptr};
             std::uint32_t block_index{0};
         };
 
-        struct RawBufferGuard
+        // Self-contained sub-slab shard. Cache-line aligned for thread-safe locks
+        // so adjacent shards never false-share; compactly aligned for NullLock.
+        // Hot fields are packed into the first 64-byte cache line; cold metadata
+        // (growth, availability map, trim, unhinted address index) follows.
+        struct alignas(lock_traits::is_thread_safe ? 64 : alignof(void*)) Shard
         {
-            std::byte* ptr{nullptr};
+            // Hot cache line: lock placed first so std::mutex (40B) never splits
+            // across a 64-byte boundary; lock + blocks_ (24B) fill line 0 exactly
+            // for std::mutex, while SpinLock/NullLock fit all hot fields in line 0.
+            MLVLIB_NO_UNIQUE_ADDRESS mutable Lock lock{};
+            std::vector<block_type> blocks_;
+            std::size_t alloc_cursor_block_{0};
+            std::uint64_t live_allocs_{0};
+            std::uint16_t alloc_cursor_slot_{0};
+            std::uint16_t next_block_generation_{1};
+            bool address_index_sorted_{true};
 
-            RawBufferGuard() noexcept = default;
-            explicit RawBufferGuard(std::byte* p) noexcept : ptr(p) {}
-            ~RawBufferGuard() noexcept;
+            // Cold metadata: touched only on full<->available edges, growth, trim,
+            // diagnostics, or unhinted frees.
+            DynBitset block_available_map_;
+            std::atomic<std::size_t> live_block_count_{0};
+            std::vector<BlockAddrEntry> address_index_;
+            std::vector<std::uint32_t> trimmed_blocks_;
+        };
 
-            RawBufferGuard(const RawBufferGuard&) = delete;
-            RawBufferGuard& operator=(const RawBufferGuard&) = delete;
+        // Read-mostly directory for lazily-allocated secondary shards (1..K-1).
+        // Lives in a separate cache line after primary_shard_ so worker threads
+        // reading secondary_shards/shard_mask/shard_bits never false-share with
+        // shard 0's hot lock and cursor. Hot read-mostly fields are packed first
+        // ahead of the cold init_lock. Omitted via EBO when !kCanShard.
+        struct DynamicShardDir
+        {
+            std::atomic<Shard*> secondary_shards{nullptr};
+            std::size_t shard_mask{0};
+            std::uint8_t shard_bits{0};
 
-            std::byte* release() noexcept;
+            // Cold: touched only once on first MT touch and in ~Slab().
+            std::unique_ptr<Shard[]> secondary_owner{};
+            MLVLIB_NO_UNIQUE_ADDRESS mutable Lock init_lock{};
+        };
+
+        struct EmptyShardDir
+        {
+        };
+
+        // Custom deleter for RawBufferPtr, which stages an aligned OS Block
+        // buffer allocated outside shard.lock. Keeping ownership in a unique_ptr
+        // ensures the buffer is freed outside all locks on exception or if
+        // another thread freed a slot while we allocated the OS buffer.
+        struct RawBufferDeleter
+        {
+            void operator()(std::byte* ptr) const noexcept { block_type::freeRawBuffer(ptr); }
+        };
+        using RawBufferPtr = std::unique_ptr<std::byte, RawBufferDeleter>;
+
+        // Transactional rollback guard for a single reserved slot against
+        // total_live_blocks_ (max_blocks budget) held while allocating a new OS
+        // buffer outside shard.lock. Calls fetch_sub(1) on scope exit unless
+        // commit() is invoked after the Block is published into its shard.
+        struct BlockBudgetGuard
+        {
+            std::atomic<std::size_t>* counter{nullptr};
+
+            BlockBudgetGuard() noexcept = default;
+            explicit BlockBudgetGuard(std::atomic<std::size_t>* c) noexcept : counter(c) {}
+            ~BlockBudgetGuard() noexcept;
+
+            BlockBudgetGuard(const BlockBudgetGuard&) = delete;
+            BlockBudgetGuard& operator=(const BlockBudgetGuard&) = delete;
+
+            void commit() noexcept { counter = nullptr; }
         };
 
     private: // non-copyable / non-movable
@@ -221,137 +367,135 @@ namespace spallocator
         Slab(Slab&&) = delete;
         Slab& operator=(Slab&&) = delete;
 
+    private: // internal helpers — sharding & index encoding
+        Shard* tryGetShard(std::size_t shard_id) noexcept;
+        const Shard* tryGetShard(std::size_t shard_id) const noexcept;
+        Shard& getOrCreateShard(std::size_t shard_id);
+        SPALLOCATOR_COLD_NOINLINE Shard* initSecondaryShards();
+        Shard* ensureSecondaryShards();
+
+        std::uint32_t encodeBlockIndex(std::size_t shard_id, std::size_t local_idx) const noexcept;
+        std::pair<std::size_t, std::size_t> decodeBlockIndex(
+            std::uint32_t block_index) const noexcept;
+
     private: // internal helpers — allocation
-        // Try to allocate one slot directly from `block_index` using ONLY lb.lock.
-        SPALLOCATOR_ALWAYS_INLINE AllocateItemResult tryAllocateFromBlock(std::size_t block_index) noexcept;
+        SPALLOCATOR_ALWAYS_INLINE AllocateItemResult tryAllocateInShardLocked(
+            Shard& shard, std::size_t shard_id) noexcept;
 
-        // Scan block_available_map_ under slab_lock -> lb.lock, lazily clearing
-        // stale 1-bits and returning the first allocated slot (or empty result).
-        AllocateItemResult tryAllocateFromAvailableMapLocked() noexcept;
+        SPALLOCATOR_ALWAYS_INLINE AllocateItemResult allocateSlotFromBlockLocked(
+            Shard& shard, std::size_t shard_id, std::size_t local_idx, block_type& blk) noexcept;
 
-        // Cold miss / growth path: picks another available Block or allocates a new
-        // backing buffer outside all locks, publishes it, and allocates one slot.
-        SPALLOCATOR_COLD_NOINLINE AllocateItemResult allocateSlow();
+        SPALLOCATOR_COLD_NOINLINE std::size_t findAvailableBlockLocked(
+            const Shard& shard, std::size_t start, std::size_t nblocks) const noexcept;
 
-        // Cold block-availability word scan. Caller holds slab_lock.
-        SPALLOCATOR_COLD_NOINLINE std::size_t
-        findAvailableBlockLocked(std::size_t start, std::size_t nblocks) const noexcept;
+        // Contended try_lock() shard-hopping path: probes up to kMaxHopProbes
+        // neighboring shards without blocking, updating pref_ref on success, and
+        // falls back to blocking on start_shard only if all probed shards are busy.
+        SPALLOCATOR_NOINLINE AllocateItemResult allocateContended(
+            std::size_t& pref_ref, std::size_t start_shard);
 
-        // Reconcile block_available_map_[block_index] with lb.block.hasFree()
-        // under strict slab_lock -> lb.lock ordering.
-        SPALLOCATOR_COLD_NOINLINE void syncBlockAvailability(std::size_t block_index) noexcept;
+        // Cold growth / work-stealing path when the chosen shard has no free slot.
+        SPALLOCATOR_COLD_NOINLINE AllocateItemResult allocateSlow(std::size_t shard_id);
 
-        // Attach `raw_buf` to `blocks_[idx]` under lb.lock and optionally allocate
-        // slot 0 atomically. Returns {now_full, alloc_result}. Caller holds slab_lock.
-        std::pair<bool, AllocateItemResult> attachAndMaybeAllocateLocked(
-            std::size_t idx,
-            RawBufferGuard& raw_buf,
-            std::uint16_t gen,
-            bool allocate_first_slot) noexcept;
+        bool tryReserveBlockBudget() noexcept;
 
         // Publish a pre-allocated buffer into a trimmed Block (O(1)) or append
-        // a new Block. Caller must hold slab_lock. Returns {block_index, alloc_result}.
-        std::pair<std::size_t, AllocateItemResult>
-        publishBlockBuffer(RawBufferGuard& raw_buf, bool allocate_first_slot);
+        // a new Block inside `shard`. Caller must hold shard.lock and a reserved
+        // max_blocks budget slot. Returns {local_block_index, alloc_result}.
+        std::pair<std::size_t, AllocateItemResult> publishBlockBufferLocked(
+            Shard& shard,
+            std::size_t shard_id,
+            RawBufferPtr& raw_buf,
+            bool allocate_first_slot);
+
+        static std::uint16_t nextBlockGenerationLocked(Shard& shard) noexcept;
 
         // Latch this Slab's bit in PoolControlBlock::non_empty_slabs_ once on
         // the very first allocation into this Slab (never runs again in steady state).
         SPALLOCATOR_COLD_NOINLINE void publishSlabActive() noexcept;
 
-    private: // internal helpers — deallocation & address index
-        // Unhinted free path (direct unhinted Slab calls or fallback).
-        // Acquires slab_lock -> lb.lock.
+    private: // internal helpers — deallocation, reclaim & address index
+        void reclaimShardLocked(Shard& shard,
+                                std::size_t keep_min,
+                                std::vector<std::byte*>& to_free);
+
         SPALLOCATOR_NOINLINE bool deallocateUnhinted(std::byte* item);
 
-        // Lookup owning Block index via address_index_, lazily sorting if needed.
-        // Caller must hold slab_lock.
-        std::optional<std::size_t> findBlockForSlotLocked(std::byte* slot_base) noexcept;
+        // Try to free `item` within `shard` (caller holds shard.lock).
+        // Returns {found_in_shard, pinned_for_retirement}. Throws std::invalid_argument
+        // if `item` falls inside a live Block of this shard but is misaligned or double-freed.
+        std::pair<bool, bool> tryDeallocateUnhintedInShardLocked(Shard& shard, std::byte* item);
 
-        // Binary search over a sorted address_index_.
-        std::optional<std::size_t> binarySearchAddressIndex(std::byte* slot_base) const noexcept;
-
-        // Append a (base, block_index) pair to address_index_ in O(1), marking
-        // address_index_sorted_ false if out of ascending order. Caller must have
-        // reserved capacity so append cannot throw.
-        void appendAddressEntryNoThrow(std::byte* base, std::uint32_t block_index) noexcept;
+        std::optional<std::size_t> findBlockForSlotInShardLocked(
+            Shard& shard, std::byte* slot_base) noexcept;
+        std::optional<std::size_t> findBlockForSlotInShardConstLocked(
+            const Shard& shard, std::byte* slot_base) const noexcept;
+        static std::optional<std::size_t> binarySearchAddressIndex(
+            const Shard& shard, std::byte* slot_base) noexcept;
+        static void appendAddressEntryNoThrow(
+            Shard& shard, std::byte* base, std::uint32_t local_idx) noexcept;
 
     private: // compile-time constants
         static constexpr std::size_t block_bytes{block_type::block_bytes};
         static constexpr std::size_t slots_per_block{block_type::slots_per_block};
         static constexpr std::size_t max_blocks{kMaxClassBytes / block_bytes};
-        // Minimum free slots before a previously-full (unlisted) Block re-enters
-        // block_available_map_. Prevents (N-1)<->N edge thrashing on slab_lock
-        // under random-index eviction while capping extra headroom at <= 25% (<= 32 slots).
-        static constexpr std::size_t kReuseThreshold{
-            !lock_traits::is_thread_safe
-                ? 1
-                : ((slots_per_block / 4 > 32)
-                       ? 32
-                       : ((slots_per_block / 4 > 0) ? (slots_per_block / 4) : 1))};
-        static constexpr std::size_t kFirstSegmentShift{3}; // segment 0 holds 8 Blocks
-        static constexpr std::size_t kMaxSegments{18};      // up to 2,097,144 Blocks
-        using BlockDirectory = SegmentedArray<LockedBlock, kFirstSegmentShift, kMaxSegments>;
+        static constexpr std::size_t kConfiguredShards{
+            static_cast<std::size_t>(SPALLOCATOR_SLAB_SHARDS)};
+        static constexpr std::size_t kMinAutoShards{
+            static_cast<std::size_t>(SPALLOCATOR_MIN_AUTO_SLAB_SHARDS)};
+        static constexpr std::size_t kMaxShardCount{
+            static_cast<std::size_t>(SPALLOCATOR_MAX_SLAB_SHARDS)};
+        static constexpr std::size_t kMaxShardBits{
+            static_cast<std::size_t>(std::countr_zero(kMaxShardCount))};
+        static constexpr bool kCanShard{
+            lock_traits::is_thread_safe && (kConfiguredShards != 1)};
+        static constexpr std::size_t kMaxHopProbes{8};
+
+        static_assert(kMaxShardCount >= 1 && kMaxShardCount <= 64 &&
+                          (kMaxShardCount & (kMaxShardCount - 1)) == 0,
+                      "SPALLOCATOR_MAX_SLAB_SHARDS must be a power of two in [1, 64]");
+        static_assert(kMinAutoShards >= 1 && kMinAutoShards <= kMaxShardCount &&
+                          (kMinAutoShards & (kMinAutoShards - 1)) == 0,
+                      "SPALLOCATOR_MIN_AUTO_SLAB_SHARDS must be a power of two in [1, SPALLOCATOR_MAX_SLAB_SHARDS]");
+        static_assert(kConfiguredShards == 0 ||
+                          (kConfiguredShards >= 1 && kConfiguredShards <= kMaxShardCount &&
+                           (kConfiguredShards & (kConfiguredShards - 1)) == 0),
+                      "SPALLOCATOR_SLAB_SHARDS must be 0 (auto) or a power of two in [1, SPALLOCATOR_MAX_SLAB_SHARDS]");
         static_assert(max_blocks >= 1,
-            "kMaxClassBytes must allow at least one Block of this ElemSize");
-        static_assert(max_blocks <= std::numeric_limits<std::uint32_t>::max(),
-            "max_blocks must fit in uint32_t block_index routing hint");
-        static_assert(max_blocks <= BlockDirectory::kMaxElements,
-            "kMaxSegments too small for max_blocks");
+                      "kMaxClassBytes must allow at least one Block of this ElemSize");
+        static_assert(max_blocks <= (std::numeric_limits<std::uint32_t>::max() >> kMaxShardBits),
+                      "max_blocks << kMaxShardBits must fit in uint32_t block_index routing hint");
 
     private: // data members (ordered for cache locality & EBO)
-        // Read-mostly hot directory (written only on growth/trim; read on every
-        // fast-path alloc and hinted free without taking slab_lock).
-        BlockDirectory blocks_;
+        // Shard 0 lives inline so single-threaded Slabs never heap-allocate
+        // secondary shards. Its 64B alignment also isolates it from the
+        // read-mostly metadata below.
+        Shard primary_shard_{};
 
-        // Next-fit / round-robin Block cursor (used directly on NullLock fast path
-        // and as round-robin start index under slab_lock on thread-safe misses).
-        std::size_t alloc_cursor_block_{0};
+        MLVLIB_NO_UNIQUE_ADDRESS
+        std::conditional_t<kCanShard, DynamicShardDir, EmptyShardDir> shard_dir_{};
 
-        // Placed between 8-byte-aligned fields so [[no_unique_address]] collapses
-        // NullLock to 0 bytes in NDEBUG while keeping sizeof(NullLock) < sizeof(SpinLock).
-        MLVLIB_NO_UNIQUE_ADDRESS mutable Lock slab_lock{};
-
-        // Slab-lock-protected metadata (cold in steady state; touched only on
-        // Block full<->available edges, growth, trim, stats, or unhinted free).
-        DynBitset block_available_map_;
-        std::atomic<std::size_t> live_block_count_{0};
-
-        // Sorted contiguous (base, block_index) array used ONLY for hint-less frees
-        // and findBlockForSlot().
-        std::vector<BlockAddrEntry> address_index_;
-
-        // LIFO stack of trimmed Block indices (buffer_ == nullptr) for O(1) refill.
-        std::vector<std::uint32_t> trimmed_blocks_;
+        // Exact sum of live Blocks across all shards (updated only on rare Block
+        // growth or reclaimEmptyBlocks; never touched in steady-state alloc/free).
+        std::atomic<std::size_t> total_live_blocks_{0};
 
         // Non-owning hook into PoolControlBlock's sticky active-slab mask.
-        // Bit is latched once on the very first allocation (`slab_published_`);
-        // steady-state 0 <-> 1 transitions do zero atomics on stack Pools.
         SlabLifetimeHook lifetime_{};
         std::atomic<bool> slab_published_{false};
-        std::uint16_t next_block_generation_{1};
-        bool address_index_sorted_{true};
     };
 
 
     // ---------------------------------------------------------------------------
-    // Slab::RawBufferGuard
+    // Slab::BlockBudgetGuard
     // ---------------------------------------------------------------------------
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline Slab<ElemSize, Alignment, Lock>::RawBufferGuard::~RawBufferGuard() noexcept
+    inline Slab<ElemSize, Alignment, Lock>::BlockBudgetGuard::~BlockBudgetGuard() noexcept
     {
-        if (ptr != nullptr)
+        if (counter != nullptr)
         {
-            block_type::freeRawBuffer(ptr);
+            counter->fetch_sub(1, std::memory_order_relaxed);
         }
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::byte* Slab<ElemSize, Alignment, Lock>::RawBufferGuard::release() noexcept
-    {
-        std::byte* p = ptr;
-        ptr = nullptr;
-        return p;
     }
 
 
@@ -360,18 +504,33 @@ namespace spallocator
     // ---------------------------------------------------------------------------
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline Slab<ElemSize, Alignment, Lock>::Slab(bool preallocate_first_block)
+    inline Slab<ElemSize, Alignment, Lock>::Slab(bool preallocate_first_block,
+                                                 std::size_t shard_count)
     {
+        if constexpr (kCanShard)
+        {
+            const std::size_t count = detail::normalizeShardCount(shard_count);
+            shard_dir_.shard_mask = count - 1;
+            shard_dir_.shard_bits = static_cast<std::uint8_t>(std::countr_zero(count));
+        }
+        else
+        {
+            (void)shard_count;
+        }
+
         debug_println(
             "Slab created with element size: {}, alignment: {}, allocation size: {}, "
-            "preallocate_first_block={}",
-            getElemSize(), getAlignment(), getAllocSize(), preallocate_first_block);
+            "shards={}, preallocate_first_block={}",
+            getElemSize(), getAlignment(), getAllocSize(), getShardCount(), preallocate_first_block);
 
         if (preallocate_first_block)
         {
-            RawBufferGuard staged_buf(block_type::allocateRawBuffer());
-            typename lock_traits::guard_type guard(slab_lock);
-            (void)publishBlockBuffer(staged_buf, false);
+            (void)tryReserveBlockBudget();
+            BlockBudgetGuard budget(&total_live_blocks_);
+            RawBufferPtr staged_buf(block_type::allocateRawBuffer());
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            (void)publishBlockBufferLocked(primary_shard_, 0, staged_buf, false);
+            budget.commit();
         }
     }
 
@@ -391,30 +550,75 @@ namespace spallocator
             detail::throwSizeExceedsElemSize(size, ElemSize);
         }
 
-        if constexpr (lock_traits::is_thread_safe)
+        if constexpr (!kCanShard)
         {
-#if SPALLOCATOR_SPLIT_TLS_AFFINITY
-            const detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
-            if (hint.slab == this) [[likely]]
             {
-                if (AllocateItemResult res = tryAllocateFromBlock(hint.block_index);
+                typename lock_traits::guard_type guard(primary_shard_.lock);
+                if (AllocateItemResult res = tryAllocateInShardLocked(primary_shard_, 0);
                     res.ptr != nullptr) [[likely]]
                 {
                     return res;
                 }
             }
-#endif
+            return allocateSlow(0);
         }
         else
         {
-            if (AllocateItemResult res = tryAllocateFromBlock(alloc_cursor_block_);
-                res.ptr != nullptr) [[likely]]
+            std::size_t& pref_ref = detail::currentThreadShardHint();
+            const std::size_t pref = pref_ref & shard_dir_.shard_mask;
+
+            // Fast single-threaded / single-shard path: while no secondary
+            // shards have been initialized and this thread maps to shard 0,
+            // use lock() instead of try_lock(). On glibc, pthread_mutex_lock
+            // elides atomic RMWs in single-threaded processes (~7.5 ns/op),
+            // whereas pthread_mutex_trylock does not. Once any second thread
+            // touches a secondary shard, secondary_shards becomes non-null and
+            // all threads use try_lock() + shard hopping.
+            if (pref == 0 &&
+                shard_dir_.secondary_shards.load(std::memory_order_relaxed) == nullptr)
             {
-                return res;
+                {
+                    typename lock_traits::guard_type guard(primary_shard_.lock);
+                    if (AllocateItemResult res = tryAllocateInShardLocked(primary_shard_, 0);
+                        res.ptr != nullptr) [[likely]]
+                    {
+                        return res;
+                    }
+                }
+                return allocateSlow(0);
+            }
+
+            Shard& shard = getOrCreateShard(pref);
+
+            if constexpr (lock_traits::supports_try_lock)
+            {
+                if (shard.lock.try_lock()) [[likely]]
+                {
+                    {
+                        std::lock_guard<Lock> guard(shard.lock, std::adopt_lock);
+                        if (AllocateItemResult res = tryAllocateInShardLocked(shard, pref);
+                            res.ptr != nullptr) [[likely]]
+                        {
+                            return res;
+                        }
+                    }
+                    return allocateSlow(pref);
+                }
+                return allocateContended(pref_ref, pref);
+            }
+            else
+            {
+                {
+                    typename lock_traits::guard_type guard(shard.lock);
+                    if (AllocateItemResult res = tryAllocateInShardLocked(shard, pref);
+                        res.ptr != nullptr) [[likely]]
+                    {
+                        return res;
+                    }
+                }
+                return allocateSlow(pref);
             }
         }
-
-        return allocateSlow();
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
@@ -433,45 +637,48 @@ namespace spallocator
 
         if (has_index && has_gen) [[likely]]
         {
-            // O(1) indexed fast path: zero slab_lock, zero address-index lookup,
-            // zero integer division.
-            const std::size_t cap = blocks_.capacity(
-                lock_traits::is_thread_safe ? std::memory_order_acquire
-                                            : std::memory_order_relaxed);
-            if (block_index >= cap) [[unlikely]]
+            const auto [shard_id, local_idx] = decodeBlockIndex(block_index);
+            Shard* const shard_ptr = tryGetShard(shard_id);
+            if (shard_ptr == nullptr) [[unlikely]]
             {
                 detail::throwInvalidArgument(
                     "Invalid item pointer; block_index out of range");
             }
+            Shard& shard = *shard_ptr;
 
-            LockedBlock& lb = blocks_[block_index];
-            bool should_relist = false;
             bool pinned = false;
             {
-                typename lock_traits::guard_type blk_guard(lb.lock);
+                typename lock_traits::guard_type guard(shard.lock);
 
-                if (!lb.block.isLive() || lb.block.generation() != block_generation) [[unlikely]]
+                if (local_idx >= shard.blocks_.size()) [[unlikely]]
+                {
+                    detail::throwInvalidArgument(
+                        "Invalid item pointer; block_index out of range");
+                }
+
+                block_type& blk = shard.blocks_[local_idx];
+                if (!blk.isLive() || blk.generation() != block_generation) [[unlikely]]
                 {
                     debug_println(
                         "Invalid item pointer; Block not live or generation mismatch: "
                         "block_index={}, live={}, blk_gen={}, hint_gen={}",
-                        block_index, lb.block.isLive(), lb.block.generation(), block_generation);
+                        block_index, blk.isLive(), blk.generation(), block_generation);
                     detail::throwInvalidArgument(
                         "Invalid item pointer; block generation mismatch");
                 }
 
-                if (slot_index >= slots_per_block || item != lb.block.slotAddress(slot_index)) [[unlikely]]
+                if (slot_index >= slots_per_block || item != blk.slotAddress(slot_index)) [[unlikely]]
                 {
                     debug_println(
                         "Invalid item pointer; slot_index address mismatch: "
                         "slot_index={}, blk_addr={}, blk_slot_addr={}",
                         slot_index, static_cast<void*>(item),
-                        static_cast<void*>(lb.block.slotAddress(slot_index)));
+                        static_cast<void*>(blk.slotAddress(slot_index)));
                     detail::throwInvalidArgument(
                         "Invalid item pointer; slot_index address mismatch");
                 }
 
-                if (!lb.block.testSlot(slot_index)) [[unlikely]]
+                if (!blk.testSlot(slot_index)) [[unlikely]]
                 {
                     debug_println(
                         "Invalid item pointer; slot already free: "
@@ -480,42 +687,21 @@ namespace spallocator
                     detail::throwInvalidArgument("Item is already free");
                 }
 
-                lb.block.deallocateSlot(slot_index);
-                should_relist =
-                    lb.unlisted_full &&
-                    (slots_per_block - lb.block.liveCount()) >= kReuseThreshold;
-
-                // Pin heap-owned Pool BEFORE unlocking lb.lock if either:
-                //   - should_relist: we still need slab_lock in syncBlockAvailability(), OR
-                //   - isEmpty(): this Block hit 0 and handle_refs may already be 0
-                //     (orphaned heap Pool ready to probe retirement).
-                // On stack Pools (*heap_owned == false) or mid-Block frees, zero
-                // extra work runs here.
-                if (should_relist) [[unlikely]]
+                const bool was_full = blk.isFull();
+                blk.deallocateSlot(slot_index);
+                if (was_full) [[unlikely]]
                 {
-                    // Claim relist under lb.lock so concurrent frees on the same
-                    // Block don't also queue up on syncBlockAvailability().
-                    lb.unlisted_full = false;
-                    if (lifetime_.isHeapOwned()) [[unlikely]]
-                    {
-                        lifetime_.pinHandleRef();
-                        pinned = true;
-                    }
+                    shard.block_available_map_.set(local_idx);
                 }
-                else if (lb.block.isEmpty() && lifetime_.isHeapOwned()) [[unlikely]]
+
+                if (--shard.live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
                 {
                     pinned = lifetime_.tryPinIfOrphanedHeapPool();
                 }
 
                 debug_println("Item freed via hint ({}/{}), block.freemap: {}",
-                              block_index, slot_index, printHex(lb.block.freemap()));
+                              block_index, slot_index, printHex(blk.freemap()));
             }
-
-            if (should_relist) [[unlikely]]
-            {
-                syncBlockAvailability(block_index);
-            }
-
             return pinned;
         }
 
@@ -540,177 +726,57 @@ namespace spallocator
             keep_min = 1;
         }
 
-        // Declared BEFORE lock so backing buffers are deleted OUTSIDE all locks.
+        // Declared before shard locks so backing buffers are freed outside all locks.
         std::vector<std::byte*> to_free;
+
+        // Reclaim high-to-low across shards so secondary shards drain completely
+        // to 0 Blocks while shard 0 retains the warm Block when keep_min == 1.
+        if constexpr (kCanShard)
         {
-            typename lock_traits::guard_type guard(slab_lock);
-
-            std::size_t live_count = live_block_count_.load(std::memory_order_relaxed);
-            std::size_t cap = blocks_.capacityRelaxed();
-
-            // Scan high-to-low so lower-indexed empty Blocks are kept first,
-            // maximizing trailing empty Block shells that can be popped below
-            // without shifting any surviving live Block's durable index.
-            std::size_t scan = cap;
-            while (live_count > keep_min && scan > 0)
+            if (Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
             {
-                const std::size_t idx = block_available_map_.find_prev_set(scan);
-                if (idx >= cap)
+                for (std::size_t s = shard_dir_.shard_mask; s-- > 0;)
                 {
-                    break;
-                }
-                scan = idx;
-
-                LockedBlock& lb = blocks_[idx];
-                typename lock_traits::guard_type blk_guard(lb.lock);
-                if (!lb.block.isLive() || !lb.block.isEmpty())
-                {
-                    continue;
-                }
-
-                // Reserve/push metadata before mutating Block state so bad_alloc
-                // leaves the Slab consistent without leaking or double-freeing.
-                to_free.push_back(lb.block.buffer());
-                try
-                {
-                    trimmed_blocks_.push_back(static_cast<std::uint32_t>(idx));
-                }
-                catch (...)
-                {
-                    to_free.pop_back();
-                    throw;
-                }
-
-                (void)lb.block.detachBuffer();
-                lb.alloc_cursor_slot = 0;
-                lb.unlisted_full = false;
-                block_available_map_.reset(idx);
-                --live_count;
-
-                if (alloc_cursor_block_ == idx)
-                {
-                    alloc_cursor_block_ = 0;
+                    Shard& shard = sec[s];
+                    typename lock_traits::guard_type guard(shard.lock);
+                    reclaimShardLocked(shard, keep_min, to_free);
                 }
             }
-            live_block_count_.store(live_count, std::memory_order_relaxed);
-
-            // Batch-remove all detached entries from address_index_ in one
-            // linear pass BEFORE shrinking blocks_.capacity(). All writes to
-            // block.buffer_ hold slab_lock, so reading isLive() here is safe.
-            if (!to_free.empty())
-            {
-                std::erase_if(address_index_, [this](const BlockAddrEntry& e) {
-                    return !blocks_[e.block_index].block.isLive();
-                });
-                if (address_index_.size() <= 1)
-                {
-                    address_index_sorted_ = true;
-                }
-            }
-
-            // Compact trailing trimmed Block shells (logical capacity shrinks;
-            // backing segment arrays stay pointer-stable until ~Slab()).
-            const std::size_t old_capacity = cap;
-            while (cap > 0 && !blocks_[cap - 1].block.isLive())
-            {
-                --cap;
-                block_available_map_.pop_back();
-            }
-
-            // If the Slab is completely idle (exactly one live Block, and it is
-            // empty) but sits above trimmed shells, relocate its empty backing
-            // buffer into index 0 under both Block locks (strict 0 < last order).
-            if (live_count == 1 && cap > 1)
-            {
-                LockedBlock& lb0 = blocks_[0];
-                LockedBlock& lb_last = blocks_[cap - 1];
-                typename lock_traits::guard_type guard0(lb0.lock);
-                typename lock_traits::guard_type guard_last(lb_last.lock);
-                if (!lb0.block.isLive() && lb_last.block.isLive() && lb_last.block.isEmpty())
-                {
-                    const std::uint16_t gen = next_block_generation_;
-                    std::uint16_t next_gen = static_cast<std::uint16_t>(gen + 1);
-                    if (next_gen == 0)
-                    {
-                        next_gen = 1; // 0 reserved for "no hint"
-                    }
-
-                    std::byte* const buf = lb_last.block.detachBuffer();
-                    lb_last.alloc_cursor_slot = 0;
-                    lb_last.unlisted_full = false;
-                    block_available_map_.reset(cap - 1);
-                    lb0.block.attachBuffer(buf, gen);
-                    lb0.alloc_cursor_slot = 0;
-                    lb0.unlisted_full = false;
-                    address_index_[0].block_index = 0;
-                    block_available_map_.set(0);
-                    next_block_generation_ = next_gen;
-
-                    while (cap > 1)
-                    {
-                        --cap;
-                        block_available_map_.pop_back();
-                    }
-                    trimmed_blocks_.clear();
-                    alloc_cursor_block_ = 0;
-                }
-            }
-
-            if (cap < old_capacity)
-            {
-                blocks_.setCapacity(cap, std::memory_order_release);
-                if (!trimmed_blocks_.empty())
-                {
-                    std::erase_if(trimmed_blocks_, [cap](std::uint32_t idx) {
-                        return idx >= cap;
-                    });
-                }
-                if (alloc_cursor_block_ >= cap)
-                {
-                    alloc_cursor_block_ = 0;
-                }
-            }
-
-            // Release excess metadata vector capacity after large one-time spikes.
-            constexpr std::size_t kMinShrinkCapacity = 64;
-            if (trimmed_blocks_.capacity() > kMinShrinkCapacity &&
-                trimmed_blocks_.capacity() >= 4 * std::max<std::size_t>(cap, 1))
-            {
-                try
-                {
-                    trimmed_blocks_.shrink_to_fit();
-                    address_index_.shrink_to_fit();
-                    block_available_map_.shrink_to_fit();
-                }
-                catch (...)
-                {
-                    // Best-effort only: Slab state is already consistent.
-                }
-            }
-
-            debug_println(
-                "reclaimEmptyBlocks<{},{}>: detached {}, remaining live blocks={} (capacity={})",
-                ElemSize, Alignment, to_free.size(), live_count, cap);
         }
 
-        for (std::byte* doomed : to_free)
         {
-            block_type::freeRawBuffer(doomed);
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            reclaimShardLocked(primary_shard_, keep_min, to_free);
         }
+
+        for (std::byte* buf : to_free)
+        {
+            block_type::freeRawBuffer(buf);
+        }
+
         return to_free.size();
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::uint64_t Slab<ElemSize, Alignment, Lock>::liveAllocationCount() const
     {
-        typename lock_traits::guard_type guard(slab_lock);
-        const std::size_t cap = blocks_.capacityRelaxed();
         std::uint64_t total = 0;
-        for (std::size_t i = 0; i < cap; ++i)
         {
-            const LockedBlock& lb = blocks_[i];
-            typename lock_traits::guard_type blk_guard(lb.lock);
-            total += lb.block.liveCount();
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            total += primary_shard_.live_allocs_;
+        }
+        if constexpr (kCanShard)
+        {
+            if (const Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
+            {
+                for (std::size_t i = 0; i < shard_dir_.shard_mask; ++i)
+                {
+                    typename lock_traits::guard_type guard(sec[i].lock);
+                    total += sec[i].live_allocs_;
+                }
+            }
         }
         return total;
     }
@@ -721,31 +787,249 @@ namespace spallocator
     // ---------------------------------------------------------------------------
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::getAvailabilityMapBytes() const noexcept
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::getShardCount() const noexcept
     {
-        typename lock_traits::guard_type guard(slab_lock);
-        return block_available_map_.bytes();
+        if constexpr (kCanShard)
+        {
+            return shard_dir_.shard_mask + 1;
+        }
+        else
+        {
+            return 1u;
+        }
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::findBlockForSlot(std::byte* slot_base) const
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::getBlockCapacity() const noexcept
     {
-        typename lock_traits::guard_type guard(slab_lock);
-        if (address_index_sorted_)
+        if constexpr (!kCanShard)
         {
-            return binarySearchAddressIndex(slot_base);
+            return primary_shard_.blocks_.size();
+        }
+        else
+        {
+            std::size_t total = 0;
+            {
+                typename lock_traits::guard_type guard(primary_shard_.lock);
+                total += primary_shard_.blocks_.size();
+            }
+            if (const Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
+            {
+                for (std::size_t i = 0; i < shard_dir_.shard_mask; ++i)
+                {
+                    typename lock_traits::guard_type guard(sec[i].lock);
+                    total += sec[i].blocks_.size();
+                }
+            }
+            return total;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::getAvailabilityMapBytes() const noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            return primary_shard_.block_available_map_.bytes();
+        }
+        else
+        {
+            std::size_t total = 0;
+            {
+                typename lock_traits::guard_type guard(primary_shard_.lock);
+                total += primary_shard_.block_available_map_.bytes();
+            }
+            if (const Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
+            {
+                for (std::size_t i = 0; i < shard_dir_.shard_mask; ++i)
+                {
+                    typename lock_traits::guard_type guard(sec[i].lock);
+                    total += sec[i].block_available_map_.bytes();
+                }
+            }
+            return total;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::optional<std::size_t> Slab<ElemSize, Alignment, Lock>::findBlockForSlot(
+        std::byte* slot_base) const
+    {
+        if (primary_shard_.live_block_count_.load(std::memory_order_acquire) != 0)
+        {
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            if (const auto local_idx = findBlockForSlotInShardConstLocked(primary_shard_, slot_base);
+                local_idx.has_value())
+            {
+                return static_cast<std::size_t>(encodeBlockIndex(0, *local_idx));
+            }
         }
 
-        for (const BlockAddrEntry& entry : address_index_)
+        if constexpr (kCanShard)
         {
-            if (!std::ranges::less{}(slot_base, entry.base) &&
-                std::ranges::less{}(slot_base, entry.base + block_bytes))
+            if (const Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
             {
-                return entry.block_index;
+                for (std::size_t s = 1; s <= shard_dir_.shard_mask; ++s)
+                {
+                    const Shard& shard = sec[s - 1];
+                    if (shard.live_block_count_.load(std::memory_order_acquire) == 0)
+                    {
+                        continue;
+                    }
+                    typename lock_traits::guard_type guard(shard.lock);
+                    if (const auto local_idx = findBlockForSlotInShardConstLocked(shard, slot_base);
+                        local_idx.has_value())
+                    {
+                        return static_cast<std::size_t>(encodeBlockIndex(s, *local_idx));
+                    }
+                }
             }
         }
         return std::nullopt;
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // Slab — Internal helpers (sharding & index encoding)
+    // ---------------------------------------------------------------------------
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
+    Slab<ElemSize, Alignment, Lock>::tryGetShard(std::size_t shard_id) noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            return (shard_id == 0) ? &primary_shard_ : nullptr;
+        }
+        else
+        {
+            if (shard_id == 0)
+            {
+                return &primary_shard_;
+            }
+            if (shard_id > shard_dir_.shard_mask) [[unlikely]]
+            {
+                return nullptr;
+            }
+            Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+            return (sec != nullptr) ? (sec + (shard_id - 1)) : nullptr;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline const typename Slab<ElemSize, Alignment, Lock>::Shard*
+    Slab<ElemSize, Alignment, Lock>::tryGetShard(std::size_t shard_id) const noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            return (shard_id == 0) ? &primary_shard_ : nullptr;
+        }
+        else
+        {
+            if (shard_id == 0)
+            {
+                return &primary_shard_;
+            }
+            if (shard_id > shard_dir_.shard_mask) [[unlikely]]
+            {
+                return nullptr;
+            }
+            const Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+            return (sec != nullptr) ? (sec + (shard_id - 1)) : nullptr;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<ElemSize, Alignment, Lock>::Shard&
+    Slab<ElemSize, Alignment, Lock>::getOrCreateShard(std::size_t shard_id)
+    {
+        if constexpr (!kCanShard)
+        {
+            return primary_shard_;
+        }
+        else
+        {
+            if (shard_id == 0)
+            {
+                return primary_shard_;
+            }
+            return ensureSecondaryShards()[shard_id - 1];
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
+    Slab<ElemSize, Alignment, Lock>::initSecondaryShards()
+    {
+        if constexpr (kCanShard)
+        {
+            typename lock_traits::guard_type guard(shard_dir_.init_lock);
+            Shard* sec = shard_dir_.secondary_shards.load(std::memory_order_relaxed);
+            if (sec == nullptr)
+            {
+                shard_dir_.secondary_owner = std::make_unique<Shard[]>(shard_dir_.shard_mask);
+                sec = shard_dir_.secondary_owner.get();
+                shard_dir_.secondary_shards.store(sec, std::memory_order_release);
+            }
+            return sec;
+        }
+        else
+        {
+            return nullptr;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
+    Slab<ElemSize, Alignment, Lock>::ensureSecondaryShards()
+    {
+        if constexpr (kCanShard)
+        {
+            Shard* sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+            if (sec == nullptr) [[unlikely]]
+            {
+                sec = initSecondaryShards();
+            }
+            return sec;
+        }
+        else
+        {
+            return nullptr;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint32_t Slab<ElemSize, Alignment, Lock>::encodeBlockIndex(
+        std::size_t shard_id, std::size_t local_idx) const noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            return static_cast<std::uint32_t>(local_idx);
+        }
+        else
+        {
+            return static_cast<std::uint32_t>((local_idx << shard_dir_.shard_bits) | shard_id);
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::pair<std::size_t, std::size_t>
+    Slab<ElemSize, Alignment, Lock>::decodeBlockIndex(std::uint32_t block_index) const noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            return {0u, static_cast<std::size_t>(block_index)};
+        }
+        else
+        {
+            return {
+                static_cast<std::size_t>(block_index & shard_dir_.shard_mask),
+                static_cast<std::size_t>(block_index >> shard_dir_.shard_bits),
+            };
+        }
     }
 
 
@@ -754,344 +1038,303 @@ namespace spallocator
     // ---------------------------------------------------------------------------
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult
-    Slab<ElemSize, Alignment, Lock>::tryAllocateFromBlock(std::size_t block_index) noexcept
+    SPALLOCATOR_ALWAYS_INLINE AllocateItemResult
+    Slab<ElemSize, Alignment, Lock>::tryAllocateInShardLocked(
+        Shard& shard, std::size_t shard_id) noexcept
     {
-        const std::size_t cap = blocks_.capacity(
-            lock_traits::is_thread_safe ? std::memory_order_acquire : std::memory_order_relaxed);
-        if (block_index >= cap) [[unlikely]]
+        const std::size_t nblocks = shard.blocks_.size();
+        if (shard.alloc_cursor_block_ < nblocks) [[likely]]
         {
-            return {};
-        }
-
-        LockedBlock& lb = blocks_[block_index];
-        typename lock_traits::guard_type blk_guard(lb.lock);
-
-        const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
-        if (item_index >= slots_per_block) [[unlikely]]
-        {
-            return {};
-        }
-
-        lb.alloc_cursor_slot = static_cast<std::uint16_t>(
-            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
-
-        if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
-        {
-            publishSlabActive();
-        }
-
-        debug_println("Item allocated ({}/{}), block.freemap<{},{}>: {}",
-                      block_index, item_index, ElemSize, Alignment,
-                      printHex(lb.block.freemap()));
-
-        return AllocateItemResult{
-            .ptr = lb.block.slotAddress(item_index),
-            .block_index = static_cast<std::uint32_t>(block_index),
-            .slot_index = static_cast<std::uint16_t>(item_index),
-            .block_generation = lb.block.generation(),
-        };
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult
-    Slab<ElemSize, Alignment, Lock>::tryAllocateFromAvailableMapLocked() noexcept
-    {
-        mlvlib::assert_lock_held(slab_lock);
-
-        const std::size_t nblocks = block_available_map_.size();
-        while (nblocks > 0)
-        {
-            const std::size_t start =
-                (alloc_cursor_block_ < nblocks) ? alloc_cursor_block_ : 0;
-            const std::size_t found = findAvailableBlockLocked(start, nblocks);
-            if (found >= nblocks)
+            block_type& blk = shard.blocks_[shard.alloc_cursor_block_];
+            if (blk.hasFree()) [[likely]]
             {
-                break;
+                return allocateSlotFromBlockLocked(shard, shard_id, shard.alloc_cursor_block_, blk);
             }
+        }
 
-            LockedBlock& lb = blocks_[found];
-            typename lock_traits::guard_type blk_guard(lb.lock);
-            const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
-            if (item_index < slots_per_block)
-            {
-                lb.alloc_cursor_slot = static_cast<std::uint16_t>(
-                    (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
-                if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
-                {
-                    publishSlabActive();
-                }
-                const bool now_full = lb.block.isFull();
-                if (now_full)
-                {
-                    block_available_map_.reset(found);
-                    lb.unlisted_full = true;
-                }
-                if constexpr (lock_traits::is_thread_safe)
-                {
-                    // Round-robin across available Blocks so concurrent threads
-                    // settle on distinct preferred Blocks.
-                    alloc_cursor_block_ = (found + 1 < nblocks) ? (found + 1) : 0;
-#if SPALLOCATOR_SPLIT_TLS_AFFINITY
-                    if (!now_full)
-                    {
-                        detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
-                        hint.slab = this;
-                        hint.block_index = static_cast<std::uint32_t>(found);
-                    }
-#endif
-                }
-                else
-                {
-                    alloc_cursor_block_ = found;
-                }
-                return AllocateItemResult{
-                    .ptr = lb.block.slotAddress(item_index),
-                    .block_index = static_cast<std::uint32_t>(found),
-                    .slot_index = static_cast<std::uint16_t>(item_index),
-                    .block_generation = lb.block.generation(),
-                };
-            }
-
-            // Stale availability bit; lazily clear and mark unlisted_full so
-            // frees re-list once free slots reach kReuseThreshold.
-            block_available_map_.reset(found);
-            lb.unlisted_full = lb.block.isLive();
+        const std::size_t found = findAvailableBlockLocked(shard, shard.alloc_cursor_block_, nblocks);
+        if (found < nblocks) [[likely]]
+        {
+            shard.alloc_cursor_block_ = found;
+            shard.alloc_cursor_slot_ = 0;
+            return allocateSlotFromBlockLocked(shard, shard_id, found, shard.blocks_[found]);
         }
 
         return {};
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow()
+    SPALLOCATOR_ALWAYS_INLINE AllocateItemResult
+    Slab<ElemSize, Alignment, Lock>::allocateSlotFromBlockLocked(
+        Shard& shard, std::size_t shard_id, std::size_t local_idx, block_type& blk) noexcept
     {
-        // Phase 1: scan block_available_map_ under slab_lock -> lb.lock.
+        const std::size_t item_index = blk.allocateSlot(shard.alloc_cursor_slot_);
+        shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
+            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+        if (blk.isFull()) [[unlikely]]
         {
-            typename lock_traits::guard_type guard(slab_lock);
-            if (AllocateItemResult res = tryAllocateFromAvailableMapLocked();
-                res.ptr != nullptr)
-            {
-                return res;
-            }
-
-            // Before growing (or failing at max_blocks), if at max_blocks check
-            // unlisted Blocks so hysteresis never causes a false bad_alloc.
-            if (live_block_count_.load(std::memory_order_relaxed) >= max_blocks) [[unlikely]]
-            {
-                const std::size_t nblocks = block_available_map_.size();
-                for (std::size_t idx = 0; idx < nblocks; ++idx)
-                {
-                    LockedBlock& lb = blocks_[idx];
-                    typename lock_traits::guard_type blk_guard(lb.lock);
-                    const std::size_t item_index = lb.block.allocateSlot(lb.alloc_cursor_slot);
-                    if (item_index < slots_per_block)
-                    {
-                        lb.alloc_cursor_slot = static_cast<std::uint16_t>(
-                            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
-                        if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
-                        {
-                            publishSlabActive();
-                        }
-                        return AllocateItemResult{
-                            .ptr = lb.block.slotAddress(item_index),
-                            .block_index = static_cast<std::uint32_t>(idx),
-                            .slot_index = static_cast<std::uint16_t>(item_index),
-                            .block_generation = lb.block.generation(),
-                        };
-                    }
-                }
-                detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
-            }
+            shard.block_available_map_.reset(local_idx);
         }
-
-        // Phase 2: grow by one Block. Declared BEFORE lock so any redundant staged
-        // buffer is freed AFTER slab_lock is released (both normal and exception).
-        RawBufferGuard staged_buf;
-        for (;;)
-        {
-            if (staged_buf.ptr == nullptr)
-            {
-                staged_buf.ptr = block_type::allocateRawBuffer();
-            }
-
-            typename lock_traits::guard_type guard(slab_lock);
-
-            // Re-check for a Block that became available while we allocated outside
-            // slab_lock; if found, consume it and let staged_buf free outside slab_lock.
-            if (AllocateItemResult res = tryAllocateFromAvailableMapLocked();
-                res.ptr != nullptr)
-            {
-                return res;
-            }
-
-            if (live_block_count_.load(std::memory_order_relaxed) >= max_blocks)
-            {
-                detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
-            }
-
-            const auto [published_index, result] = publishBlockBuffer(staged_buf, true);
-            if constexpr (lock_traits::is_thread_safe)
-            {
-                const std::size_t new_n = block_available_map_.size();
-                alloc_cursor_block_ =
-                    (published_index + 1 < new_n) ? (published_index + 1) : 0;
-#if SPALLOCATOR_SPLIT_TLS_AFFINITY
-                detail::ThreadBlockHint& hint = detail::threadBlockHintSlot(this);
-                hint.slab = this;
-                hint.block_index = static_cast<std::uint32_t>(published_index);
-#endif
-            }
-            else
-            {
-                alloc_cursor_block_ = published_index;
-            }
-            debug_println("New block<{},{}> published at index {}, live blocks: {}",
-                          ElemSize, Alignment, published_index,
-                          live_block_count_.load(std::memory_order_relaxed));
-            return result;
-        }
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t
-    Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(std::size_t start,
-                                                              std::size_t nblocks) const noexcept
-    {
-        mlvlib::assert_lock_held(slab_lock);
-
-        std::size_t block_index = block_available_map_.find_next_set(start);
-        if (block_index >= nblocks && start > 0)
-        {
-            block_index = block_available_map_.find_next_set(0);
-        }
-        return block_index;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline void Slab<ElemSize, Alignment, Lock>::syncBlockAvailability(std::size_t block_index) noexcept
-    {
-        typename lock_traits::guard_type guard(slab_lock);
-        if (block_index < block_available_map_.size())
-        {
-            LockedBlock& lb = blocks_[block_index];
-            typename lock_traits::guard_type blk_guard(lb.lock);
-            if (lb.block.hasFree())
-            {
-                block_available_map_.set(block_index);
-                lb.unlisted_full = false;
-            }
-            else
-            {
-                block_available_map_.reset(block_index);
-                lb.unlisted_full = lb.block.isLive();
-            }
-        }
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::pair<bool, AllocateItemResult>
-    Slab<ElemSize, Alignment, Lock>::attachAndMaybeAllocateLocked(
-        std::size_t idx,
-        RawBufferGuard& raw_buf,
-        std::uint16_t gen,
-        bool allocate_first_slot) noexcept
-    {
-        mlvlib::assert_lock_held(slab_lock);
-
-        LockedBlock& lb = blocks_[idx];
-        typename lock_traits::guard_type blk_guard(lb.lock);
-        lb.block.attachBuffer(raw_buf.release(), gen);
-        lb.alloc_cursor_slot = 0;
-        lb.unlisted_full = false;
-
-        if (!allocate_first_slot)
-        {
-            return {false, AllocateItemResult{}};
-        }
-
-        const std::size_t item_index = lb.block.allocateSlot(0);
-        lb.alloc_cursor_slot = static_cast<std::uint16_t>(item_index + 1);
+        ++shard.live_allocs_;
         if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
         {
             publishSlabActive();
         }
-        const bool now_full = lb.block.isFull();
-        lb.unlisted_full = now_full;
-        return {
-            now_full,
-            AllocateItemResult{
-                .ptr = lb.block.slotAddress(item_index),
-                .block_index = static_cast<std::uint32_t>(idx),
-                .slot_index = static_cast<std::uint16_t>(item_index),
-                .block_generation = gen,
-            },
+        return AllocateItemResult{
+            .ptr = blk.slotAddress(item_index),
+            .block_index = encodeBlockIndex(shard_id, local_idx),
+            .slot_index = static_cast<std::uint16_t>(item_index),
+            .block_generation = blk.generation(),
         };
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::pair<std::size_t, AllocateItemResult>
-    Slab<ElemSize, Alignment, Lock>::publishBlockBuffer(RawBufferGuard& raw_buf,
-                                                        bool allocate_first_slot)
+    inline std::size_t Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(
+        const Shard& shard, std::size_t start, std::size_t nblocks) const noexcept
     {
-        mlvlib::assert_lock_held(slab_lock);
-
-        const std::uint16_t gen = next_block_generation_;
-        std::uint16_t next_gen = static_cast<std::uint16_t>(gen + 1);
-        if (next_gen == 0)
+        if (nblocks == 0)
         {
-            next_gen = 1; // 0 reserved for "no hint"
+            return 0;
         }
-
-        // Grow address_index_ geometrically before mutating any Slab container
-        // so append below is non-throwing (strong exception safety).
-        if (address_index_.size() == address_index_.capacity())
+        if (start >= nblocks)
         {
-            const std::size_t grown =
-                address_index_.empty() ? 1 : address_index_.capacity() * 2;
-            address_index_.reserve(grown);
+            start = 0;
         }
-
-        // O(1) reuse of a previously trimmed Block shell when available.
-        if (!trimmed_blocks_.empty())
+        std::size_t found = shard.block_available_map_.find_next_set(start);
+        if (found >= nblocks && start > 0)
         {
-            const std::size_t idx = trimmed_blocks_.back();
-            trimmed_blocks_.pop_back();
-            appendAddressEntryNoThrow(raw_buf.ptr, static_cast<std::uint32_t>(idx));
-
-            const auto [now_full, result] =
-                attachAndMaybeAllocateLocked(idx, raw_buf, gen, allocate_first_slot);
-            if (!now_full)
+            found = shard.block_available_map_.find_next_set(0);
+            if (found >= start)
             {
-                block_available_map_.set(idx);
+                return nblocks;
             }
-            next_block_generation_ = next_gen;
-            live_block_count_.store(
-                live_block_count_.load(std::memory_order_relaxed) + 1,
-                std::memory_order_relaxed);
-            return {idx, result};
         }
+        return found;
+    }
 
-        // Append a new Block with strong exception safety: allocate backing
-        // segment and reserve bitset capacity before mutating any state.
-        const std::size_t idx = blocks_.capacityRelaxed();
-        blocks_.ensureElementStorage(idx);
-        block_available_map_.reserve(idx + 1);
-
-        // Non-throwing final commit.
-        appendAddressEntryNoThrow(raw_buf.ptr, static_cast<std::uint32_t>(idx));
-        const auto [now_full, result] =
-            attachAndMaybeAllocateLocked(idx, raw_buf, gen, allocate_first_slot);
-        block_available_map_.push_set();
-        if (now_full)
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateContended(
+        std::size_t& pref_ref, std::size_t start_shard)
+    {
+        if constexpr (kCanShard && lock_traits::supports_try_lock)
         {
-            block_available_map_.reset(idx);
+            const std::size_t mask = shard_dir_.shard_mask;
+            const std::size_t probes = std::min(mask, kMaxHopProbes);
+            Shard* const sec = (probes > 0) ? ensureSecondaryShards() : nullptr;
+
+            for (std::size_t step = 1; step <= probes; ++step)
+            {
+                const std::size_t cand_id = (start_shard + step) & mask;
+                Shard& cand = (cand_id == 0) ? primary_shard_ : sec[cand_id - 1];
+                if (cand.lock.try_lock())
+                {
+                    pref_ref = (pref_ref & ~mask) | cand_id;
+                    {
+                        std::lock_guard<Lock> guard(cand.lock, std::adopt_lock);
+                        if (AllocateItemResult res = tryAllocateInShardLocked(cand, cand_id);
+                            res.ptr != nullptr)
+                        {
+                            return res;
+                        }
+                    }
+                    return allocateSlow(cand_id);
+                }
+            }
+
+            // All probed shards were busy; block on start_shard to avoid hint churn
+            // when all shards are saturated simultaneously.
+            Shard& fallback = (start_shard == 0) ? primary_shard_ : sec[start_shard - 1];
+            {
+                typename lock_traits::guard_type guard(fallback.lock);
+                if (AllocateItemResult res = tryAllocateInShardLocked(fallback, start_shard);
+                    res.ptr != nullptr)
+                {
+                    return res;
+                }
+            }
+            return allocateSlow(start_shard);
         }
-        next_block_generation_ = next_gen;
-        live_block_count_.store(
-            live_block_count_.load(std::memory_order_relaxed) + 1,
-            std::memory_order_relaxed);
-        blocks_.setCapacity(idx + 1, std::memory_order_release);
-        return {idx, result};
+        else
+        {
+            (void)pref_ref;
+            return allocateSlow(start_shard);
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow(std::size_t shard_id)
+    {
+        if (!tryReserveBlockBudget()) [[unlikely]]
+        {
+            // At max_blocks: before failing, re-check this shard and steal a free
+            // slot from any other shard so sharding never causes a premature
+            // out_of_range failure.
+            if constexpr (kCanShard)
+            {
+                const std::size_t mask = shard_dir_.shard_mask;
+                const std::size_t count = mask + 1;
+                for (std::size_t offset = 0; offset < count; ++offset)
+                {
+                    const std::size_t other_id = (shard_id + offset) & mask;
+                    Shard* const other_ptr = tryGetShard(other_id);
+                    if (other_ptr == nullptr ||
+                        other_ptr->live_block_count_.load(std::memory_order_acquire) == 0)
+                    {
+                        continue;
+                    }
+                    typename lock_traits::guard_type guard(other_ptr->lock);
+                    if (AllocateItemResult res = tryAllocateInShardLocked(*other_ptr, other_id);
+                        res.ptr != nullptr)
+                    {
+                        return res;
+                    }
+                }
+            }
+            detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
+        }
+
+        // Declared BEFORE shard.lock so any unused staged buffer (or rollback on
+        // exception) is freed outside all locks and releases the reserved budget.
+        BlockBudgetGuard budget(&total_live_blocks_);
+        RawBufferPtr staged_buf(block_type::allocateRawBuffer());
+
+        Shard& shard = getOrCreateShard(shard_id);
+        typename lock_traits::guard_type guard(shard.lock);
+
+        // Re-check in case another thread freed a slot into this shard while we
+        // allocated the OS buffer outside shard.lock.
+        if (AllocateItemResult res = tryAllocateInShardLocked(shard, shard_id);
+            res.ptr != nullptr)
+        {
+            return res;
+        }
+
+        const auto [local_idx, alloc_res] =
+            publishBlockBufferLocked(shard, shard_id, staged_buf, true);
+        (void)local_idx;
+        budget.commit();
+        return alloc_res;
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline bool Slab<ElemSize, Alignment, Lock>::tryReserveBlockBudget() noexcept
+    {
+        if constexpr (!kCanShard)
+        {
+            const std::size_t cur = total_live_blocks_.load(std::memory_order_relaxed);
+            if (cur >= max_blocks) [[unlikely]]
+            {
+                return false;
+            }
+            total_live_blocks_.store(cur + 1, std::memory_order_relaxed);
+            return true;
+        }
+        else
+        {
+            std::size_t cur = total_live_blocks_.load(std::memory_order_relaxed);
+            while (cur < max_blocks)
+            {
+                if (total_live_blocks_.compare_exchange_weak(
+                        cur, cur + 1,
+                        std::memory_order_relaxed,
+                        std::memory_order_relaxed))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::pair<std::size_t, AllocateItemResult>
+    Slab<ElemSize, Alignment, Lock>::publishBlockBufferLocked(
+        Shard& shard,
+        std::size_t shard_id,
+        RawBufferPtr& raw_buf,
+        bool allocate_first_slot)
+    {
+        mlvlib::assert_lock_held(shard.lock);
+
+        const std::size_t live = shard.live_block_count_.load(std::memory_order_relaxed);
+
+        // Reserve metadata capacity BEFORE mutating state or releasing raw_buf
+        // for strong exception safety (geometric growth avoids O(N^2) copies).
+        detail::reserveGeometric(shard.address_index_, live + 1);
+
+        std::size_t local_idx = 0;
+        const bool reuse_trimmed = !shard.trimmed_blocks_.empty();
+        if (reuse_trimmed)
+        {
+            local_idx = shard.trimmed_blocks_.back();
+        }
+        else
+        {
+            local_idx = shard.blocks_.size();
+            detail::reserveGeometric(shard.blocks_, local_idx + 1);
+            shard.block_available_map_.reserve(local_idx + 1);
+        }
+
+        const std::uint16_t gen = nextBlockGenerationLocked(shard);
+        std::byte* const base = raw_buf.release();
+
+        if (reuse_trimmed)
+        {
+            shard.trimmed_blocks_.pop_back();
+            shard.blocks_[local_idx].attachBuffer(base, gen);
+        }
+        else
+        {
+            shard.blocks_.emplace_back(base, gen);
+            shard.block_available_map_.push_clear();
+        }
+
+        block_type& blk = shard.blocks_[local_idx];
+        AllocateItemResult alloc_res{};
+        if (allocate_first_slot)
+        {
+            const std::size_t item_index = blk.allocateSlot(0);
+            shard.alloc_cursor_block_ = local_idx;
+            shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
+                (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+            ++shard.live_allocs_;
+            if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
+            {
+                publishSlabActive();
+            }
+            alloc_res = AllocateItemResult{
+                .ptr = blk.slotAddress(item_index),
+                .block_index = encodeBlockIndex(shard_id, local_idx),
+                .slot_index = static_cast<std::uint16_t>(item_index),
+                .block_generation = gen,
+            };
+        }
+
+        if (blk.hasFree())
+        {
+            shard.block_available_map_.set(local_idx);
+        }
+        else
+        {
+            shard.block_available_map_.reset(local_idx);
+        }
+
+        appendAddressEntryNoThrow(shard, base, static_cast<std::uint32_t>(local_idx));
+        shard.live_block_count_.store(live + 1, std::memory_order_release);
+
+        return {local_idx, alloc_res};
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint16_t Slab<ElemSize, Alignment, Lock>::nextBlockGenerationLocked(
+        Shard& shard) noexcept
+    {
+        std::uint16_t gen = shard.next_block_generation_++;
+        if (gen == 0) [[unlikely]]
+        {
+            gen = shard.next_block_generation_++;
+        }
+        return gen;
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
@@ -1103,117 +1346,324 @@ namespace spallocator
 
 
     // ---------------------------------------------------------------------------
-    // Slab — Internal helpers (deallocation & address index)
+    // Slab — Internal helpers (deallocation, reclaim & address index)
     // ---------------------------------------------------------------------------
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<ElemSize, Alignment, Lock>::reclaimShardLocked(
+        Shard& shard, std::size_t keep_min, std::vector<std::byte*>& to_free)
+    {
+        mlvlib::assert_lock_held(shard.lock);
+
+        if (shard.blocks_.empty())
+        {
+            return;
+        }
+
+        std::size_t shard_live = shard.live_block_count_.load(std::memory_order_relaxed);
+        std::size_t detached_in_shard = 0;
+
+        // Scan high-to-low inside this shard so lower-indexed Blocks survive,
+        // maximizing trailing trimmed shells compacted below.
+        std::size_t scan = shard.blocks_.size();
+        while (scan > 0)
+        {
+            const std::size_t idx = shard.block_available_map_.find_prev_set(scan);
+            if (idx >= shard.blocks_.size())
+            {
+                break;
+            }
+            scan = idx;
+
+            block_type& blk = shard.blocks_[idx];
+            if (!blk.isLive() || !blk.isEmpty())
+            {
+                continue;
+            }
+
+            bool can_reclaim = false;
+            if constexpr (!kCanShard)
+            {
+                if (shard_live > keep_min)
+                {
+                    total_live_blocks_.store(shard_live - 1, std::memory_order_relaxed);
+                    can_reclaim = true;
+                }
+            }
+            else
+            {
+                std::size_t cur = total_live_blocks_.load(std::memory_order_relaxed);
+                while (cur > keep_min)
+                {
+                    if (total_live_blocks_.compare_exchange_weak(
+                            cur, cur - 1,
+                            std::memory_order_relaxed,
+                            std::memory_order_relaxed))
+                    {
+                        can_reclaim = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!can_reclaim)
+            {
+                break;
+            }
+
+            to_free.push_back(blk.detachBuffer());
+            shard.block_available_map_.reset(idx);
+            shard.trimmed_blocks_.push_back(static_cast<std::uint32_t>(idx));
+            --shard_live;
+            ++detached_in_shard;
+        }
+
+        if (detached_in_shard > 0)
+        {
+            shard.live_block_count_.store(shard_live, std::memory_order_release);
+            std::erase_if(shard.address_index_, [&shard](const BlockAddrEntry& e) {
+                return !shard.blocks_[e.block_index].isLive();
+            });
+        }
+
+        // If this shard is completely idle with a single empty Block at a high
+        // index (blocks_[0] trimmed), relocate its buffer to local index 0 with
+        // a bumped generation so trailing shell compaction reclaims the whole tail.
+        if (shard_live == 1 && shard.blocks_.size() > 1 && !shard.blocks_[0].isLive())
+        {
+            const std::size_t sole_idx = shard.address_index_[0].block_index;
+            block_type& sole_blk = shard.blocks_[sole_idx];
+            if (sole_blk.isLive() && sole_blk.isEmpty())
+            {
+                std::byte* const buf = sole_blk.detachBuffer();
+                shard.block_available_map_.reset(sole_idx);
+                const std::uint16_t gen = nextBlockGenerationLocked(shard);
+                shard.blocks_[0].attachBuffer(buf, gen);
+                shard.block_available_map_.set(0);
+                shard.address_index_[0] = BlockAddrEntry{buf, 0};
+                shard.address_index_sorted_ = true;
+                shard.alloc_cursor_block_ = 0;
+                shard.alloc_cursor_slot_ = 0;
+            }
+        }
+
+        // Pop trailing trimmed shells without shifting any surviving Block index.
+        std::size_t new_size = shard.blocks_.size();
+        while (new_size > 0 && !shard.blocks_[new_size - 1].isLive())
+        {
+            --new_size;
+        }
+        if (new_size < shard.blocks_.size())
+        {
+            const std::size_t pop_count = shard.blocks_.size() - new_size;
+            shard.blocks_.resize(new_size);
+            for (std::size_t p = 0; p < pop_count; ++p)
+            {
+                shard.block_available_map_.pop_back();
+            }
+            if (new_size == 0)
+            {
+                shard.trimmed_blocks_.clear();
+                shard.address_index_.clear();
+                shard.address_index_sorted_ = true;
+                shard.alloc_cursor_block_ = 0;
+                shard.alloc_cursor_slot_ = 0;
+                shard.blocks_.shrink_to_fit();
+                shard.trimmed_blocks_.shrink_to_fit();
+                shard.address_index_.shrink_to_fit();
+                shard.block_available_map_.shrink_to_fit();
+            }
+            else
+            {
+                std::erase_if(shard.trimmed_blocks_, [new_size](std::uint32_t idx) {
+                    return idx >= new_size;
+                });
+                if (shard.alloc_cursor_block_ >= new_size)
+                {
+                    shard.alloc_cursor_block_ = 0;
+                    shard.alloc_cursor_slot_ = 0;
+                }
+                if (shard.blocks_.capacity() > 64 && new_size * 4 <= shard.blocks_.capacity())
+                {
+                    shard.blocks_.shrink_to_fit();
+                    shard.trimmed_blocks_.shrink_to_fit();
+                    shard.address_index_.shrink_to_fit();
+                    shard.block_available_map_.shrink_to_fit();
+                }
+            }
+        }
+        else if (detached_in_shard > 0 && shard.alloc_cursor_block_ < shard.blocks_.size() &&
+                 !shard.blocks_[shard.alloc_cursor_block_].isLive())
+        {
+            const std::size_t first_avail = shard.block_available_map_.find_next_set(0);
+            shard.alloc_cursor_block_ = (first_avail < shard.blocks_.size()) ? first_avail : 0;
+            shard.alloc_cursor_slot_ = 0;
+        }
+    }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline bool Slab<ElemSize, Alignment, Lock>::deallocateUnhinted(std::byte* item)
     {
-        bool pinned = false;
+        if constexpr (!kCanShard)
         {
-            typename lock_traits::guard_type guard(slab_lock);
-
-            std::size_t resolved_block = 0;
-            if (block_available_map_.size() == 1 && blocks_[0].block.isLive())
-            {
-                if (!blocks_[0].block.containsAddress(item)) [[unlikely]]
-                {
-                    debug_println(
-                        "Invalid item pointer; not within sole block: item={}",
-                        static_cast<void*>(item));
-                    detail::throwInvalidArgument(
-                        "Invalid item pointer; no corresponding block found");
-                }
-                resolved_block = 0;
-            }
-            else
-            {
-                const auto block_index_opt = findBlockForSlotLocked(item);
-                if (!block_index_opt.has_value()) [[unlikely]]
-                {
-                    debug_println(
-                        "Invalid item pointer; no corresponding block found: item={}",
-                        static_cast<void*>(item));
-                    detail::throwInvalidArgument(
-                        "Invalid item pointer; no corresponding block found");
-                }
-                resolved_block = *block_index_opt;
-            }
-
-            LockedBlock& lb = blocks_[resolved_block];
-            typename lock_traits::guard_type blk_guard(lb.lock);
-            std::byte* const block_start = lb.block.buffer();
-            if (block_start == nullptr) [[unlikely]]
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            const auto [found, pinned] = tryDeallocateUnhintedInShardLocked(primary_shard_, item);
+            if (!found) [[unlikely]]
             {
                 detail::throwInvalidArgument(
                     "Invalid item pointer; no corresponding block found");
             }
-
-            const auto offset = item - block_start;
-            if (offset < 0) [[unlikely]]
-            {
-                detail::throwInvalidArgument(
-                    "Invalid item pointer; address is before block start");
-            }
-            const std::size_t byte_offset = static_cast<std::size_t>(offset);
-            const std::size_t item_index = byte_offset / ElemSize;
-            if (item_index >= slots_per_block || item != lb.block.slotAddress(item_index)) [[unlikely]]
-            {
-                detail::throwInvalidArgument(
-                    "Invalid item pointer; not aligned to a slot boundary");
-            }
-
-            if (!lb.block.testSlot(item_index)) [[unlikely]]
-            {
-                detail::throwInvalidArgument("Item is already free");
-            }
-
-            lb.block.deallocateSlot(item_index);
-            if (lb.unlisted_full &&
-                (slots_per_block - lb.block.liveCount()) >= kReuseThreshold)
-            {
-                block_available_map_.set(resolved_block);
-                lb.unlisted_full = false;
-            }
-            if (lb.block.isEmpty() && lifetime_.isHeapOwned()) [[unlikely]]
-            {
-                pinned = lifetime_.tryPinIfOrphanedHeapPool();
-            }
-            debug_println("Item freed ({}/{}), block.freemap: {}",
-                          resolved_block, item_index, printHex(lb.block.freemap()));
+            return pinned;
         }
-
-        return pinned;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::findBlockForSlotLocked(std::byte* slot_base) noexcept
-    {
-        mlvlib::assert_lock_held(slab_lock);
-
-        if (!address_index_sorted_) [[unlikely]]
+        else
         {
-            std::ranges::sort(address_index_, std::ranges::less{}, &BlockAddrEntry::base);
-            address_index_sorted_ = true;
+            const std::size_t mask = shard_dir_.shard_mask;
+            const std::size_t count = mask + 1;
+            const std::size_t start = detail::currentThreadShardHint() & mask;
+            for (std::size_t offset = 0; offset < count; ++offset)
+            {
+                const std::size_t s = (start + offset) & mask;
+                Shard* const shard_ptr = tryGetShard(s);
+                if (shard_ptr == nullptr ||
+                    shard_ptr->live_block_count_.load(std::memory_order_acquire) == 0)
+                {
+                    continue;
+                }
+                typename lock_traits::guard_type guard(shard_ptr->lock);
+                const auto [found, pinned] = tryDeallocateUnhintedInShardLocked(*shard_ptr, item);
+                if (found)
+                {
+                    return pinned;
+                }
+            }
+            detail::throwInvalidArgument(
+                "Invalid item pointer; no corresponding block found");
         }
-        return binarySearchAddressIndex(slot_base);
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::pair<bool, bool>
+    Slab<ElemSize, Alignment, Lock>::tryDeallocateUnhintedInShardLocked(
+        Shard& shard, std::byte* item)
+    {
+        mlvlib::assert_lock_held(shard.lock);
+
+        std::size_t resolved_block = 0;
+        if (shard.blocks_.size() == 1 && shard.blocks_[0].isLive())
+        {
+            if (!shard.blocks_[0].containsAddress(item))
+            {
+                return {false, false};
+            }
+            resolved_block = 0;
+        }
+        else
+        {
+            const auto block_index_opt = findBlockForSlotInShardLocked(shard, item);
+            if (!block_index_opt.has_value())
+            {
+                return {false, false};
+            }
+            resolved_block = *block_index_opt;
+        }
+
+        block_type& blk = shard.blocks_[resolved_block];
+        std::byte* const block_start = blk.buffer();
+        if (block_start == nullptr) [[unlikely]]
+        {
+            return {false, false};
+        }
+
+        const auto offset = item - block_start;
+        if (offset < 0) [[unlikely]]
+        {
+            detail::throwInvalidArgument(
+                "Invalid item pointer; address is before block start");
+        }
+        const std::size_t byte_offset = static_cast<std::size_t>(offset);
+        const std::size_t item_index = byte_offset / ElemSize;
+        if (item_index >= slots_per_block || item != blk.slotAddress(item_index)) [[unlikely]]
+        {
+            detail::throwInvalidArgument(
+                "Invalid item pointer; not aligned to a slot boundary");
+        }
+
+        if (!blk.testSlot(item_index)) [[unlikely]]
+        {
+            detail::throwInvalidArgument("Item is already free");
+        }
+
+        const bool was_full = blk.isFull();
+        blk.deallocateSlot(item_index);
+        if (was_full) [[unlikely]]
+        {
+            shard.block_available_map_.set(resolved_block);
+        }
+
+        bool pinned = false;
+        if (--shard.live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
+        {
+            pinned = lifetime_.tryPinIfOrphanedHeapPool();
+        }
+
+        debug_println("Item freed unhinted ({}/{}), block.freemap: {}",
+                      resolved_block, item_index, printHex(blk.freemap()));
+        return {true, pinned};
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::binarySearchAddressIndex(std::byte* slot_base) const noexcept
+    Slab<ElemSize, Alignment, Lock>::findBlockForSlotInShardLocked(
+        Shard& shard, std::byte* slot_base) noexcept
     {
-        const std::size_t n = address_index_.size();
+        mlvlib::assert_lock_held(shard.lock);
+
+        if (!shard.address_index_sorted_) [[unlikely]]
+        {
+            std::ranges::sort(shard.address_index_, std::ranges::less{}, &BlockAddrEntry::base);
+            shard.address_index_sorted_ = true;
+        }
+        return binarySearchAddressIndex(shard, slot_base);
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::optional<std::size_t>
+    Slab<ElemSize, Alignment, Lock>::findBlockForSlotInShardConstLocked(
+        const Shard& shard, std::byte* slot_base) const noexcept
+    {
+        mlvlib::assert_lock_held(shard.lock);
+
+        if (!shard.address_index_sorted_) [[unlikely]]
+        {
+            for (const BlockAddrEntry& entry : shard.address_index_)
+            {
+                std::byte* const block_start = entry.base;
+                std::byte* const block_end = block_start + block_bytes;
+                if (!std::ranges::less{}(slot_base, block_start) &&
+                    std::ranges::less{}(slot_base, block_end))
+                {
+                    return entry.block_index;
+                }
+            }
+            return std::nullopt;
+        }
+        return binarySearchAddressIndex(shard, slot_base);
+    }
+
+    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::optional<std::size_t>
+    Slab<ElemSize, Alignment, Lock>::binarySearchAddressIndex(
+        const Shard& shard, std::byte* slot_base) noexcept
+    {
+        const std::size_t n = shard.address_index_.size();
         if (n == 0)
         {
             return std::nullopt;
         }
 
-        // Single-live-Block fast path: O(1) without binary search.
         if (n == 1)
         {
-            const BlockAddrEntry& entry = address_index_[0];
+            const BlockAddrEntry& entry = shard.address_index_[0];
             std::byte* const block_start = entry.base;
             std::byte* const block_end = block_start + block_bytes;
             if (!std::ranges::less{}(slot_base, block_start) &&
@@ -1221,53 +1671,35 @@ namespace spallocator
             {
                 return entry.block_index;
             }
-            debug_println(
-                "Slot base {} is not within sole block range {} - {}; treating as unknown pointer",
-                static_cast<void*>(slot_base),
-                static_cast<void*>(block_start),
-                static_cast<void*>(block_end));
             return std::nullopt;
         }
 
-        // Contiguous binary search for upper_bound(slot_base): find the first
-        // entry with base > slot_base (under strict pointer total order), then
-        // inspect its predecessor.
         const auto it = std::ranges::upper_bound(
-            address_index_, slot_base, std::ranges::less{}, &BlockAddrEntry::base);
-        if (it != address_index_.begin())
+            shard.address_index_, slot_base, std::ranges::less{}, &BlockAddrEntry::base);
+        if (it != shard.address_index_.begin())
         {
             const BlockAddrEntry& candidate = *std::prev(it);
             std::byte* const block_start = candidate.base;
             std::byte* const block_end = block_start + block_bytes;
-
-            // Predecessor start is only a candidate. Invalid pointers (or
-            // addresses in gaps between Blocks) can upper_bound into this path
-            // without falling inside [block_start, block_end).
             if (!std::ranges::less{}(slot_base, block_start) &&
                 std::ranges::less{}(slot_base, block_end))
             {
                 return candidate.block_index;
             }
-
-            debug_println(
-                "Slot base {} is not within candidate block range {} - {}; treating as unknown pointer",
-                static_cast<void*>(slot_base),
-                static_cast<void*>(block_start),
-                static_cast<void*>(block_end));
         }
         return std::nullopt;
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline void Slab<ElemSize, Alignment, Lock>::appendAddressEntryNoThrow(
-        std::byte* base, std::uint32_t block_index) noexcept
+        Shard& shard, std::byte* base, std::uint32_t local_idx) noexcept
     {
-        if (address_index_sorted_ && !address_index_.empty() &&
-            std::ranges::less{}(base, address_index_.back().base))
+        if (shard.address_index_sorted_ && !shard.address_index_.empty() &&
+            std::ranges::less{}(base, shard.address_index_.back().base))
         {
-            address_index_sorted_ = false;
+            shard.address_index_sorted_ = false;
         }
-        address_index_.push_back(BlockAddrEntry{base, block_index});
+        shard.address_index_.push_back(BlockAddrEntry{base, local_idx});
     }
 
 } // namespace spallocator

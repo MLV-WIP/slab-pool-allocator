@@ -3262,6 +3262,290 @@ TEST(PoolTest, MultiThreadHeapPoolRetiresAfterFullToAvailableEdge)
 }
 
 
+TEST(SlabTest, ShardedMultiThreadTrimDrainsSecondaryShardsToOneBlock)
+{
+    Slab<64, 16, std::mutex> slab(/*preallocate_first_block=*/true);
+    ASSERT_EQ(slab.getBlockCount(), 1u);
+    ASSERT_EQ(slab.getBlockCapacity(), 1u);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItemsPerThread = 64;
+    std::vector<std::vector<AllocateItemResult>> per_thread(kThreads);
+    std::atomic<std::size_t> ready{0};
+    std::atomic<bool> release{false};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            auto& out = per_thread[t];
+            out.reserve(kItemsPerThread);
+            for (std::size_t i = 0; i < kItemsPerThread; ++i)
+            {
+                out.push_back(slab.allocateItem(64));
+                ASSERT_NE(out.back().ptr, nullptr);
+            }
+            ready.fetch_add(1, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    while (ready.load(std::memory_order_acquire) < kThreads)
+    {
+        std::this_thread::yield();
+    }
+
+    // With K=8 shards (or any K>=2), 6 concurrent threads allocate across
+    // distinct shards, and findBlockForSlot must return the exact encoded index.
+    if (slab.getShardCount() >= kThreads)
+    {
+        EXPECT_GE(slab.getBlockCount(), kThreads);
+    }
+    EXPECT_EQ(slab.liveAllocationCount(), kThreads * kItemsPerThread);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        const auto& sample = per_thread[t][0];
+        EXPECT_EQ(slab.findBlockForSlot(sample.ptr),
+                  std::optional<std::size_t>{sample.block_index});
+    }
+
+    release.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    // Free half via hinted cross-thread path on main thread, half via unhinted path.
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        for (std::size_t i = 0; i < kItemsPerThread; ++i)
+        {
+            const auto& r = per_thread[t][i];
+            if ((i & 1u) == 0)
+            {
+                slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+            }
+            else
+            {
+                slab.deallocateItem(r.ptr);
+            }
+        }
+    }
+
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t blocks_before_trim = slab.getBlockCount();
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), blocks_before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+}
+
+
+TEST(PoolTest, ShardedAlign8CompactHintsAcrossMultipleThreads)
+{
+    Pool pool(std::in_place_type<std::mutex>);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItemsPerThread = 400; // forces multi-Block growth per shard
+    std::vector<std::byte*> all_ptrs(kThreads * kItemsPerThread, nullptr);
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> producers;
+    producers.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        producers.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            const std::size_t base = t * kItemsPerThread;
+            for (std::size_t i = 0; i < kItemsPerThread; ++i)
+            {
+                std::byte* p = pool.allocate(16, 8);
+                ASSERT_NE(p, nullptr);
+                // Every shard's encoded block_index must fit in the compact-8 header.
+                EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                          static_cast<std::uint8_t>(kCompactHeader8Flag | 1u));
+                all_ptrs[base + i] = p;
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : producers)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(pool.live_allocation_count(), kThreads * kItemsPerThread);
+
+    // Shuffle and free across a fresh set of threads so every free crosses shards.
+    std::mt19937 gen(0x5A1D0008u);
+    std::shuffle(all_ptrs.begin(), all_ptrs.end(), gen);
+
+    go.store(false, std::memory_order_relaxed);
+    std::vector<std::thread> consumers;
+    consumers.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        consumers.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            const std::size_t begin = t * kItemsPerThread;
+            const std::size_t end = begin + kItemsPerThread;
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                EXPECT_NO_THROW(pool.deallocate(all_ptrs[i]));
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : consumers)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+    EXPECT_GT(pool.trim(1), 0u);
+}
+
+
+TEST(SlabTest, DynamicShardCountAutoAndOverrides)
+{
+    Slab<64, 16, std::mutex> auto_slab(/*preallocate_first_block=*/true);
+    const std::size_t auto_k = auto_slab.getShardCount();
+    EXPECT_GE(auto_k, 1u);
+    EXPECT_LE(auto_k, 64u);
+    EXPECT_EQ(auto_k & (auto_k - 1), 0u);
+
+    // NullLock compiles out sharding regardless of constructor override.
+    Slab<64, 16, mlvlib::NullLock> null_slab(/*preallocate_first_block=*/false, /*shard_count=*/16);
+    EXPECT_EQ(null_slab.getShardCount(), 1u);
+
+    // Explicit per-Slab shard count overrides normalize to power-of-2 in [1, 64].
+    Slab<64, 16, std::mutex> s1(false, 1);
+    Slab<64, 16, std::mutex> s3(false, 3);
+    Slab<64, 16, std::mutex> s64(false, 64);
+    Slab<64, 16, std::mutex> s_over(false, 256);
+    EXPECT_EQ(s1.getShardCount(), 1u);
+    EXPECT_EQ(s3.getShardCount(), 4u);
+    EXPECT_EQ(s64.getShardCount(), 64u);
+    EXPECT_EQ(s_over.getShardCount(), 64u);
+
+    // Hint pointing to an uninitialized secondary shard must throw cleanly.
+    auto item = auto_slab.allocateItem(64);
+    ASSERT_NE(item.ptr, nullptr);
+    if (auto_k > 1)
+    {
+        EXPECT_THROW(auto_slab.deallocateItem(item.ptr, /*block_index=*/1u, item.slot_index, item.block_generation),
+                     std::invalid_argument);
+    }
+    EXPECT_NO_THROW(auto_slab.deallocateItem(item.ptr, item.block_index, item.slot_index, item.block_generation));
+    EXPECT_EQ(auto_slab.liveAllocationCount(), 0u);
+}
+
+
+TEST(SlabTest, OversubscribedShardHoppingUnderHighContention)
+{
+    // Force K=4 shards with 16 concurrent threads (4x oversubscribed) to exercise
+    // try_lock() shard hopping, adaptive hint updates, and cross-shard frees.
+    Slab<64, 16, std::mutex> slab(/*preallocate_first_block=*/true, /*shard_count=*/4);
+    ASSERT_EQ(slab.getShardCount(), 4u);
+
+    constexpr std::size_t kThreads = 16;
+    constexpr std::size_t kRounds = 200;
+    constexpr std::size_t kBatch = 16;
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            std::array<AllocateItemResult, kBatch> live{};
+            for (std::size_t r = 0; r < kRounds; ++r)
+            {
+                for (std::size_t i = 0; i < kBatch; ++i)
+                {
+                    live[i] = slab.allocateItem(64);
+                    ASSERT_NE(live[i].ptr, nullptr);
+                }
+                for (std::size_t i = 0; i < kBatch; ++i)
+                {
+                    slab.deallocateItem(live[i].ptr, live[i].block_index, live[i].slot_index, live[i].block_generation);
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t before_trim = slab.getBlockCount();
+    EXPECT_GE(before_trim, 1u);
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+}
+
+
+TEST(SlabTest, BasicLockableWithoutTryLockCompilesAndWorks)
+{
+    struct MinimalBasicLock
+    {
+        std::mutex m;
+        void lock() { m.lock(); }
+        void unlock() { m.unlock(); }
+    };
+    static_assert(mlvlib::BasicLockable<MinimalBasicLock>);
+    static_assert(!mlvlib::lock_traits<MinimalBasicLock>::supports_try_lock);
+
+    Slab<64, 16, MinimalBasicLock> slab(/*preallocate_first_block=*/true, /*shard_count=*/4);
+    ASSERT_EQ(slab.getShardCount(), 4u);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItems = 64;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&]() {
+            std::vector<AllocateItemResult> items;
+            items.reserve(kItems);
+            for (std::size_t i = 0; i < kItems; ++i)
+            {
+                items.push_back(slab.allocateItem(64));
+                ASSERT_NE(items.back().ptr, nullptr);
+            }
+            for (const auto& r : items)
+            {
+                slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t before_trim = slab.getBlockCount();
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+}
+
+
 void pre_test()
 {
     println("Running pre-test setup...");
