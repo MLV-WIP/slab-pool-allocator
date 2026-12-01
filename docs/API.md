@@ -568,21 +568,25 @@ class Slab : public ISlab;
 
 Fixed-size Slot allocator: each Slot is `ElemSize` bytes and `Alignment`-aligned
 (`Alignment` must be 16, 32, or 64; `ElemSize` must be a multiple of
-`Alignment`). Maintains freemap bitsets, a growable availability map, and a
-base-address map for frees. Owns zero or more **Blocks**. The per-slab lock
-member (`Lock slab_lock`) uses `MLVLIB_NO_UNIQUE_ADDRESS` so empty lock types
-such as `mlvlib::NullLock` add zero bytes in `NDEBUG` builds.
+`Alignment`). Thread-safe policies partition **Blocks** across `K`
+cache-line-aligned **Shards** (`primary_shard_` inline plus lazily allocated
+secondary shards, defaulting to `clamp(bit_ceil(2 * hardware_concurrency()), 8, 64)`
+or overridden via `SPALLOCATOR_SLAB_SHARDS` / constructor `shard_count`);
+non-thread-safe `mlvlib::NullLock` compiles out sharding (`K = 1`) and adds zero
+bytes via `MLVLIB_NO_UNIQUE_ADDRESS` in `NDEBUG` builds.
 
 | Method | Description |
 |--------|-------------|
-| `allocateItem` / `deallocateItem` | See `ISlab`; guarded by `std::scoped_lock<Lock>` on the Slab’s `slab_lock`. Slot base in / out — Pool owns the user-pointer offset. |
+| `Slab(preallocate_first_block = false, shard_count = 0)` | Optional warm first Block in shard 0 and optional power-of-two shard count override (ignored for `NullLock`). |
+| `allocateItem` / `deallocateItem` | See `ISlab`; guarded by each Shard’s `Lock` (`try_lock()` + shard hopping under contention on allocate). Slot base in / out — Pool owns the user-pointer offset. |
 | `isThreadSafe()` / `lockPolicyName()` | `mlvlib::lock_traits<Lock>::is_thread_safe` and `mlvlib::lock_traits<Lock>::name`. |
 | `getElemSize()` / `getAlignment()` / `getAllocSize()` | Compile-time Slot size, alignment, and **Block** bytes (`selectBlockSize`; exact multiple of `ElemSize`; see `kSlabTargetBytes` / `kSlabTargetMultiplier`). |
+| `getShardCount()` | Number of configured Shards (`1` for `NullLock`). |
 | `getAllocatedMemory()` | `getBlockCount() × getAllocSize()` currently retained (**Blocks** × Block bytes). |
-| `getAvailabilityMapBytes()` | Bytes used by the growable availability bitset (diagnostics). |
-| `getBlockCount()` | Number of **Blocks** currently held. |
-| `reclaimEmptyBlocks(keep_min)` | Deletes empty **Blocks** (swap-with-last), retaining ≥ `keep_min`. |
-| `findBlockForSlot(slot_base)` | Optional index of the **Block** owning an exact **slot base** in this Slab. |
+| `getAvailabilityMapBytes()` | Bytes used by the growable availability bitsets across Shards (diagnostics). |
+| `getBlockCount()` / `getBlockCapacity()` | Number of live **Blocks** currently mapped vs durable Block index slots across Shards (live + trimmed shells). |
+| `reclaimEmptyBlocks(keep_min)` | Detaches empty **Block** buffers high-to-low across Shards (retaining ≥ `keep_min` total live Blocks), compacts trailing trimmed shells, and frees buffers outside all shard locks. |
+| `findBlockForSlot(slot_base)` | Optional encoded `block_index` of the **Block** owning an exact **slot base** in this Slab. |
 
 Empty Blocks remain mapped after free until reclaim/`Pool::trim` — intentional
 monotonic growth for alloc/free latency.

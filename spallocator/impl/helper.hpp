@@ -90,8 +90,9 @@
 //        * Still compiled at full -O3 in the normal hot .text section and free
 //          to inline its own callees (unlike SPALLOCATOR_COLD_NOINLINE).
 //    - Use for: secondary fast paths that must not bloat the primary path yet
-//      run hot in specific workloads (e.g., Slab::deallocateUnhintedLocked for
-//      align <= 8 Pool allocations and direct unhinted Slab::deallocateItem).
+//      run hot in specific workloads (e.g., Slab::deallocateUnhinted for direct
+//      unhinted Slab::deallocateItem and Slab::allocateContended for shard
+//      hopping under contention).
 //
 // 3. SPALLOCATOR_ALWAYS_INLINE
 //    - GCC/Clang: [[gnu::always_inline]] inline
@@ -105,7 +106,7 @@
 //          the boundary.
 //    - Use sparingly and pair with SPALLOCATOR_COLD_NOINLINE on any slow
 //      branches inside the helper so only the tiny hot core is inlined (e.g.,
-//      Slab::tryAllocateFromExistingLocked).
+//      Slab::tryAllocateInShardLocked, Slab::allocateSlotFromBlockLocked).
 // -----------------------------------------------------------------------------
 
 #ifndef SPALLOCATOR_COLD_NOINLINE
