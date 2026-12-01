@@ -88,7 +88,7 @@ make BUILD_TYPE=release     # optimized (-O3 -DNDEBUG) + coverage (CI default)
 make BUILD_TYPE=profile     # like release + -g -fno-omit-frame-pointer (for perf)
 make BUILD_TYPE=addrsan     # AddressSanitizer + LSan + UBSan (default)
 make BUILD_TYPE=memsan      # MemorySanitizer (Clang; needs host MSan runtime — not in CI)
-make BUILD_TYPE=threadsan   # ThreadSanitizer + UBSan
+make BUILD_TYPE=threadsan   # ThreadSanitizer (UBSan opt-in: ENABLE_UBSAN=yes)
 make LOCK_POLICY=null BUILD_TYPE=release   # single-threaded NullLock build
 make coverage               # run tests and print coverage summary (release)
 ```

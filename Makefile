@@ -149,8 +149,14 @@ else ifeq ($(BUILD_TYPE),threadsan)
     # or a stale config.mk left it off.
     CXXFLAGS += -fsanitize=thread
     LDFLAGS += -fsanitize=thread
-    # UBSan is opt-in only for threadsan (not auto): pairing it with TSan under
-    # GCC has produced false-positive races in std::thread state teardown.
+    # UBSan is opt-in only for threadsan: pairing it with TSan under GCC produces
+    # intermittent false races in libstdc++ std::thread teardown
+    # (IsAccessibleMemoryRange/pipe; google/sanitizers#1106). A stale config.mk
+    # from an addrsan configure often leaves ENABLE_UBSAN=yes — ignore that
+    # unless the user passed ENABLE_UBSAN=yes on the make command line.
+    ifneq ($(origin ENABLE_UBSAN),command line)
+        ENABLE_UBSAN := no
+    endif
     ifeq ($(ENABLE_UBSAN),yes)
         CXXFLAGS += -fsanitize=undefined
         LDFLAGS += -fsanitize=undefined

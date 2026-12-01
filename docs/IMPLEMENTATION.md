@@ -1645,7 +1645,7 @@ directly: `./obj/profile/bench_allocators --scenario=lifo --backend=slab16`.
 | Build | Role |
 |-------|------|
 | `BUILD_TYPE=addrsan` (default) | ASan + LSan + UBSan; header poison on free |
-| `BUILD_TYPE=threadsan` | TSan (+ UBSan); exercises locks / annotations |
+| `BUILD_TYPE=threadsan` | TSan only by default (UBSan opt-in via `ENABLE_UBSAN=yes`; pairing causes false `pipe`/`IsAccessibleMemoryRange` races under GCC); exercises locks / annotations |
 | `BUILD_TYPE=release` | `-O3 -DNDEBUG`; coverage on by default in CI |
 | `BUILD_TYPE=memsan` | Valid locally when host provides instrumented C++ runtime/gtest; **omitted from CI** |
 | `-DVDEBUG` | Verbose `debug_println` macros (args evaluated only when verbose; slab create/alloc/free, …) |
