@@ -190,7 +190,7 @@ namespace spallocator
     //    ├── primary_shard_ (Shard[0], inline — zero extra heap alloc in ST)
     //    └── shard_dir_.secondary_shards (Shard[1..K-1], lazily allocated on first MT touch)
     //          │
-    //          ▼   Each Shard (64B cache-line aligned, owns one independent Lock)
+    //          ▼   Each Shard (cache-line aligned when thread-safe, owns one Lock)
     //         Shard[s]
     //          ├── lock, blocks_, alloc_cursor_{block,slot}_, live_allocs_   [hot]
     //          ├── block_available_map_, address_index_, trimmed_blocks_     [cold]
@@ -289,14 +289,19 @@ namespace spallocator
         };
 
         // Self-contained sub-slab shard. Cache-line aligned for thread-safe locks
-        // so adjacent shards never false-share; compactly aligned for NullLock.
-        // Hot fields are packed into the first 64-byte cache line; cold metadata
+        // so adjacent shards never false-share (uses
+        // mlvlib::hardware_destructive_interference_size — 128 B on Apple Silicon,
+        // typically 64 B elsewhere); compactly aligned for NullLock.
+        // Hot fields are packed into the leading cache line; cold metadata
         // (growth, availability map, trim, unhinted address index) follows.
-        struct alignas(lock_traits::is_thread_safe ? 64 : alignof(void*)) Shard
+        struct alignas(lock_traits::is_thread_safe
+                           ? mlvlib::hardware_destructive_interference_size
+                           : alignof(void*)) Shard
         {
-            // Hot cache line: lock placed first so std::mutex (40B) never splits
-            // across a 64-byte boundary; lock + blocks_ (24B) fill line 0 exactly
-            // for std::mutex, while SpinLock/NullLock fit all hot fields in line 0.
+            // Hot cache line: lock placed first so std::mutex never splits across
+            // a destructive-interference boundary; SpinLock/NullLock fit the
+            // remaining hot cursor/live fields in the same leading line on
+            // typical 64 B platforms (and still within the first line at 128 B).
             MLVLIB_NO_UNIQUE_ADDRESS mutable Lock lock{};
             std::vector<block_type> blocks_;
             std::size_t alloc_cursor_block_{0};
@@ -314,11 +319,12 @@ namespace spallocator
         };
 
         // Read-mostly directory for lazily-allocated secondary shards (1..K-1).
-        // Lives in a separate cache line after primary_shard_ so worker threads
-        // reading secondary_shards/shard_mask/shard_bits never false-share with
-        // shard 0's hot lock and cursor. Hot read-mostly fields are packed first
-        // ahead of the cold init_lock. Omitted via EBO when !kCanShard.
-        struct DynamicShardDir
+        // Cache-line aligned so worker threads reading
+        // secondary_shards/shard_mask/shard_bits never false-share with shard 0's
+        // hot lock and cursor (and so init_lock is isolated from other Slab
+        // members). Hot read-mostly fields are packed first ahead of the cold
+        // init_lock. Omitted via EBO when !kCanShard.
+        struct alignas(mlvlib::hardware_destructive_interference_size) DynamicShardDir
         {
             std::atomic<Shard*> secondary_shards{nullptr};
             std::size_t shard_mask{0};
