@@ -965,7 +965,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
+    typename Slab<ElemSize, Alignment, Lock>::Shard*
     Slab<ElemSize, Alignment, Lock>::initSecondaryShards()
     {
         if constexpr (kCanShard)
@@ -1093,7 +1093,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(
+    std::size_t Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(
         const Shard& shard, std::size_t start, std::size_t nblocks) const noexcept
     {
         if (nblocks == 0)
@@ -1117,7 +1117,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateContended(
+    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateContended(
         std::size_t& pref_ref, std::size_t start_shard)
     {
         if constexpr (kCanShard && lock_traits::supports_try_lock)
@@ -1166,7 +1166,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow(std::size_t shard_id)
+    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow(std::size_t shard_id)
     {
         if (!tryReserveBlockBudget()) [[unlikely]]
         {
@@ -1342,7 +1342,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline void Slab<ElemSize, Alignment, Lock>::publishSlabActive() noexcept
+    void Slab<ElemSize, Alignment, Lock>::publishSlabActive() noexcept
     {
         lifetime_.publishActive();
         slab_published_.store(true, std::memory_order_relaxed);
@@ -1506,7 +1506,7 @@ namespace spallocator
     }
 
     template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline bool Slab<ElemSize, Alignment, Lock>::deallocateUnhinted(std::byte* item)
+    bool Slab<ElemSize, Alignment, Lock>::deallocateUnhinted(std::byte* item)
     {
         if constexpr (!kCanShard)
         {

@@ -69,7 +69,7 @@ namespace spallocator
         // Called while holding the slab/block lock after a live count hits 0 on a
         // heap-owned Pool. Fences seq_cst against handle_refs and pins handle_refs
         // iff the Pool is currently orphaned (handle_refs == 0).
-        SPALLOCATOR_COLD_NOINLINE bool tryPinIfOrphanedHeapPool() const noexcept;
+        SPALLOCATOR_COLD_NOINLINE inline bool tryPinIfOrphanedHeapPool() const noexcept;
     };
 
 
@@ -154,7 +154,7 @@ namespace spallocator
         handle_refs->fetch_add(1, std::memory_order_relaxed);
     }
 
-    inline bool SlabLifetimeHook::tryPinIfOrphanedHeapPool() const noexcept
+    bool SlabLifetimeHook::tryPinIfOrphanedHeapPool() const noexcept
     {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (handle_refs->load(std::memory_order_relaxed) == 0) [[unlikely]]
