@@ -285,36 +285,123 @@ namespace spallocator
         return kLadder64[kLadder64Count - 1];
     }
 
+    constexpr bool isValidAlignment(std::size_t alignment) noexcept
+    {
+        // Valid alignments are powers of two in [kMinAlignment (4), kMaxAlignment (64)]:
+        // {4, 8, 16, 32, 64}. Dividing by 4 gives {1, 2, 4, 8, 16}, tested with a
+        // 32-bit mask to avoid SWAR popcount / 64-bit imul on targets without POPCNT.
+        constexpr std::uint32_t kValidShiftMask =
+            (1u << 1) | (1u << 2) | (1u << 4) | (1u << 8) | (1u << 16);
+        return (alignment & 3u) == 0 && alignment <= kMaxAlignment &&
+               ((kValidShiftMask >> (alignment >> 2)) & 1u) != 0;
+    }
+
+    static_assert([]() constexpr {
+        for (std::size_t a = 0; a <= 128; ++a)
+        {
+            const bool expected =
+                (a >= kMinAlignment && a <= kMaxAlignment && (a & (a - 1)) == 0);
+            if (isValidAlignment(a) != expected)
+            {
+                return false;
+            }
+        }
+        return true;
+    }(), "isValidAlignment must match power-of-two alignments in [4, 64]");
+
+    namespace detail
+    {
+        // Shared 256-byte O(1) lookup table mapping u = (alloc_size - 1) >> shift
+        // (for shift in {4, 5, 6}, corresponding to alignment classes 16, 32, 64)
+        // directly to the 16-rung ladder index 0..15. Eliminates both unpredictable
+        // ladder branches on mixed workloads and multi-cycle bsr/cmov latency chains
+        // on fixed-size LIFO workloads.
+        inline constexpr std::array<std::uint8_t, 256> kClassIndexLut = []() constexpr {
+            std::array<std::uint8_t, 256> lut{};
+            for (std::size_t u = 0; u < 256; ++u)
+            {
+                const std::size_t s = (u + 1u) * 16u;
+                std::uint8_t idx = 15u;
+                for (std::size_t i = 0; i < kLadder16Count; ++i)
+                {
+                    if (s <= kLadder16[i])
+                    {
+                        idx = static_cast<std::uint8_t>(i);
+                        break;
+                    }
+                }
+                lut[u] = idx;
+            }
+            return lut;
+        }();
+    } // namespace detail
+
     constexpr std::size_t selectClassIndex(std::size_t alloc_size,
                                            std::size_t alignment_class) noexcept
     {
-        const std::size_t* ladder = nullptr;
-        std::size_t count = 0;
-        if (alignment_class <= kSlabNativeAlignment)
+        // All three ladders share the exact same 16-rung geometric progression
+        // scaled by base = alignment_class in {16, 32, 64} (shift in {4, 5, 6}),
+        // up to 256 * base (4096 / 8192 / 16384).
+        const unsigned shift =
+            (alignment_class <= kSlabNativeAlignment) ? 4u :
+            (alignment_class == 32) ? 5u : 6u;
+        const std::size_t max_size = std::size_t{256} << shift;
+        if (alloc_size > max_size) [[unlikely]]
         {
-            ladder = kLadder16;
-            count = kLadder16Count;
+            return kSlabIndexNpos;
         }
-        else if (alignment_class == 32)
-        {
-            ladder = kLadder32;
-            count = kLadder32Count;
-        }
-        else
-        {
-            ladder = kLadder64;
-            count = kLadder64Count;
-        }
+        const std::size_t u = (alloc_size > 0 ? alloc_size - 1u : 0u) >> shift;
+        return detail::kClassIndexLut[u];
+    }
 
-        for (std::size_t i = 0; i < count; ++i)
-        {
-            if (alloc_size <= ladder[i])
+    static_assert(kLadder16Count == 16 && kLadder32Count == 16 && kLadder64Count == 16,
+                  "All slab ladders must have 16 rungs for header class_index encoding");
+
+    static_assert([]() constexpr {
+        auto linear = [](const std::size_t* ladder, std::size_t count, std::size_t s) {
+            for (std::size_t i = 0; i < count; ++i)
             {
-                return i;
+                if (s <= ladder[i])
+                {
+                    return i;
+                }
+            }
+            return kSlabIndexNpos;
+        };
+        for (std::size_t i = 0; i < kLadder16Count; ++i)
+        {
+            if (kLadder32[i] != 2 * kLadder16[i] || kLadder64[i] != 4 * kLadder16[i])
+            {
+                return false;
+            }
+            for (std::size_t d = 0; d <= 2; ++d)
+            {
+                const std::size_t s32 = kLadder32[i] + d - 1;
+                const std::size_t s64 = kLadder64[i] + d - 1;
+                if (selectClassIndex(s32, 32) != linear(kLadder32, kLadder32Count, s32) ||
+                    selectClassIndex(s64, 64) != linear(kLadder64, kLadder64Count, s64))
+                {
+                    return false;
+                }
             }
         }
-        return kSlabIndexNpos;
-    }
+        for (std::size_t s = 0; s <= kLadder16[kLadder16Count - 1] + 2; ++s)
+        {
+            if (selectClassIndex(s, 16) != linear(kLadder16, kLadder16Count, s))
+            {
+                return false;
+            }
+        }
+        for (std::size_t s = 0; s <= 256; ++s)
+        {
+            if (selectClassIndex(s, 32) != linear(kLadder32, kLadder32Count, s) ||
+                selectClassIndex(s, 64) != linear(kLadder64, kLadder64Count, s))
+            {
+                return false;
+            }
+        }
+        return true;
+    }(), "Branchless selectClassIndex must match kLadder16/32/64 for all sizes");
 
     template<std::size_t ElemSize,
              std::size_t Alignment,
@@ -393,8 +480,7 @@ namespace spallocator
 
         // Range and power-of-two checks throw in all builds (including release).
         // Non-power-of-two values in [4, 64] (e.g. 12) would break header/alignment-class math.
-        if (alignment < kMinAlignment || alignment > kMaxAlignment ||
-            (alignment & (alignment - 1)) != 0) [[unlikely]]
+        if (!isValidAlignment(alignment)) [[unlikely]]
         {
             note_alloc_fail();
             throw std::invalid_argument("Unsupported alignment requested");
@@ -456,13 +542,27 @@ namespace spallocator
                 return false;
             }
 
-            ISlab* const slab = hdr.is_compact8
-                ? slabs16[hdr.compact_class_index].get()
-                : resolveSlab(hdr.alloc_size, hdr.alignment_class);
+            const std::size_t alignment_class =
+                (hdr.header_size <= kSlabNativeAlignment)
+                    ? kSlabNativeAlignment
+                    : static_cast<std::size_t>(hdr.header_size);
+            ISlab* slab = nullptr;
+            if (hdr.class_index < kLadder16Count) [[likely]]
+            {
+                slab = resolveSlabByIndex(hdr.class_index, alignment_class);
+            }
+            else if (hdr.class_index == kHeaderLargeClassIndex)
+            {
+                slab = large_slab.get();
+            }
+            else
+            {
+                slab = resolveSlab(hdr.alloc_size, alignment_class);
+            }
 
             debug_println(
                 "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
-                hdr.alloc_size, static_cast<void*>(hdr.original_ptr), hdr.alignment_class,
+                hdr.alloc_size, static_cast<void*>(hdr.original_ptr), alignment_class,
                 (slab == large_slab.get()) ? "large_slab" : "size_class");
 
             // Cache control_ and record free_ok_ BEFORE slab->deallocateItem():
@@ -470,6 +570,10 @@ namespace spallocator
             // delete `this` immediately. Accessing `this` before deallocateItem
             // establishes a strict happens-before edge with any concurrent deletion
             // and guarantees zero accesses to `this` after deallocateItem returns.
+            // Pack routing hints into SavedAllocHeader so only 1 callee-saved value
+            // needs to survive across slab->deallocateItem() in non-ASan builds.
+            const detail::SavedAllocHeader saved_header =
+                detail::SavedAllocHeader::from(hdr);
             PoolControlBlock* const ctrl = control_;
             note_free_ok();
             bool pinned_for_retire = false;
@@ -483,7 +587,7 @@ namespace spallocator
             catch (...)
             {
                 undo_free_ok();
-                detail::restoreAllocHeaderOnFailure(item, hdr);
+                detail::restoreAllocHeaderOnFailure(item, saved_header);
                 throw;
             }
             if (pinned_for_retire) [[unlikely]]

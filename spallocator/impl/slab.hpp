@@ -692,6 +692,10 @@ namespace spallocator
                 if (was_full) [[unlikely]]
                 {
                     shard.block_available_map_.set(local_idx);
+                    if (shard.alloc_cursor_block_ == local_idx)
+                    {
+                        shard.alloc_cursor_slot_ = slot_index;
+                    }
                 }
 
                 if (--shard.live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
