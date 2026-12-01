@@ -3056,7 +3056,7 @@ namespace
         constexpr std::size_t kThreads = 4;
         constexpr std::size_t kWorkingSet = 384; // spans multiple Blocks per class
         constexpr std::size_t kStepsPerThread = 2500;
-        constexpr std::size_t kAlignments[] = {8, 16, 32, 64};
+        static constexpr std::size_t kAlignments[] = {8, 16, 32, 64};
 
         struct LiveAlloc
         {
