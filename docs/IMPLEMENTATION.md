@@ -74,7 +74,7 @@ you need the “why pools / why slabs” story without code structure.
       ISlab (align 16/32/64)     ISlab (size-class)         SlabProxy
       Slab<ElemSize,Align,Lock>  (16 rungs / ladder)   (>class max → ::new[])
                │
-               ├── primary_shard_ (Shard 0 inline, 64B-aligned when thread-safe)
+               ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
                └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
                      └── Shard:
                            ├── Lock (default mlvlib::SpinLock; or std::mutex / NullLock)
@@ -1477,9 +1477,10 @@ worlds:
 - Those secondary paths themselves still compile at full `-O3` in `.text` and
   inline their inner helpers (`findBlockForSlotLocked()`, `tryAllocateInShardLocked()`).
 
-**Data-cache counterpart (hot-first, 64B-aligned `Shard` layout):**
+**Data-cache counterpart (hot-first, cache-line-aligned `Shard` layout):**
 Just as the macros separate hot and cold *instructions* into different cache
-lines, each `Slab::Shard` is 64-byte cache-line aligned (when `kCanShard`) to
+lines, each `Slab::Shard` is aligned to `mlvlib::hardware_destructive_interference_size`
+(when `kCanShard`; 128 B on Apple Silicon, typically 64 B elsewhere) to
 prevent false sharing between threads, placing hot per-op fields (`lock`,
 `blocks_`, next-fit cursor, `live_allocs_`) in the leading cache line and
 moving growth/trim/unhinted-lookup metadata (`block_available_map_`,
