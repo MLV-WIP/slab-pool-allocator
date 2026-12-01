@@ -460,13 +460,13 @@ must then locate the specific Block and Slot.
 
 | Approach | Intuition | Typical cost | Used here when |
 |----------|-----------|--------------|----------------|
-| **Direct index + verify** | Read `(block_index, slot_index, gen)` from header padding; index `blocks_[block_index]` and verify generation + exact address | **O(1)** | Default `Pool` (`align ≥ 16`, `header_size ≥ 16`) |
-| **Single-Block range check** | If only one live Block exists, check `[base, base + length)` directly | **O(1)** | Unhinted free when `m == 1` |
-| **Flat address index** | Contiguous binary search over `{base, block_index}` entries (lazily sorted on first unhinted lookup) to check `[base, base + length)` | **O(log m)** | `align ≤ 8` `Pool` or direct unhinted `Slab` call when `m > 1` |
+| **Direct index + verify** | Read `(block_index, slot_index, gen)` from the front header (16B+ standard header or 8B compact-8 header in `slabs16`), decode `(shard_id, local_idx)`, index `shard.blocks_[local_idx]`, and verify generation + exact address | **O(1)** | Default `Pool` (`align ≥ 16`) and size-class `align 4/8` (`slabs16` compact-8) |
+| **Single-Block range check** | If only one live Block exists in a Shard, check `[base, base + length)` directly | **O(1)** | Unhinted free when `m == 1` |
+| **Flat address index** | Contiguous binary search over `{base, block_index}` entries (lazily sorted on first unhinted lookup) to check `[base, base + length)` | **O(log m)** | Direct unhinted `Slab` call or fallback 8B header when `m > 1` |
 
 Notice the security / safety principle on *both* paths: **hints are verified,
-never blindly trusted.** On the indexed path, `Slab` checks bounds, live state,
-generation match, and exact address (`item == blk.slotAddress(slot_index)`) in
+never blindly trusted.** On the indexed path, `Slab` checks shard/block bounds,
+live state, generation match, and exact address (`item == blk.slotAddress(slot_index)`) in
 O(1) — zero tree traversal and zero integer division. On the unhinted fallback,
 `findBlockForSlot` checks interval containment and exact slot alignment. In both
 cases, interior frees (`p + 1`) and stale pointers fail loudly instead of
@@ -475,8 +475,8 @@ flipping a neighboring object’s freemap bit.
 **Teaching angle:** combining a **fast verified hint** (hot path) with a
 **general interval structure** (cold fallback) is a recurring systems design
 trade-off: get O(1) speed in the common case without losing full validation or
-forcing every caller (such as compact 8-byte-aligned allocations) to pay a
-bigger header.
+forcing every caller (such as 8-byte-aligned allocations) to pay a bigger
+header.
 
 ---
 
@@ -495,27 +495,31 @@ This library avoids a Pool lock altogether:
    classes 16, 32, and 64 is installed eagerly in `Pool()` and never replaced
    (cold classes simply start with zero mapped Blocks). `Pool::resolveSlab` only
    reads immutable pointers — **zero Pool lock** on allocate or free.
-2. **Per-Slab lock — fine-grained:** each `Slab` owns its own compile-time
-   selectable `Lock` (`mlvlib::SpinLock` by default, `std::mutex`, or
-   zero-overhead `mlvlib::NullLock` for single-threaded domains). Different size
-   classes run completely in parallel, and separate `Pool` instances share no
-   locks at all.
+2. **Per-Shard locks — fine-grained:** each `Slab` owns compile-time selectable
+   `Lock`s (`mlvlib::SpinLock` by default, `std::mutex`, or zero-overhead
+   `mlvlib::NullLock` for single-threaded domains). For thread-safe policies,
+   each `Slab` partitions Blocks across cache-line-aligned **Shards** (`Shard 0`
+   inline; secondary shards lazily allocated on first multi-threaded touch) with
+   `try_lock()` shard hopping under contention. Different size classes—and
+   threads hitting different shards within the same size class—run in parallel,
+   and separate `Pool` instances share no locks at all.
 
 ### Keeping OS allocation and free outside the lock
 
 Holding a spinlock (or mutex) across `operator new[]` or `operator delete[]` is
 a classic concurrency hazard: the system allocator may take its own locks, call
 `mmap`/`munmap`, or fault pages, stalling every other thread waiting on that
-`Slab`’s short critical section.
+`Shard`’s short critical section.
 
-Both cold paths therefore keep OS heap traffic **strictly outside `slab_lock`**:
+Both cold paths therefore keep OS heap traffic **strictly outside `shard.lock`**:
 
-- **Cold growth (`allocateSlow`):** release `slab_lock` → allocate the raw
-  backing buffer into an RAII guard → re-acquire `slab_lock` → **double-check**
-  whether another thread already grew or freed a Slot while we were unlocked. If
-  so, take that Slot and free the redundant buffer *after* unlocking.
+- **Cold growth (`allocateSlow`):** release `shard.lock` → allocate the raw
+  backing buffer into an RAII guard (`RawBufferPtr`) → re-acquire `shard.lock`
+  → **double-check** whether another thread already grew or freed a Slot while
+  we were unlocked. If so, take that Slot and free the redundant buffer *after*
+  unlocking.
 - **Trim (`reclaimEmptyBlocks`):** detach empty buffers into a local list under
-  `slab_lock`, unlock, then call `delete[]` on each buffer afterward.
+  each `shard.lock`, unlock, then call `delete[]` on each buffer afterward.
 
 This **stage-outside, double-check-inside** pattern keeps critical sections
 bounded to pure in-memory bitset and metadata operations.

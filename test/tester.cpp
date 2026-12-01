@@ -357,9 +357,10 @@ TEST(SlabTest, NextFitWrapsWithinBuffer)
 
 TEST(SlabTest, NextFitSurvivesReclaim)
 {
-    // Why: reclaimEmptyBlocks swap-with-last invalidates Block indices, so the
-    // next-fit cursor must be reset. After growing to two buffers, freeing all,
-    // and reclaiming one, alloc/free on the survivor must still work.
+    // Why: reclaimEmptyBlocks detaches empty Blocks and pops trailing trimmed
+    // shells, so the next-fit cursor must remain valid. After growing to two
+    // Blocks, freeing all, and reclaiming one, alloc/free on the survivor must
+    // still work.
     Slab<16, 16> slab;
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     std::vector<std::byte*> items;
@@ -2650,7 +2651,7 @@ TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
 
 
 // ===========================================================================
-// Phase 4: Block class, DynBitset::find_next_set, stable-index refill & stale
+// Block class, DynBitset::find_next_set, stable-index refill & stale
 // hint rejection after trim/refill
 // ===========================================================================
 

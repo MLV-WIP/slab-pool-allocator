@@ -204,7 +204,7 @@ namespace spallocator
     //
     //   Encoded routing hint: block_index = (local_idx << shard_dir_.shard_bits) | s
     //
-    // Concurrency architecture (Stage B2-sharded, dynamic lazy shards + hopping):
+    // Concurrency architecture (dynamic lazy shards + try_lock hopping):
     //   - Thread-safe Slabs partition Blocks across K cache-line-aligned Shards,
     //     where K defaults to clamp(bit_ceil(2 * hardware_concurrency()), 8, 64)
     //     (or an explicit SPALLOCATOR_SLAB_SHARDS / constructor override).
