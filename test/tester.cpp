@@ -1542,7 +1542,7 @@ TEST(PoolTest, DeallocateRejectsMisalignedBase)
 }
 
 
-// Default align writes (block_index, slot_index, block_generation) hints; free consumes them.
+// Default align writes (block_index, slot_index, class_index, block_generation) hints; free consumes them.
 TEST(PoolTest, HeaderRoutingHintsRoundTrip)
 {
     Pool pool;
@@ -1551,12 +1551,44 @@ TEST(PoolTest, HeaderRoutingHintsRoundTrip)
     EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), 16);
     const auto hint_block = *reinterpret_cast<std::uint32_t*>(p - 16);
     const auto hint_slot = *reinterpret_cast<std::uint16_t*>(p - 12);
-    const auto hint_reserved = *reinterpret_cast<std::uint16_t*>(p - 10);
+    const auto hint_class = *reinterpret_cast<std::uint16_t*>(p - 10);
     const auto hint_gen = *reinterpret_cast<std::uint16_t*>(p - 8);
     EXPECT_NE(hint_block, kInvalidBlockIndex);
     EXPECT_LT(hint_slot, 65535u);
-    EXPECT_EQ(hint_reserved, 0u);
+    // 16B payload + 16B header = 32B -> kLadder16[1].
+    EXPECT_EQ(hint_class, 1u);
     EXPECT_NE(hint_gen, 0u);
+    EXPECT_NO_THROW(pool.deallocate(p));
+
+    // Large allocations (> 4096B for align 16) encode kHeaderLargeClassIndex.
+    auto* large_p = pool.allocate(8192);
+    ASSERT_NE(large_p, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint16_t*>(large_p - 10), kHeaderLargeClassIndex);
+    EXPECT_NO_THROW(pool.deallocate(large_p));
+}
+
+
+TEST(PoolTest, DeallocateRejectsForgedClassIndex)
+{
+    Pool pool;
+    auto* p = pool.allocate(16);
+    ASSERT_NE(p, nullptr);
+
+    const auto good_class = *reinterpret_cast<std::uint16_t*>(p - 10);
+    EXPECT_EQ(good_class, 1u);
+
+    // Out-of-range class_index is rejected at header decode without clearing magic.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = 99u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+
+    // Valid-range wrong class_index is rejected by the wrong slab and restores header.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = 0u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+
+    // Restoring the real class_index succeeds cleanly.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = good_class;
     EXPECT_NO_THROW(pool.deallocate(p));
 }
 

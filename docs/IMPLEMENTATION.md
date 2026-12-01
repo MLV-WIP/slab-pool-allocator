@@ -130,21 +130,21 @@ Case 2 — header_size ≥ 16 (default align 16, or 32/64; naturally-aligned rou
   slot base                                                                          user pointer
   │                                                                                  │
   ▼                                                                                  ▼
-┌───────┬─────────────┬────────────┬──────────┬───────────┬───────┬─────────┬────────────┬──────────────┐
-│ pad*  │ block_index │ slot_index │ reserved │ block_gen │ magic │ hdr_sz  │ alloc_size │ payload (NB) │
-│       │ (uint32/4B) │ (uint16/2B)│ (u16/2B) │ (u16/2B)  │ (1 B) │ (1 B)   │ (u32/4 B)  │              │
-└───────┴─────────────┴────────────┴──────────┴───────────┴───────┴─────────┴────────────┴──────────────┘
-          −16…−13       −12…−11      −10…−9     −8…−7       −6      −5        −4…−1
+┌───────┬─────────────┬────────────┬────────────┬───────────┬───────┬─────────┬────────────┬──────────────┐
+│ pad*  │ block_index │ slot_index │ class_idx  │ block_gen │ magic │ hdr_sz  │ alloc_size │ payload (NB) │
+│       │ (uint32/4B) │ (uint16/2B)│ (u16/2B)   │ (u16/2B)  │ (1 B) │ (1 B)   │ (u32/4 B)  │              │
+└───────┴─────────────┴────────────┴────────────┴───────────┴───────┴─────────┴────────────┴──────────────┘
+          −16…−13       −12…−11      −10…−9       −8…−7       −6      −5        −4…−1
   (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64)
 ```
 
 | Offset from user ptr | Type | Present when | Meaning |
 |----------------------|------|--------------|---------|
-| `−4 … −1` | `uint32_t` | All | Footprint `alloc_size = N + header_size` (selects backend on free) |
+| `−4 … −1` | `uint32_t` | All | Footprint `alloc_size = N + header_size` (validated on free; selects backend on unhinted 8 B fallback) |
 | `−5` | `uint8_t` | All | `header_size` itself; must be 8, 16, 32, or 64 |
 | `−6` | `uint8_t` | All | `kAllocMagic`; validated then cleared on free |
 | `−8 … −7` | `uint16_t` | `header_size ≥ 16` | `block_generation` (non-zero for live `Slab` Blocks; `0` for `SlabProxy`) |
-| `−10 … −9` | `uint16_t` | `header_size ≥ 16` | Reserved (`0`; keeps `slot_index` and `block_index` naturally aligned) |
+| `−10 … −9` | `uint16_t` | `header_size ≥ 16` | `class_index` (`0 … 15` for size-class ladder, or `kHeaderLargeClassIndex = 0xFFFF` for `SlabProxy`; direct O(1) slab dispatch on free without re-running `selectClassIndex`) |
 | `−12 … −11` | `uint16_t` | `header_size ≥ 16` | `slot_index` within the owning `Block` (`0 … slots_per_block − 1`) |
 | `−16 … −13` | `uint32_t` | `header_size ≥ 16` | Durable `block_index` into `Slab::blocks_` (`kInvalidBlockIndex = UINT32_MAX` for `SlabProxy`) |
 | `−header_size … −17` | padding | `header_size ≥ 32` | Leading alignment padding so the user pointer meets `alignment` |
@@ -419,8 +419,9 @@ durable `blocks_.size()` capacity including trimmed shells, `slots` =
 7. **`Pool::allocate` — publish header & accounting (unlocked, O(1)):**
    - Under ASan, unpoisons `[slot_base, slot_base + header_size)`.
    - Writes `alloc_size` (`−4`), `header_size` (`−5`), `kAllocMagic` (`−6`), and
-     because `header_size >= 16`, writes `block_generation` (`−8`), `reserved = 0`
-     (`−10`), `slot_index` (`−12`), and `block_index` (`−16`).
+     because `header_size >= 16`, writes `block_generation` (`−8`), `class_index`
+     (`−10`, `0…15` or `0xFFFF` for `SlabProxy`), `slot_index` (`−12`), and
+     `block_index` (`−16`).
    - Updates `PoolControlBlock::note_alloc()` (atomic `live_allocs_` increment)
      and high-water mark stats (`live_hwm_`, `retained_hwm_`, optional counters).
    - Returns `slot_base + header_size` (**user pointer**). Exclusive caller

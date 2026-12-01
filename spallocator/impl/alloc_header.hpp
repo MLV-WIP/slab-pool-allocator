@@ -35,9 +35,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "impl/helper.hpp"
 #include "impl/islab.hpp"
+#include "mlvlib/lock_traits.hpp"
 
 #if defined(__SANITIZE_ADDRESS__)
 #  define SPALLOCATOR_HAS_ASAN 1
@@ -74,28 +76,110 @@ namespace spallocator
     inline constexpr std::uint32_t kCompactHeader8MaxBlocks =
         1u << (32u - kCompactHeader8SlotBits);
 
+    // Encoded in user_ptr - 10 .. -9 of standard headers (header_size >= 16):
+    //   0..15                  : size-class ladder index
+    //   kHeaderLargeClassIndex : SlabProxy (large_slab)
+    // kHeaderResolveClassIndex is used internally in DecodedAllocHeader when an
+    // unhinted 8-byte fallback header must resolve its slab from alloc_size.
+    inline constexpr std::uint16_t kHeaderLargeClassIndex = 0xFFFFu;
+    inline constexpr std::uint16_t kHeaderResolveClassIndex = 0xFFFEu;
+
 
     namespace detail
     {
 
+        // Minimal ASan header-poison helpers and per-decode poison state.
+        // In non-ASan builds every helper is a no-op and AsanHeaderState is an
+        // empty type (0 bytes with MLVLIB_NO_UNIQUE_ADDRESS), keeping all
+        // header/pool signatures and hot paths free of #ifdef conditionals.
+#if defined(SPALLOCATOR_HAS_ASAN)
+        SPALLOCATOR_ALWAYS_INLINE void asanUnpoison(const void* addr, std::size_t bytes) noexcept
+        {
+            ASAN_UNPOISON_MEMORY_REGION(addr, bytes);
+        }
+
+        SPALLOCATOR_ALWAYS_INLINE void asanPoison(const void* addr, std::size_t bytes) noexcept
+        {
+            ASAN_POISON_MEMORY_REGION(addr, bytes);
+        }
+
+        struct AsanHeaderState
+        {
+            bool was_poisoned{false};
+
+            SPALLOCATOR_ALWAYS_INLINE static AsanHeaderState probe(const void* addr) noexcept
+            {
+                return AsanHeaderState{__asan_address_is_poisoned(addr) != 0};
+            }
+
+            SPALLOCATOR_ALWAYS_INLINE void repoisonIfNeeded(
+                const void* addr, std::size_t bytes) const noexcept
+            {
+                if (was_poisoned)
+                {
+                    ASAN_POISON_MEMORY_REGION(addr, bytes);
+                }
+            }
+        };
+#else
+        SPALLOCATOR_ALWAYS_INLINE void asanUnpoison(const void*, std::size_t) noexcept {}
+        SPALLOCATOR_ALWAYS_INLINE void asanPoison(const void*, std::size_t) noexcept {}
+
+        struct AsanHeaderState
+        {
+            SPALLOCATOR_ALWAYS_INLINE static AsanHeaderState probe(const void*) noexcept
+            {
+                return {};
+            }
+
+            SPALLOCATOR_ALWAYS_INLINE void repoisonIfNeeded(
+                const void*, std::size_t) const noexcept
+            {
+            }
+        };
+#endif
+
         // Parsed front-header state returned by decodeAndInvalidateAllocHeader().
-        // Holds everything Pool::try_deallocate needs both to route the free and
-        // to restore the header verbatim if the underlying slab rejects it.
+        // Kept compact so Pool::try_deallocate avoids spilling a large
+        // zero-initialized struct onto the stack.
         struct DecodedAllocHeader
         {
-            bool valid{false};
-            bool is_compact8{false};
-            bool header_was_poisoned{false};
-            std::size_t header_size{0};
-            std::size_t alignment_class{0};
-            std::size_t alloc_size{0};
-            std::size_t compact_class_index{0};
             std::byte* original_ptr{nullptr};
             std::uint32_t block_index{kInvalidBlockIndex};
+            std::uint32_t alloc_size{0};
             std::uint16_t slot_index{0};
             std::uint16_t block_generation{0};
-            std::uint32_t saved_compact_packed{0};
+            std::uint16_t class_index{0};
+            std::uint8_t header_size{0};
+            bool valid{false};
+            bool is_compact8{false};
+            MLVLIB_NO_UNIQUE_ADDRESS AsanHeaderState poison_state{};
         };
+
+        // Compact rollback token surviving across slab->deallocateItem() in
+        // Pool::try_deallocate(). Packs routing hints into a single uint64_t so
+        // non-ASan builds carry only 8 bytes (one register, zero extra spills);
+        // under ASan, also preserves the header's prior poison state.
+        struct SavedAllocHeader
+        {
+            std::uint64_t packed_hints{0};
+            MLVLIB_NO_UNIQUE_ADDRESS AsanHeaderState poison_state{};
+
+            SPALLOCATOR_ALWAYS_INLINE static SavedAllocHeader from(
+                const DecodedAllocHeader& hdr) noexcept
+            {
+                return SavedAllocHeader{
+                    (static_cast<std::uint64_t>(hdr.block_index) << 32) |
+                        (static_cast<std::uint64_t>(hdr.slot_index) << 16) |
+                        static_cast<std::uint64_t>(hdr.block_generation),
+                    hdr.poison_state,
+                };
+            }
+        };
+
+        static_assert(!std::is_empty_v<AsanHeaderState> ||
+                          sizeof(SavedAllocHeader) == sizeof(std::uint64_t),
+                      "SavedAllocHeader must stay 8 bytes in non-ASan builds");
 
         // Write the hidden allocation header immediately before the user pointer
         // and return the user pointer (slot_ptr + header_size).
@@ -107,7 +191,7 @@ namespace spallocator
         //     user - 6       : uint8_t  magic (kAllocMagic)
         //     (when header_size >= 16)
         //     user - 8 .. -7 : uint16_t block_generation
-        //     user -10 .. -9 : uint16_t reserved (0)
+        //     user -10 .. -9 : uint16_t class_index (0..15, or kHeaderLargeClassIndex)
         //     user -12 ..-11 : uint16_t slot_index
         //     user -16 ..-13 : uint32_t block_index
         //
@@ -124,10 +208,9 @@ namespace spallocator
             std::size_t class_index,
             const AllocateItemResult& item) noexcept
         {
-#if defined(SPALLOCATOR_HAS_ASAN)
-            // Slot may have been header-poisoned on a prior free.
-            ASAN_UNPOISON_MEMORY_REGION(slot_ptr, header_size);
-#endif
+            // Slot may have been header-poisoned on a prior free (e.g., 16B
+            // header in slabs16 reused as an 8B compact header + user payload).
+            asanUnpoison(slot_ptr, alloc_size);
 
             if (header_size >= 16)
             {
@@ -143,10 +226,12 @@ namespace spallocator
                 // Slab populates valid (block_index, slot_index, block_generation);
                 // SlabProxy populates (kInvalidBlockIndex, 0, 0), so no branch is needed.
                 auto* gen_ptr = reinterpret_cast<std::uint16_t*>(slot_ptr + header_size - 8);
-                auto* reserved_ptr = reinterpret_cast<std::uint16_t*>(slot_ptr + header_size - 10);
+                auto* class_idx_ptr = reinterpret_cast<std::uint16_t*>(slot_ptr + header_size - 10);
                 auto* slot_idx_ptr = reinterpret_cast<std::uint16_t*>(slot_ptr + header_size - 12);
                 auto* block_idx_ptr = reinterpret_cast<std::uint32_t*>(slot_ptr + header_size - 16);
-                *reserved_ptr = 0;
+                *class_idx_ptr = has_class_index
+                    ? static_cast<std::uint16_t>(class_index)
+                    : kHeaderLargeClassIndex;
                 *gen_ptr = item.block_generation;
                 *slot_idx_ptr = item.slot_index;
                 *block_idx_ptr = item.block_index;
@@ -196,31 +281,26 @@ namespace spallocator
         // validation failure.
         SPALLOCATOR_ALWAYS_INLINE DecodedAllocHeader decodeAndInvalidateAllocHeader(
             std::byte* user_ptr,
-            std::size_t compact_class_count,
+            std::size_t ladder_class_count,
             std::size_t native_alignment,
             std::size_t max_alignment) noexcept
         {
-            DecodedAllocHeader hdr{};
-
             // Peek the fixed trailing metadata first; widen if header_size >= 16
             // so routing hints (block/slot/generation) are readable under ASan.
             constexpr std::size_t kHeaderPeek = 8;
-#if defined(SPALLOCATOR_HAS_ASAN)
-            hdr.header_was_poisoned =
-                __asan_address_is_poisoned(user_ptr - 5) != 0;
-            ASAN_UNPOISON_MEMORY_REGION(user_ptr - kHeaderPeek, kHeaderPeek);
-#endif
+            const AsanHeaderState poison_state = AsanHeaderState::probe(user_ptr - 5);
+            asanUnpoison(user_ptr - kHeaderPeek, kHeaderPeek);
 
             const std::uint8_t header_tag = *reinterpret_cast<std::uint8_t*>(user_ptr - 5);
-            hdr.is_compact8 = (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
+            const bool is_compact8 = (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
 
-            if (hdr.is_compact8)
+            if (is_compact8)
             {
-                const std::size_t class_index =
-                    static_cast<std::size_t>(header_tag & 0x0Fu);
+                const std::uint16_t class_index =
+                    static_cast<std::uint16_t>(header_tag & 0x0Fu);
                 const std::uint8_t magic = *reinterpret_cast<std::uint8_t*>(user_ptr - 6);
                 std::byte* const original_ptr = user_ptr - kHeaderPeek;
-                if (class_index >= compact_class_count ||
+                if (class_index >= ladder_class_count ||
                     magic != kAllocMagic ||
                     (reinterpret_cast<std::uintptr_t>(original_ptr) &
                      (native_alignment - 1)) != 0) [[unlikely]]
@@ -228,33 +308,35 @@ namespace spallocator
                     debug_println(
                         "Invalid compact-8 header at ptr={} (tag={:#x}, magic={:#x})",
                         static_cast<void*>(user_ptr), header_tag, magic);
-#if defined(SPALLOCATOR_HAS_ASAN)
-                    if (hdr.header_was_poisoned)
-                    {
-                        ASAN_POISON_MEMORY_REGION(user_ptr - kHeaderPeek, kHeaderPeek);
-                    }
-#endif
-                    return hdr;
+                    poison_state.repoisonIfNeeded(user_ptr - kHeaderPeek, kHeaderPeek);
+                    return DecodedAllocHeader{};
                 }
 
-                hdr.header_size = kHeaderPeek;
-                hdr.alignment_class = native_alignment;
-                hdr.compact_class_index = class_index;
-                hdr.original_ptr = original_ptr;
-                hdr.block_generation = *reinterpret_cast<std::uint16_t*>(user_ptr - 8);
-                hdr.saved_compact_packed = *reinterpret_cast<std::uint32_t*>(user_ptr - 4);
-                hdr.block_index = hdr.saved_compact_packed >> kCompactHeader8SlotBits;
-                hdr.slot_index = static_cast<std::uint16_t>(
-                    hdr.saved_compact_packed & kCompactHeader8SlotMask);
+                const std::uint16_t block_generation =
+                    *reinterpret_cast<std::uint16_t*>(user_ptr - 8);
+                const std::uint32_t compact_packed =
+                    *reinterpret_cast<std::uint32_t*>(user_ptr - 4);
+                const std::uint32_t block_index =
+                    compact_packed >> kCompactHeader8SlotBits;
+                const std::uint16_t slot_index = static_cast<std::uint16_t>(
+                    compact_packed & kCompactHeader8SlotMask);
 
                 *reinterpret_cast<std::uint8_t*>(user_ptr - 6) = 0;
                 *reinterpret_cast<std::uint16_t*>(user_ptr - 8) = 0;
                 *reinterpret_cast<std::uint32_t*>(user_ptr - 4) = 0;
 
-#if defined(SPALLOCATOR_HAS_ASAN)
-                ASAN_POISON_MEMORY_REGION(original_ptr, kHeaderPeek);
-#endif
+                asanPoison(original_ptr, kHeaderPeek);
+                DecodedAllocHeader hdr;
+                hdr.original_ptr = original_ptr;
+                hdr.block_index = block_index;
+                hdr.alloc_size = 0;
+                hdr.slot_index = slot_index;
+                hdr.block_generation = block_generation;
+                hdr.class_index = class_index;
+                hdr.header_size = static_cast<std::uint8_t>(kHeaderPeek);
                 hdr.valid = true;
+                hdr.is_compact8 = true;
+                hdr.poison_state = poison_state;
                 return hdr;
             }
 
@@ -264,22 +346,14 @@ namespace spallocator
             {
                 debug_println("Invalid allocation header_size {} at ptr={}",
                               header_size, static_cast<void*>(user_ptr));
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (hdr.header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(user_ptr - kHeaderPeek, kHeaderPeek);
-                }
-#endif
-                return hdr;
+                poison_state.repoisonIfNeeded(user_ptr - kHeaderPeek, kHeaderPeek);
+                return DecodedAllocHeader{};
             }
 
-#if defined(SPALLOCATOR_HAS_ASAN)
             if (header_size > kHeaderPeek)
             {
-                ASAN_UNPOISON_MEMORY_REGION(user_ptr - header_size,
-                                            header_size - kHeaderPeek);
+                asanUnpoison(user_ptr - header_size, header_size - kHeaderPeek);
             }
-#endif
 
             const std::uint8_t magic = *reinterpret_cast<std::uint8_t*>(user_ptr - 6);
             if (magic != kAllocMagic) [[unlikely]]
@@ -288,13 +362,8 @@ namespace spallocator
                     "Invalid allocation magic {:#x} at ptr={} "
                     "(not a live pool pointer, or double free)",
                     magic, static_cast<void*>(user_ptr));
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (hdr.header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(user_ptr - header_size, header_size);
-                }
-#endif
-                return hdr;
+                poison_state.repoisonIfNeeded(user_ptr - header_size, header_size);
+                return DecodedAllocHeader{};
             }
 
             const std::uint32_t alloc_size_u32 =
@@ -306,13 +375,8 @@ namespace spallocator
                 debug_println(
                     "Invalid allocation size {} in header at ptr={} (header_size={})",
                     alloc_size, static_cast<void*>(user_ptr), header_size);
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (hdr.header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(user_ptr - header_size, header_size);
-                }
-#endif
-                return hdr;
+                poison_state.repoisonIfNeeded(user_ptr - header_size, header_size);
+                return DecodedAllocHeader{};
             }
 
             std::byte* const original_ptr = user_ptr - header_size;
@@ -332,25 +396,30 @@ namespace spallocator
                     "Invalid allocation base alignment at ptr={} "
                     "(header_size={}, alignment_class={})",
                     static_cast<void*>(user_ptr), header_size, alignment_class);
-#if defined(SPALLOCATOR_HAS_ASAN)
-                if (hdr.header_was_poisoned)
-                {
-                    ASAN_POISON_MEMORY_REGION(user_ptr - header_size, header_size);
-                }
-#endif
-                return hdr;
+                poison_state.repoisonIfNeeded(user_ptr - header_size, header_size);
+                return DecodedAllocHeader{};
             }
 
-            hdr.header_size = header_size;
-            hdr.alignment_class = alignment_class;
-            hdr.alloc_size = alloc_size;
-            hdr.original_ptr = original_ptr;
+            std::uint32_t block_index = kInvalidBlockIndex;
+            std::uint16_t slot_index = 0;
+            std::uint16_t block_generation = 0;
+            std::uint16_t class_index = kHeaderResolveClassIndex;
 
             if (header_size >= 16)
             {
-                hdr.block_generation = *reinterpret_cast<std::uint16_t*>(user_ptr - 8);
-                hdr.slot_index = *reinterpret_cast<std::uint16_t*>(user_ptr - 12);
-                hdr.block_index = *reinterpret_cast<std::uint32_t*>(user_ptr - 16);
+                class_index = *reinterpret_cast<std::uint16_t*>(user_ptr - 10);
+                if (class_index >= ladder_class_count &&
+                    class_index != kHeaderLargeClassIndex) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid allocation class_index {} at ptr={}",
+                        class_index, static_cast<void*>(user_ptr));
+                    poison_state.repoisonIfNeeded(user_ptr - header_size, header_size);
+                    return DecodedAllocHeader{};
+                }
+                block_generation = *reinterpret_cast<std::uint16_t*>(user_ptr - 8);
+                slot_index = *reinterpret_cast<std::uint16_t*>(user_ptr - 12);
+                block_index = *reinterpret_cast<std::uint32_t*>(user_ptr - 16);
             }
 
             // Invalidate header before freemap (double-free while free runs).
@@ -363,39 +432,58 @@ namespace spallocator
                 *reinterpret_cast<std::uint32_t*>(user_ptr - 16) = kInvalidBlockIndex;
             }
 
-#if defined(SPALLOCATOR_HAS_ASAN)
-            ASAN_POISON_MEMORY_REGION(original_ptr, header_size);
-#endif
+            asanPoison(original_ptr, header_size);
+            DecodedAllocHeader hdr;
+            hdr.original_ptr = original_ptr;
+            hdr.block_index = block_index;
+            hdr.alloc_size = alloc_size_u32;
+            hdr.slot_index = slot_index;
+            hdr.block_generation = block_generation;
+            hdr.class_index = class_index;
+            hdr.header_size = static_cast<std::uint8_t>(header_size);
             hdr.valid = true;
+            hdr.is_compact8 = false;
+            hdr.poison_state = poison_state;
             return hdr;
         }
 
         // Restore invalidated header bytes (and prior ASan poison state) when
         // slab->deallocateItem() rejects a pointer, so a still-live slot remains usable.
+        // `user_ptr - 5` (header_tag) is never cleared on invalidation, so only the
+        // saved rollback token needs to survive across slab->deallocateItem().
         SPALLOCATOR_COLD_NOINLINE inline void restoreAllocHeaderOnFailure(
-            std::byte* user_ptr, const DecodedAllocHeader& hdr) noexcept
+            std::byte* user_ptr,
+            SavedAllocHeader saved) noexcept
         {
-#if defined(SPALLOCATOR_HAS_ASAN)
-            ASAN_UNPOISON_MEMORY_REGION(hdr.original_ptr, hdr.header_size);
-#endif
+            const auto block_index = static_cast<std::uint32_t>(saved.packed_hints >> 32);
+            const auto slot_index = static_cast<std::uint16_t>((saved.packed_hints >> 16) & 0xFFFFu);
+            const auto block_generation = static_cast<std::uint16_t>(saved.packed_hints & 0xFFFFu);
+
+            asanUnpoison(user_ptr - 8, 8);
+            const std::uint8_t header_tag = *reinterpret_cast<std::uint8_t*>(user_ptr - 5);
+            const bool is_compact8 = (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
+            const std::size_t header_size = is_compact8 ? 8u : static_cast<std::size_t>(header_tag);
+            if (header_size > 8)
+            {
+                asanUnpoison(user_ptr - header_size, header_size - 8);
+            }
+
             *reinterpret_cast<std::uint8_t*>(user_ptr - 6) = kAllocMagic;
-            if (hdr.is_compact8)
+            if (is_compact8)
             {
-                *reinterpret_cast<std::uint16_t*>(user_ptr - 8) = hdr.block_generation;
-                *reinterpret_cast<std::uint32_t*>(user_ptr - 4) = hdr.saved_compact_packed;
+                *reinterpret_cast<std::uint16_t*>(user_ptr - 8) = block_generation;
+                *reinterpret_cast<std::uint32_t*>(user_ptr - 4) =
+                    (block_index << kCompactHeader8SlotBits) |
+                    static_cast<std::uint32_t>(slot_index);
             }
-            else if (hdr.header_size >= 16)
+            else if (header_size >= 16)
             {
-                *reinterpret_cast<std::uint16_t*>(user_ptr - 8) = hdr.block_generation;
-                *reinterpret_cast<std::uint16_t*>(user_ptr - 12) = hdr.slot_index;
-                *reinterpret_cast<std::uint32_t*>(user_ptr - 16) = hdr.block_index;
+                *reinterpret_cast<std::uint16_t*>(user_ptr - 8) = block_generation;
+                *reinterpret_cast<std::uint16_t*>(user_ptr - 12) = slot_index;
+                *reinterpret_cast<std::uint32_t*>(user_ptr - 16) = block_index;
             }
-#if defined(SPALLOCATOR_HAS_ASAN)
-            if (hdr.header_was_poisoned)
-            {
-                ASAN_POISON_MEMORY_REGION(hdr.original_ptr, hdr.header_size);
-            }
-#endif
+
+            saved.poison_state.repoisonIfNeeded(user_ptr - header_size, header_size);
         }
 
     } // namespace detail
