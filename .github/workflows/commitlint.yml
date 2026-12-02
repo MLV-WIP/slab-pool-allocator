@@ -13,6 +13,6 @@ permissions:
 jobs:
   commitlint:
     name: Conventional Commits
-    uses: MLV-WIP/release-tooling/.github/workflows/commitlint.yml@v1.0.0
+    uses: MLV-WIP/release-tooling/.github/workflows/commitlint.yml@v1.1.1
     with:
       print-git-describe: true
