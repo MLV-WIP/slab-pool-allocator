@@ -3,10 +3,11 @@
 name: Validation
 
 on:
+  # Run the build/test gate on every branch push (incl. merges) and on PRs
+  # targeting any base — not main-only.
   push:
-    branches: [ "main" ]
+    branches: [ "**" ]
   pull_request:
-    branches: [ "main" ]
 
 permissions:
   contents: read
