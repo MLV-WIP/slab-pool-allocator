@@ -77,6 +77,10 @@ namespace spallocator
     {
         PoolLifetimeToken token;
 
+        // Default-constructible so unique_pool_ptr can be empty without wrapping
+        // in std::optional (avoids GCC 16 -Werror=maybe-uninitialized false
+        // positives on optional payload destruction under -O3).
+        PoolDeleter() noexcept = default;
         explicit PoolDeleter(PoolLifetimeToken t) noexcept : token(std::move(t)) {}
         explicit PoolDeleter(Pool& pool) noexcept : token(pool.lifetime_token()) {}
         explicit PoolDeleter(PoolHandle const& handle) noexcept

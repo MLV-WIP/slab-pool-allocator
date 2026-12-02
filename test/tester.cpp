@@ -626,11 +626,14 @@ int ArenaDtorProbe::destructions = 0;
 TEST(PoolTest, ArenaDestroySkipsTypedDestructorInDeleter)
 {
     ArenaDtorProbe::destructions = 0;
-    std::optional<unique_pool_ptr<ArenaDtorProbe>> ptr;
+    // Prefer a default-empty unique_pool_ptr over optional wrapping: GCC 16
+    // release builds otherwise false-positive -Werror=maybe-uninitialized on
+    // PoolLifetimeToken::block_ through optional's inactive payload.
+    unique_pool_ptr<ArenaDtorProbe> ptr;
     {
         Pool pool;
-        ptr.emplace(make_pool_unique<ArenaDtorProbe>(pool));
-        ASSERT_NE(ptr->get(), nullptr);
+        ptr = make_pool_unique<ArenaDtorProbe>(pool);
+        ASSERT_NE(ptr.get(), nullptr);
         EXPECT_EQ(pool.live_allocation_count(), 1u);
     } // ~Pool: arena mark_dead + free slabs; ~T not run by pool
     EXPECT_EQ(ArenaDtorProbe::destructions, 0);

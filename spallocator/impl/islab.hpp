@@ -156,8 +156,10 @@ namespace spallocator
 
     bool SlabLifetimeHook::tryPinIfOrphanedHeapPool() const noexcept
     {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (handle_refs->load(std::memory_order_relaxed) == 0) [[unlikely]]
+        // Use a seq_cst load instead of atomic_thread_fence: GCC (-Werror=tsan)
+        // rejects free-standing thread fences under -fsanitize=thread, and a
+        // seq_cst load on handle_refs is the intended synchronization point.
+        if (handle_refs->load(std::memory_order_seq_cst) == 0) [[unlikely]]
         {
             handle_refs->fetch_add(1, std::memory_order_relaxed);
             return true;
