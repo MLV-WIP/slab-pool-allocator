@@ -970,21 +970,23 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
     PoolLifetimeToken token = h.lifetime_token();
     Pool* raw_pool = h.get();
 
-    // Mix across slabs16, slabs32, slabs64, and SlabProxy (>16 KiB -> bit 48).
+    // Mix across slabs16/32/64/128 and SlabProxy (large -> bit 63 under Option B).
     std::byte* p16 = raw_pool->allocate(24, 8);
     std::byte* p32 = raw_pool->allocate(64, 32);
     std::byte* p64 = raw_pool->allocate(128, 64);
+    std::byte* p128 = raw_pool->allocate(128, 128);
     std::byte* plarge1 = raw_pool->allocate(32_KB, 16);
     std::byte* plarge2 = raw_pool->allocate(64_KB, 64);
-    ASSERT_EQ(raw_pool->live_allocation_count(), 5u);
+    ASSERT_EQ(raw_pool->live_allocation_count(), 6u);
 
-    // Drop the last PoolHandle while all 4 tiers are non-empty.
+    // Drop the last PoolHandle while all tiers are non-empty.
     h = PoolHandle{};
     ASSERT_TRUE(token.alive());
 
     ASSERT_TRUE(raw_pool->try_deallocate(p16));
     ASSERT_TRUE(raw_pool->try_deallocate(p32));
     ASSERT_TRUE(raw_pool->try_deallocate(p64));
+    ASSERT_TRUE(raw_pool->try_deallocate(p128));
     ASSERT_TRUE(token.alive());
     EXPECT_EQ(token.control()->live_allocation_count(), 2u);
 
@@ -992,7 +994,7 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
     ASSERT_TRUE(token.alive());
     EXPECT_EQ(token.control()->live_allocation_count(), 1u);
 
-    // Final SlabProxy free flips bit 48 1->0 and retires the heap Pool.
+    // Final SlabProxy free drains live count and retires the heap Pool (bit 63 sticky).
     ASSERT_TRUE(raw_pool->try_deallocate(plarge2));
     EXPECT_FALSE(token.alive());
     EXPECT_EQ(token.get(), nullptr);
@@ -1441,12 +1443,14 @@ TEST(PoolTest, Selector)
     EXPECT_EQ(nativeAlignmentClass(16), 16u);
     EXPECT_EQ(nativeAlignmentClass(32), 32u);
     EXPECT_EQ(nativeAlignmentClass(64), 64u);
+    EXPECT_EQ(nativeAlignmentClass(128), 128u);
     EXPECT_EQ(selectClassIndex(64, nativeAlignmentClass(8)), selectClassIndex(64, kSlabNativeAlignment));
     EXPECT_EQ(selectClassIndex(64, nativeAlignmentClass(4)), selectClassIndex(64, kSlabNativeAlignment));
 
     EXPECT_EQ(alignmentClassMaxElem(16), 4096u);
     EXPECT_EQ(alignmentClassMaxElem(32), 8192u);
     EXPECT_EQ(alignmentClassMaxElem(64), 16384u);
+    EXPECT_EQ(alignmentClassMaxElem(128), 24576u);
 
     // Explicit alignment-class-32 ladder (incl. denser top)
     EXPECT_EQ(selectClassIndex(32, 32), 0u);
@@ -1468,6 +1472,14 @@ TEST(PoolTest, Selector)
     EXPECT_EQ(selectClassIndex(4097, 64), 12u);
     EXPECT_EQ(selectClassIndex(16384, 64), 15u);
     EXPECT_EQ(selectClassIndex(16385, 64), std::numeric_limits<std::size_t>::max());
+
+    // Explicit alignment-class-128 ladder (Option B: 15 rungs, max 24576)
+    EXPECT_EQ(selectClassIndex(128, 128), 0u);
+    EXPECT_EQ(selectClassIndex(192, 128), 1u);
+    EXPECT_EQ(selectClassIndex(1024, 128), 5u);
+    EXPECT_EQ(selectClassIndex(24576, 128), 14u);
+    EXPECT_EQ(selectClassIndex(24577, 128), std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(selectClassIndex(32768, 128), std::numeric_limits<std::size_t>::max());
 }
 
 
@@ -1538,7 +1550,8 @@ TEST(PoolTest, DeallocateRejectsMisalignedBase)
     pool.deallocate(real);
 
     *reinterpret_cast<std::uint32_t*>(fake_user - 4) = 32; // alloc_size
-    *reinterpret_cast<std::uint8_t*>(fake_user - 5) = 16;  // header_size
+    *reinterpret_cast<std::uint8_t*>(fake_user - 5) =
+        encodeStandardHeaderTag(16); // packed AlignId for align 16
     *reinterpret_cast<std::uint8_t*>(fake_user - 6) = magic;
 
     EXPECT_FALSE(pool.try_deallocate(fake_user));
@@ -1552,7 +1565,7 @@ TEST(PoolTest, HeaderRoutingHintsRoundTrip)
     Pool pool;
     auto* p = pool.allocate(16);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), 16);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), encodeStandardHeaderTag(16));
     const auto hint_block = *reinterpret_cast<std::uint32_t*>(p - 16);
     const auto hint_slot = *reinterpret_cast<std::uint16_t*>(p - 12);
     const auto hint_class = *reinterpret_cast<std::uint16_t*>(p - 10);
@@ -1726,10 +1739,10 @@ TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
         EXPECT_NO_THROW(pool.deallocate(p));
     }
 
-    // Large align=8 (> kLadder16 max 4096) falls back cleanly to standard header_size=8.
+    // Large align=8 (> kLadder16 max 4096) falls back cleanly to standard width 8.
     auto* large = pool.allocate(8192, 8);
     ASSERT_NE(large, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), 8u);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), encodeStandardHeaderTag(8));
     EXPECT_NO_THROW(pool.deallocate(large));
 }
 
@@ -1873,10 +1886,16 @@ TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
     ASSERT_NE(p, nullptr);
     resource.deallocate(p, 64, max_align);
 
-    std::size_t oversize = 128;
+    std::size_t oversize = 256;
     std::size_t not_pow2 = 12;
     EXPECT_THROW((void)resource.allocate(16, oversize), std::bad_alloc);
     EXPECT_THROW((void)resource.allocate(16, not_pow2), std::bad_alloc);
+
+    // Align 128 is in-range for Pool / PMR once kMaxAlignment rose.
+    void* p128 = resource.allocate(64, 128);
+    ASSERT_NE(p128, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p128) % 128, 0u);
+    resource.deallocate(p128, 64, 128);
 }
 
 
@@ -2042,7 +2061,7 @@ TEST(PoolTest, uniquePoolPtr)
 
 
 // Throws on the Nth successful live object when constructed == throw_at.
-// alignas(8): Pool::allocate requires alignment in [4, 64]; empty types are
+// alignas(8): Pool::allocate requires alignment in [4, 128]; empty types are
 // often alignof 1 and would hit the alignment check before the ctor path.
 struct alignas(8) ThrowOnNthConstruct
 {
@@ -2222,7 +2241,7 @@ TEST(PoolTest, Alignment)
         }
     }
 
-    EXPECT_THROW(pool.allocate(16, 128), std::invalid_argument);
+    EXPECT_THROW(pool.allocate(16, 256), std::invalid_argument);
     // Non-power-of-two must fail in all builds (not only debug asserts).
     EXPECT_THROW(pool.allocate(16, 12), std::invalid_argument);
     EXPECT_THROW(pool.allocate(16, 24), std::invalid_argument);
@@ -2241,6 +2260,10 @@ TEST(PoolTest, HighAlignmentFactories)
     {
         std::byte data[64];
     };
+    struct alignas(128) TwoLinePad
+    {
+        std::byte data[128];
+    };
 
     {
         auto p = make_pool_unique<AvxLike>(pool);
@@ -2257,6 +2280,14 @@ TEST(PoolTest, HighAlignmentFactories)
     {
         auto arr = make_pool_unique<CacheLine[]>(pool, 3);
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(arr.get()) % 64, 0u);
+    }
+    {
+        auto p = make_pool_unique<TwoLinePad>(pool);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p.get()) % 128, 0u);
+    }
+    {
+        auto p = make_pool_shared<TwoLinePad>(pool);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p.get()) % 128, 0u);
     }
 }
 
@@ -2287,7 +2318,7 @@ TEST(PoolTest, HighAlignmentSlabReuseAndProxy)
         pool.deallocate(p);
     }
 
-    // Footprint > 16384 on alignment class 64 → Proxy (still 64-byte aligned storage).
+    // Footprint > 16384 on alignment class 64 → Proxy (max(HDIS, 64) aligned).
     auto* big = pool.allocate(16400, 64);
     EXPECT_NE(big, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(big) % 64, 0u);
@@ -2296,6 +2327,58 @@ TEST(PoolTest, HighAlignmentSlabReuseAndProxy)
     auto* mid = pool.allocate(2000, 32);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(mid) % 32, 0u);
     pool.deallocate(mid);
+}
+
+
+// Align-128 size-class round-trip, just-over-max → Proxy, and header_size=128 decode.
+TEST(PoolTest, Align128SlabReuseAndProxy)
+{
+    Pool pool;
+
+    EXPECT_EQ(kMaxAlignment, 128u);
+    EXPECT_EQ(kLadder128Count, 15u);
+    EXPECT_THROW(pool.allocate(64, 256), std::invalid_argument);
+
+    std::vector<std::byte*> first_round;
+    for (int i = 0; i < 32; ++i)
+    {
+        auto* p = pool.allocate(64, 128);
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 128, 0u);
+        // Packed tag: AlignId for 128 (0x50); physical width derived as 128.
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                  encodeStandardHeaderTag(128));
+        first_round.push_back(p);
+    }
+    for (auto* p : first_round)
+    {
+        pool.deallocate(p);
+    }
+
+    for (int i = 0; i < 32; ++i)
+    {
+        auto* p = pool.allocate(64, 128);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 128, 0u);
+        pool.deallocate(p);
+    }
+
+    // Top in-class rung: footprint 24576 (user N = 24576 - 128).
+    auto* top = pool.allocate(24576 - 128, 128);
+    ASSERT_NE(top, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(top) % 128, 0u);
+    pool.deallocate(top);
+
+    // Just over truncated max → SlabProxy; still 128-aligned user pointer.
+    auto* over = pool.allocate(24577 - 128, 128);
+    ASSERT_NE(over, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(over) % 128, 0u);
+    pool.deallocate(over);
+
+    // Large Proxy with request align 128 (well beyond ladder).
+    auto* huge = pool.allocate(32_KB, 128);
+    ASSERT_NE(huge, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(huge) % 128, 0u);
+    pool.deallocate(huge);
 }
 
 
