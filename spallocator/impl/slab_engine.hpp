@@ -4,8 +4,9 @@
  * Copyright (c) 2025-2026, Michael VanLoon
  * All rights reserved.
  *
- * Option B Phase 1 spike: runtime-elem_size slab engine still behind ISlab.
- * One concrete type per Alignment×Lock so a ladder shares a single vtable.
+ * Runtime-elem_size size-class engine behind ISlab.
+ * One concrete type per Alignment×Lock so an entire ladder shares a single
+ * vtable (elem_size is a constructor argument, not a template parameter).
  */
 
 #ifndef SPALLOCATOR_IMPL_SLAB_ENGINE_HPP_

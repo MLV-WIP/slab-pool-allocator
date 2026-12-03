@@ -68,22 +68,22 @@ you need the “why pools / why slabs” story without code structure.
                     │  Pool — lifetime / routing domain       │
                     │  (header protocol, lock-free routing)   │
                     └───────────────────┬─────────────────────┘
-                                        │
-               ┌────────────────────────┼────────────────────────┐
-               ▼                        ▼                        ▼
-      ISlab (align 16/32/64)     ISlab (size-class)         SlabProxy
-      Slab<ElemSize,Align,Lock>  (16 rungs / ladder)   (>class max → ::new[])
-               │
-               ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
-               └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
-                     └── Shard:
-                           ├── Lock (default mlvlib::SpinLock; or std::mutex / NullLock)
-                           ├── std::vector<Block<…>> blocks_  (durable local indices; trimmed shells)
-                           │     └── Block                    (aligned buffer, generation_, live_count_, SlotFreemap)
-                           ├── alloc_cursor_{block,slot}_, live_allocs_, next_block_generation_
-                           ├── DynBitset block_available_map_ (word/CTZ scan across Blocks)
-                           ├── std::vector<uint32_t> trimmed_blocks_  (O(1) refill list for trimmed shells)
-                           └── std::vector<BlockAddrEntry> address_index_  (lazy-sorted flat unhinted lookup)
+                 ┌──────────────────────┼──────────────────────┐
+                 ▼                      ▼                      ▼
+      SlabEngine<16,Lock>     Slab<ElemSize,32|64,Lock>   SlabProxy
+      (slabs16; runtime       (slabs32/64; one type       (>class max → ::new[])
+       elem_size / shared      per rung)
+       vtable)
+                 │                      │
+                 ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
+                 └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
+                       └── Shard:
+                             ├── Lock (default mlvlib::SpinLock; or std::mutex / NullLock)
+                             ├── blocks_  (Block<…> or RuntimeBlock<Alignment>; durable indices; trimmed shells)
+                             ├── alloc_cursor_{block,slot}_, live_allocs_, next_block_generation_
+                             ├── DynBitset block_available_map_ (word/CTZ scan across Blocks)
+                             ├── trimmed_blocks_  (O(1) refill list for trimmed shells)
+                             └── address_index_   (lazy-sorted flat unhinted lookup)
 
   Smart pointers / PoolAllocator / PoolMemoryResource ──► clients via PoolLifetimeToken / PoolHandle
   LifetimeObserver                                    (stand-alone in mlvlib; not part of Pool)
@@ -92,21 +92,24 @@ you need the “why pools / why slabs” story without code structure.
 | Layer | Responsibility |
 |-------|----------------|
 | **`Pool`** | Allocation *domain*: construct/destroy as a unit, isolate tenants, lock-free LUT routing by footprint + alignment, write/validate the allocation header (compact-8 or 16B+ routing hints), `trim` / accounting |
-| **`Slab`** | Size-class *engine*: partitions **Blocks** across `K` cache-line-aligned **Shards** (`primary_shard_` inline + lazily allocated secondary shards with `try_lock()` hopping; `K = 1` for `NullLock`). Each Shard owns `blocks_`, `block_available_map_`, `trimmed_blocks_`, lazy-sorted flat `address_index_`, next-fit cursor, `live_allocs_`, and its own `Lock`; allocates/frees backing buffers **outside** all shard locks |
-| **`Block`** | Single backing chunk (`spallocator/impl/block.hpp`): RAII aligned buffer (`nullptr` when trimmed), 16-bit `generation_`, `live_count_`, and inline `SlotFreemap<slots_per_block>` |
+| **`SlabEngine`** | Size-class *engine* with **runtime** `elem_size`: same sharding / freemap / reclaim shape as `Slab`. Used for alignment-class **16** so the ladder shares one concrete type / vtable. Blocks are `RuntimeBlock<Alignment>`. |
+| **`Slab`** | Size-class *engine* with **compile-time** `ElemSize`: partitions **Blocks** across `K` cache-line-aligned **Shards** (`primary_shard_` inline + lazily allocated secondary shards with `try_lock()` hopping; `K = 1` for `NullLock`). Used for alignment-class **32** / **64**. |
+| **`Block` / `RuntimeBlock`** | Single backing chunk (`spallocator/impl/block.hpp`): RAII aligned buffer (`nullptr` when trimmed), 16-bit `generation_`, `live_count_`, and freemap (`SlotFreemap` compile-time or bounded runtime) |
 | **`SlabProxy`** | Same `ISlab` interface; system `new[]` / `delete[]` for oversized requests (no Block/Slot freemap or retention; tracks `live_allocs_` under a dedicated `live_lock_`) |
 | **Smart pointers** | Clients via `PoolLifetimeToken` / `PoolHandle` (typed RAII) |
 | **`LifetimeObserver`** | Independent of pool/slab (`mlvlib`) |
 
-Destroying a `Pool` destroys its slab backends (each `Slab`'s Shards free all
-live backing buffers via `~Block`). Speeding up 64-byte churn is primarily a
-slab/block concern; naming “memory for this domain” is a pool concern.
-Background: [CONCEPTS.md](CONCEPTS.md#what-is-a-pool-and-why-use-one).
+Destroying a `Pool` destroys its backends (each engine’s Shards free all live
+backing buffers via `~Block` / `~RuntimeBlock`). Speeding up 64-byte churn is
+primarily an engine/block concern; naming “memory for this domain” is a pool
+concern. Background: [CONCEPTS.md](CONCEPTS.md#what-is-a-pool-and-why-use-one).
 
-`ISlab` is the narrow virtual interface (`allocateItem` /
-`deallocateItem` / reclaim / accounting) that lets `Pool` treat size-class
-`Slab`s and `SlabProxy` uniformly after routing, while keeping `Pool`
-non-templated even when `Slab` is parameterized by `Lock`.
+`ISlab` is the narrow virtual interface (`allocateItem` / `deallocateItem` /
+reclaim / accounting) that lets `Pool` treat `Slab`, `SlabEngine`, and
+`SlabProxy` uniformly after routing, while keeping `Pool` non-templated even
+when backends are parameterized by `Lock`. Hot alloc/free still goes through
+that virtual call; collapsing the alignment-16 ladder to one `SlabEngine` type
+cuts polymorphic target churn across those 16 rungs without dropping `ISlab`.
 
 ---
 
@@ -407,11 +410,13 @@ calling out lock boundaries and asymptotic cost at each step.
      `kClassIndexLut` with a single shift).
    - Reads `slabs16[index].get()`. Every `std::unique_ptr<ISlab>` entry is
      installed once in `Pool()` and never replaced or nulled, so **no Pool lock
-     exists or is acquired**.
-   - Calls virtual `ISlab::allocateItem(alloc_size)` (one vtable dispatch).
-3. **`Slab::allocateItem` — size check & shard acquire (O(1)):**
-   - Checks `size <= ElemSize` unlocked (throws `std::invalid_argument` on
-     misuse in all builds).
+     exists or is acquired**. Alignment-class 16 rungs are `SlabEngine<16, Lock>`
+     instances (runtime `elem_size`); 32/64 ladders are per-rung `Slab<…>`.
+   - Calls virtual `ISlab::allocateItem(alloc_size)` (one vtable dispatch; for
+     `slabs16` the target type is monomorphic across rungs).
+3. **Size-class `allocateItem` — size check & shard acquire (O(1)):**
+   - Checks `size <=` the engine’s elem size unlocked (throws
+     `std::invalid_argument` on misuse in all builds).
    - **Single-threaded / unsharded fast path:** if `!kCanShard` (`NullLock`) or
      secondary shards have not been initialized (`shard_dir_.secondary_shards == nullptr`),
      acquires `primary_shard_.lock` directly (compiles away for `NullLock`).
@@ -683,7 +688,7 @@ equal **Slots** (or `nullptr` when trimmed). Full glossary:
   length (live Blocks + trimmed shells awaiting O(1) refill).
 
 **Routing:** `resolveSlab(alloc_size, alignment_class)` runs `selectClassIndex`. A normal
-index picks a size-class Slab; `kSlabIndexNpos` means footprint exceeds that
+index picks a size-class engine; `kSlabIndexNpos` means footprint exceeds that
 alignment class’s max → `large_slab`. Lookups are **lock-free**.
 
 **Cold-start Blocks:** every Slab exists after `Pool()`, but only some map a
@@ -902,7 +907,7 @@ the caller explicitly invokes `Pool::trim()`.
 |-----------|-------|----------|
 | Ordinary free | `Slab` / `Block` | Clears Slot bit; empty `Block` stays mapped |
 | `Slab::reclaimEmptyBlocks(keep_min)` | `Slab` | Synchronously scans active Shards **high-to-low** (draining secondary shards to 0 while Shard 0 keeps `keep_min` total live Blocks), scans each Shard's `block_available_map_` high-to-low via `find_prev_set`, detaches empty `Block` buffers, pops trailing trimmed `Block` shells (with 4× hysteresis shrink), and **frees the raw buffers outside all shard locks** |
-| `Pool::trim(keep_min)` | `Pool` | Walks all size-class `Slab`s synchronously and calls `reclaimEmptyBlocks(keep_min)`; domain policy knob |
+| `Pool::trim(keep_min)` | `Pool` | Walks all size-class engines synchronously and calls `reclaimEmptyBlocks(keep_min)`; domain policy knob |
 | `SlabProxy` free | `SlabProxy` | Memory returned immediately every time |
 
 **Durable indices vs swap-with-last (no background thread):**
@@ -1529,7 +1534,7 @@ samples *inside* the slab methods — lock cost without contention.
 
 | Candidate | Decision |
 |-----------|----------|
-| `ISlab` de-virtualization | **Deferred** — no measurable vtable/thunk hotspot |
+| Collapse polymorphic `ISlab` targets on mixed-size traffic | **Partial** — alignment-class 16 uses `SlabEngine` (one type / vtable for the ladder); 32/64 remain per-rung `Slab<ElemSize,…>`. Dropping hot-path `ISlab` (non-virtual / trampoline calls) was tried and **abandoned** (monomorphic same-class lifo regress on Apple clang). |
 | Intrusive freelist | **Deferred** — scan/freemap not dominating post-`SlotFreemap` |
 | Denser free address map | **Deferred** — not a clear top-level hotspot; single-buffer free fast path remains |
 | Pluggable `SpinLock` vs `std::mutex` | **Deferred** — cost is uncontended TAS, not contention; mutex unlikely to help |
@@ -1677,7 +1682,7 @@ Solid for concurrent service use of the pool, slabs, smart-pointer helpers, and
 | Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~24–80 B for O(1) refill until the tail empties |
 | Fixed size-class ladders | Deliberate; exact-pack buffers within classes; non-ladder shaping is backlog R2 |
 | Lock type | **Done** — compile-time selectable (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains) via `--with-lock-policy=` / `LOCK_POLICY=` or `Pool(std::in_place_type<Lock>)` |
-| `ISlab` virtuals | Deferred de-virt (P4: no measurable thunk hotspot) |
+| `ISlab` virtuals | Kept as the registry façade; alignment-16 ladder is one `SlabEngine` type (shared vtable). Non-virtual hot-path calls abandoned. |
 | MSan in CI | Deferred pending host instrumented runtime |
 | Metrics API | `PoolStats` / `Pool::stats()` (HWMs always; alloc/free tallies opt-in via `SPALLOCATOR_POOL_COUNTERS`); richer per-class breakdown later |
 | C API | C++ only today; C99 wrapper is backlog R4 |
@@ -1708,7 +1713,7 @@ Roy / C++ Memory Management alignment pass on `PR-CMM-alignment`:
 - Per-class breakdown on top of `PoolStats` (counters/HWMs already shipped)  
 - Intrusive freelist — **deferred** (P4 re-baseline; revive if scan dominates)  
 - Denser free address lookup — **deferred** (P4 re-baseline; revive if map hot at large `m`)  
-- `ISlab` de-virt — **deferred** (P4 re-baseline)  
+- Further `ISlab` hot-path removal / extending `SlabEngine` to 32/64 — **declined for now** (keep current hybrid)  
 - Thread-local caches; NUMA-aware buffers  
 - Lock-free fast paths / fewer per-op lock acquisitions if TAS tax remains primary  
 - Configurable SpinLock backoff parameters  

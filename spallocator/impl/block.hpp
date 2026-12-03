@@ -82,8 +82,9 @@ namespace spallocator
         return slots * ElemSize;
     }
 
-    // Runtime twin of selectBlockSize<> for Option B SlabEngine (elem_size not a
-    // template parameter). Same packing rule: slots = max(multiplier, target/elem).
+    // Runtime twin of selectBlockSize<> for SlabEngine (elem_size is a runtime
+    // value, not a template parameter). Same packing rule:
+    // slots = max(multiplier, target/elem).
     constexpr std::size_t selectBlockSizeRuntime(std::size_t elem_size) noexcept
     {
         if (elem_size == 0)
@@ -222,7 +223,7 @@ namespace spallocator
     };
 
 
-    // Runtime-geometry Block for SlabEngine<Alignment, Lock> (Option B).
+    // Runtime-geometry Block for SlabEngine<Alignment, Lock>.
     // Freemap storage is sized for the worst-case slot count at this Alignment
     // (elem_size == Alignment); only the first slots_per_block_ bits are live.
     template<std::size_t Alignment>

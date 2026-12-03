@@ -33,9 +33,10 @@ convenience and defines allocator-only size caps.
   - [`stats` / `PoolStats`](#stats--poolstats)
   - [`selectClassIndex`](#selectclassindex)
   - [Lifetime models](#lifetime-models)
-- [Slab & SlabProxy](#slab--slabproxy)
+- [Slab, SlabEngine & SlabProxy](#slab-slabengine--slabproxy)
   - [`ISlab`](#islab)
   - [`Slab`](#slab)
+  - [`SlabEngine`](#slabengine)
   - [`SlabProxy`](#slabproxy)
   - [`DynBitset`](#dynbitset)
 - [Smart pointers](#smart-pointers)
@@ -58,6 +59,8 @@ convenience and defines allocator-only size caps.
 | `spallocator/impl/islab.hpp` | `ISlab` |
 | `spallocator/impl/slab_mutex.hpp` | Compile-time default slab lock policy (`SPALLOCATOR_LOCK_*` → `DefaultSlabLock`) |
 | `spallocator/impl/slab.hpp` | `Slab`, `SlotFreemap`, `DynBitset` |
+| `spallocator/impl/slab_engine.hpp` | `SlabEngine` (runtime `elem_size`; used for alignment-class 16) |
+| `spallocator/impl/block.hpp` | `Block`, `RuntimeBlock`, `selectBlockSize` / `selectBlockSizeRuntime` |
 | `spallocator/impl/slab_proxy.hpp` | `SlabProxy` |
 | `spallocator/spallocator.hpp` | `make_pool_unique` / `make_pool_shared`, `PoolAllocator`, deleters |
 | `spallocator/pool_pmr.hpp` | `PoolMemoryResource` (`std::pmr::memory_resource`; additive — not pulled by `spallocator.hpp`) |
@@ -71,21 +74,28 @@ convenience and defines allocator-only size caps.
                     ┌─────────────────────────────────────┐
                     │  Pool  (lifetime / routing domain)  │
                     └──────────────┬──────────────────────┘
-              ┌────────────────────┼────────────────────┐
-              ▼                    ▼                    ▼
-     Slab<…> (size-class engine)          SlabProxy (large new[])
-              │
-              └── Block (mapped chunk) → Slot (cell)
+         ┌─────────────────────────┼─────────────────────────┐
+         ▼                         ▼                         ▼
+  SlabEngine<16,Lock>     Slab<ElemSize,32|64,Lock>    SlabProxy (large new[])
+  (slabs16; runtime       (slabs32 / slabs64;          (beyond ladder max)
+   elem_size)              compile-time ElemSize)
+         │                         │
+         └── RuntimeBlock / Block → Slot (cell)
   Smart pointers / PoolAllocator / PoolMemoryResource ──► PoolLifetimeToken / PoolHandle
   mlvlib lock primitives / helpers (submodule; DefaultSlabLock = SpinLock|mutex|NullLock)
 ```
 
-**Stack:** Pool → Slab → Block → Slot. **Item** (`allocateItem` / `deallocateItem`) is the backend allocation handle at the slab layer (a **slot base** for `Slab`); the Pool’s **user pointer** is `slot_base + header_size`.
+**Stack:** Pool → size-class engine (`Slab` / `SlabEngine`) → Block → Slot. **Item**
+(`allocateItem` / `deallocateItem`) is the backend allocation handle at the
+engine layer (a **slot base** for size-class engines); the Pool’s **user pointer**
+is `slot_base + header_size`.
 
-`Pool` and `Slab` are separate concepts: the Pool is the disposable / isolatable
-allocation domain you construct and pass around; each Slab is a size-class
-engine (Slots in zero or more **Blocks**) the Pool routes into. See
-[CONCEPTS.md](CONCEPTS.md) and [terminology-glossary.md](terminology-glossary.md).
+`Pool` and the size-class engines are separate concepts: the Pool is the
+disposable / isolatable allocation domain you construct and pass around; each
+engine holds Slots in zero or more **Blocks** the Pool routes into. Alignment
+class 16 uses `SlabEngine` (one concrete type for the ladder); 32/64 use
+per-rung `Slab<ElemSize,…>` specializations. See [CONCEPTS.md](CONCEPTS.md) and
+[terminology-glossary.md](terminology-glossary.md).
 
 Typical includes for pool allocation plus factories:
 
@@ -512,25 +522,32 @@ class a footprint would hit. (`selectSlab` was removed.)
 
 ---
 
-## Slab & SlabProxy
+## Slab, SlabEngine & SlabProxy
 
-**Headers:** `spallocator/impl/islab.hpp`, `spallocator/impl/slab.hpp`, `spallocator/impl/slab_proxy.hpp`
+**Headers:** `spallocator/impl/islab.hpp`, `spallocator/impl/slab.hpp`,
+`spallocator/impl/slab_engine.hpp`, `spallocator/impl/block.hpp`,
+`spallocator/impl/slab_proxy.hpp`
 
-A **Slab** is a size-class engine: **Blocks** carved into equal **Slots**, with
-bitmaps (and related maps) tracking free vs in-use. That is a storage strategy,
-not a lifetime domain — the **Pool** owns which Slabs exist and when they go
-away. `SlabProxy` implements the same backend interface for oversized requests
-via system `new[]` / `delete[]` (no Block/Slot recycling).
+A size-class **engine** (`Slab` or `SlabEngine`) holds **Blocks** carved into
+equal **Slots**, with bitmaps (and related maps) tracking free vs in-use. That
+is a storage strategy, not a lifetime domain — the **Pool** owns which engines
+exist and when they go away. `SlabProxy` implements the same backend interface
+for oversized requests via system `new[]` / `delete[]` (no Block/Slot recycling).
 
-Application code usually stays on `Pool` and the smart-pointer helpers. Use slab
-types directly only when embedding a single size class or extending the
+`Pool` installs `SlabEngine<16, Lock>` for the alignment-class 16 ladder
+(runtime `elem_size` so all rungs share one concrete type) and
+`Slab<ElemSize, 32|64, Lock>` for the 32/64 ladders.
+
+Application code usually stays on `Pool` and the smart-pointer helpers. Use
+engine types directly only when embedding a single size class or extending the
 allocator. Conceptual background:
 [CONCEPTS.md — Slab](CONCEPTS.md#what-is-a-slab-and-why-use-one);
 [terminology-glossary.md](terminology-glossary.md).
 
 ### `ISlab`
 
-Polymorphic interface shared by size-class Slabs and the large-allocation proxy.
+Polymorphic interface shared by size-class engines (`Slab`, `SlabEngine`) and
+the large-allocation proxy.
 
 ```cpp
 class ISlab {
@@ -549,11 +566,11 @@ public:
 
 | Method | Description |
 |--------|-------------|
-| `allocateItem(size)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional `block_base` / `block_generation` for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. The Pool writes its header at the base (including routing hints when `header_size ≥ 16`) and returns `base + header_size`. |
-| `deallocateItem(item, block_base=nullptr, block_generation=0)` | Free an **Item** (a **slot base** for `Slab`). When `block_base` is set (Pool free with header hints), uses an exact-base lookup and checks `block_generation`; otherwise searches by address. Rejects unknown, interior, stale-hint, or already-free addresses (`std::invalid_argument`). |
-| `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). Default base implementation is a no-op; `Slab` overrides. Returns how many Blocks were deleted. |
-| `getAllocatedMemory()` | Bytes retained by this Slab’s **Blocks** (default `0`). |
-| `isThreadSafe()` / `lockPolicyName()` | Report the backend’s lock thread-safety (`mlvlib::lock_traits<Lock>::is_thread_safe`) and name (`mlvlib::lock_traits<Lock>::name`) for both `Slab` and `SlabProxy`. |
+| `allocateItem(size)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for size-class engines). `ptr` is a **slot base** for `Slab` / `SlabEngine` — *not* the Pool user pointer. The Pool writes its header at the base (including routing hints when `header_size ≥ 16`) and returns `base + header_size`. |
+| `deallocateItem(...)` | Free an **Item** (a **slot base** for size-class engines). With header routing hints, uses an exact indexed free; otherwise searches by address. Rejects unknown, interior, stale-hint, or already-free addresses (`std::invalid_argument`). |
+| `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). Default base implementation is a no-op; `Slab` / `SlabEngine` override. Returns how many Blocks were deleted. |
+| `getAllocatedMemory()` | Bytes retained by this engine’s **Blocks** (default `0`). |
+| `isThreadSafe()` / `lockPolicyName()` | Report the backend’s lock thread-safety (`mlvlib::lock_traits<Lock>::is_thread_safe`) and name (`mlvlib::lock_traits<Lock>::name`) for `Slab`, `SlabEngine`, and `SlabProxy`. |
 
 Copy/move of `ISlab` are deleted.
 
@@ -590,6 +607,28 @@ bytes via `MLVLIB_NO_UNIQUE_ADDRESS` in `NDEBUG` builds.
 
 Empty Blocks remain mapped after free until reclaim/`Pool::trim` — intentional
 monotonic growth for alloc/free latency.
+
+`Pool` uses `Slab` for alignment-class **32** and **64** ladders (one
+specialization per rung). For alignment-class **16**, see `SlabEngine` below.
+
+### `SlabEngine`
+
+```cpp
+template<std::size_t Alignment = 16,
+         mlvlib::BasicLockable Lock = DefaultSlabLock>
+class SlabEngine : public ISlab;
+```
+
+Same size-class engine role as `Slab`, but **slot size is a runtime constructor
+argument** (`elem_size`) instead of a template parameter. `Alignment` remains
+compile-time (16, 32, or 64). Internally uses `RuntimeBlock<Alignment>`
+(freemap capacity sized for the worst-case slot count at that alignment).
+
+`Pool` installs `SlabEngine<16, Lock>` for every rung of `slabs16`, so the
+alignment-class 16 ladder shares one concrete type / vtable while still
+exposing the same `ISlab` surface. Direct use mirrors `Slab`’s
+`allocateItem` / `deallocateItem` / reclaim / accounting APIs; prefer `Pool`
+for application code.
 
 ### `SlabProxy`
 
