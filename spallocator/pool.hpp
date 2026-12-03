@@ -61,8 +61,10 @@ namespace spallocator
     // Alignment contract for Pool::allocate:
     // - Powers of two in [kMinAlignment, kMaxAlignment]
     // - Request aligns 4/8 map to native alignment class 16 (slot over-align is fine)
-    // - Alignment class 16 uses SlabEngine<16, Lock> (runtime elem_size; one vtable)
-    // - Alignment classes 32 / 64 still use Slab<ElemSize, Alignment, Lock> ladders
+    // - Alignment class 16 uses SlabEngine<16, Lock> (runtime elem_size; one
+    //   concrete type / vtable for the whole ladder)
+    // - Alignment classes 32 / 64 use distinct Slab<ElemSize, Alignment, Lock>
+    //   specializations per ladder rung
     // - Beyond that alignment class's max footprint -> SlabProxy (always align_val_t{64})
     // - Returned memory is exclusively owned until matching deallocate;
     //   do not free non-pool pointers or mutate the hidden header
@@ -237,6 +239,7 @@ namespace spallocator
         // per-slab locks still protect freemaps / data-block growth.
         // Whether a class maps a first data block at birth is controlled by
         // kPreallocateMaxElemSize / kPreallocateMaxAlignment.
+        // slabs16: SlabEngine<16, Lock> (runtime elem_size). slabs32/64: Slab<…>.
         std::array<std::unique_ptr<ISlab>, kLadder16Count> slabs16{};
         std::array<std::unique_ptr<ISlab>, kLadder32Count> slabs32{};
         std::array<std::unique_ptr<ISlab>, kLadder64Count> slabs64{};
@@ -414,7 +417,7 @@ namespace spallocator
         return std::make_unique<Slab<ElemSize, Alignment, Lock>>(pre);
     }
 
-    // Option B Phase 1: one SlabEngine type per Alignment×Lock (runtime elem_size).
+    // One SlabEngine type per Alignment×Lock (runtime elem_size; shared vtable).
     template<std::size_t Alignment,
              mlvlib::BasicLockable Lock = DefaultSlabLock>
     inline std::unique_ptr<ISlab> makePoolSlabEngine(std::size_t elem_size)
@@ -771,8 +774,8 @@ namespace spallocator
     {
         // Every alignment-class engine is installed here (immutable thereafter).
         // First data-block mapping follows shouldPreallocateFirstBlock().
-        // Phase 1 Option B: slabs16 shares one SlabEngine<16, Lock> vtable; 32/64
-        // remain distinct Slab<ElemSize, …> specializations until Phase 3.
+        // slabs16: one SlabEngine<16, Lock> type (runtime elem_size).
+        // slabs32/64: one Slab<ElemSize, Alignment, Lock> specialization per rung.
         detail::initSlabEngineLadder<16, Lock, kLadder16>(slabs16);
         detail::initSlabLadder<32, Lock, kLadder32>(slabs32);
         detail::initSlabLadder<64, Lock, kLadder64>(slabs64);

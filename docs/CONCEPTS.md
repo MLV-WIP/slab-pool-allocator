@@ -177,36 +177,38 @@ choosing which sizes deserve a class and when to fall back to the system
 allocator. That is independent of whether those slabs live inside one pool or
 many.
 
-API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
+API: [API.md — Slab, SlabEngine & SlabProxy](API.md#slab-slabengine--slabproxy).
 
 ---
 
 ## How this library composes them
 
 ```text
-  Pool                            ← lifetime / routing / isolation boundary (lock-free routing)
-    ├── Slab<ElemSize, Align>     ← size-class engine (alignment class 16 / 32 / 64; per-slab lock)
-    │     └── Block               ← owns one mapped chunk + generation + live count + SlotFreemap
-    │           └── Slot          ← one ElemSize cell (freemap unit)
-    └── SlabProxy                 ← oversized: system new[] / delete[] (no lock, no Block/Slot recycle)
+  Pool                                 ← lifetime / routing / isolation boundary (lock-free routing)
+    ├── SlabEngine<16, Lock>           ← alignment-class 16 ladder (runtime elem_size; shared type)
+    │     └── RuntimeBlock → Slot
+    ├── Slab<ElemSize, 32|64, Lock>    ← alignment-class 32 / 64 ladders (compile-time ElemSize)
+    │     └── Block → Slot
+    └── SlabProxy                      ← oversized: system new[] / delete[] (no Block/Slot recycle)
 
-  Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
+  Item (allocateItem) = backend allocation at the engine layer (= slot base for size-class engines).
   User pointer (Pool::allocate) = slot base + header.
 ```
 
 | Concept | Role here |
 |---------|-----------|
-| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of slabs, provide `trim` / accounting |
-| **`Slab`** | Per–size-class engine: durable `vector<Block>`, availability bitset, trimmed-shell refill list, cold address map, per-slab lock, out-of-lock growth / reclaim |
-| **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), 16-bit ABA generation tag, exact `live_count_`, and inline `SlotFreemap` |
-| **`SlabProxy`** | Same *interface* as a slab backend, different *strategy* (lock-free direct `new[]`/`delete[]`, no Block/Slot recycling) |
+| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of backends, provide `trim` / accounting |
+| **`SlabEngine`** | Size-class engine with runtime `elem_size`; alignment-class 16 in `Pool` so the ladder is one concrete type behind `ISlab` |
+| **`Slab`** | Size-class engine with compile-time `ElemSize`; alignment-class 32 / 64 in `Pool` |
+| **`Block` / `RuntimeBlock`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
+| **`SlabProxy`** | Same *interface* as a size-class backend, different *strategy* (direct `new[]`/`delete[]`, no Block/Slot recycling) |
 
-Destroying a `Pool` destroys its slabs and drops that whole allocation domain.
+Destroying a `Pool` destroys its backends and drops that whole allocation domain.
 Using several `Pool` instances isolates domains (for example per shard). Speeding
-up alloc/free of 64-byte objects is primarily a **slab** concern; naming “the
-memory for this request handler” is primarily a **pool** concern.
+up alloc/free of 64-byte objects is primarily a **size-class engine** concern;
+naming “the memory for this request handler” is primarily a **pool** concern.
 
-The sections below (size classes, bitsets, address lookup) describe slab
+The sections below (size classes, bitsets, address lookup) describe engine
 mechanics and how the pool *routes* into them — not a single blended “slab pool”
 abstraction.
 
