@@ -46,7 +46,6 @@
 #include "impl/alloc_header.hpp"
 #include "impl/islab.hpp"
 #include "impl/slab.hpp"
-#include "impl/slab_engine.hpp"
 #include "impl/slab_proxy.hpp"
 #include "pool_lifetime.hpp"
 
@@ -61,10 +60,8 @@ namespace spallocator
     // Alignment contract for Pool::allocate:
     // - Powers of two in [kMinAlignment, kMaxAlignment]
     // - Request aligns 4/8 map to native alignment class 16 (slot over-align is fine)
-    // - Alignment class 16 uses SlabEngine<16, Lock> (runtime elem_size; one
-    //   concrete type / vtable for the whole ladder)
-    // - Alignment classes 32 / 64 use distinct Slab<ElemSize, Alignment, Lock>
-    //   specializations per ladder rung
+    // - Alignment classes 16 / 32 / 64 use Slab<Alignment, Lock> (runtime
+    //   elem_size; one concrete type / vtable per Alignment×Lock ladder)
     // - Beyond that alignment class's max footprint -> SlabProxy (always align_val_t{64})
     // - Returned memory is exclusively owned until matching deallocate;
     //   do not free non-pool pointers or mutate the hidden header
@@ -239,7 +236,7 @@ namespace spallocator
         // per-slab locks still protect freemaps / data-block growth.
         // Whether a class maps a first data block at birth is controlled by
         // kPreallocateMaxElemSize / kPreallocateMaxAlignment.
-        // slabs16: SlabEngine<16, Lock> (runtime elem_size). slabs32/64: Slab<…>.
+        // Each ladder is Slab<Alignment, Lock> (runtime elem_size per rung).
         std::array<std::unique_ptr<ISlab>, kLadder16Count> slabs16{};
         std::array<std::unique_ptr<ISlab>, kLadder32Count> slabs32{};
         std::array<std::unique_ptr<ISlab>, kLadder64Count> slabs64{};
@@ -408,22 +405,13 @@ namespace spallocator
         return true;
     }(), "Branchless selectClassIndex must match kLadder16/32/64 for all sizes");
 
-    template<std::size_t ElemSize,
-             std::size_t Alignment,
-             mlvlib::BasicLockable Lock = DefaultSlabLock>
-    inline std::unique_ptr<ISlab> makePoolSlab()
-    {
-        constexpr bool pre = shouldPreallocateFirstBlock(ElemSize, Alignment);
-        return std::make_unique<Slab<ElemSize, Alignment, Lock>>(pre);
-    }
-
-    // One SlabEngine type per Alignment×Lock (runtime elem_size; shared vtable).
+    // One Slab type per Alignment×Lock (runtime elem_size; shared vtable per ladder).
     template<std::size_t Alignment,
              mlvlib::BasicLockable Lock = DefaultSlabLock>
-    inline std::unique_ptr<ISlab> makePoolSlabEngine(std::size_t elem_size)
+    inline std::unique_ptr<ISlab> makePoolSlab(std::size_t elem_size)
     {
         const bool pre = shouldPreallocateFirstBlock(elem_size, Alignment);
-        return std::make_unique<SlabEngine<Alignment, Lock>>(elem_size, pre);
+        return std::make_unique<Slab<Alignment, Lock>>(elem_size, pre);
     }
 
     namespace detail
@@ -436,7 +424,7 @@ namespace spallocator
         inline void initSlabLadderImpl(std::array<std::unique_ptr<ISlab>, N>& slabs,
                                        std::index_sequence<Is...>)
         {
-            ((slabs[Is] = makePoolSlab<Ladder[Is], Alignment, Lock>()), ...);
+            ((slabs[Is] = makePoolSlab<Alignment, Lock>(Ladder[Is])), ...);
         }
 
         template<std::size_t Alignment,
@@ -445,27 +433,7 @@ namespace spallocator
                  std::size_t N>
         inline void initSlabLadder(std::array<std::unique_ptr<ISlab>, N>& slabs)
         {
-            initSlabLadderImpl<Alignment, Lock, Ladder>(slabs, std::make_index_sequence<N>{});
-        }
-
-        template<std::size_t Alignment,
-                 mlvlib::BasicLockable Lock,
-                 const auto& Ladder,
-                 std::size_t N,
-                 std::size_t... Is>
-        inline void initSlabEngineLadderImpl(std::array<std::unique_ptr<ISlab>, N>& slabs,
-                                             std::index_sequence<Is...>)
-        {
-            ((slabs[Is] = makePoolSlabEngine<Alignment, Lock>(Ladder[Is])), ...);
-        }
-
-        template<std::size_t Alignment,
-                 mlvlib::BasicLockable Lock,
-                 const auto& Ladder,
-                 std::size_t N>
-        inline void initSlabEngineLadder(std::array<std::unique_ptr<ISlab>, N>& slabs)
-        {
-            initSlabEngineLadderImpl<Alignment, Lock, Ladder>(
+            initSlabLadderImpl<Alignment, Lock, Ladder>(
                 slabs, std::make_index_sequence<N>{});
         }
     } // namespace detail
@@ -774,9 +742,8 @@ namespace spallocator
     {
         // Every alignment-class engine is installed here (immutable thereafter).
         // First data-block mapping follows shouldPreallocateFirstBlock().
-        // slabs16: one SlabEngine<16, Lock> type (runtime elem_size).
-        // slabs32/64: one Slab<ElemSize, Alignment, Lock> specialization per rung.
-        detail::initSlabEngineLadder<16, Lock, kLadder16>(slabs16);
+        // Each ladder shares one Slab<Alignment, Lock> type (runtime elem_size).
+        detail::initSlabLadder<16, Lock, kLadder16>(slabs16);
         detail::initSlabLadder<32, Lock, kLadder32>(slabs32);
         detail::initSlabLadder<64, Lock, kLadder64>(slabs64);
         large_slab = std::make_unique<SlabProxy<Lock>>();
