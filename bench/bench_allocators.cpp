@@ -154,9 +154,9 @@ void print_pool_stats(std::string_view label, spallocator::Pool& pool)
 }
 
 template <mlvlib::BasicLockable Lock>
-void print_slab16_stats(std::string_view label, spallocator::Slab<16, 16, Lock>& slab)
+void print_slab16_stats(std::string_view label, spallocator::Slab<16, Lock>& slab)
 {
-    std::cout << "  [Slab<16,16," << slab.lockPolicyName() << ">] " << label << "\n"
+    std::cout << "  [Slab<16," << slab.lockPolicyName() << ">] " << label << "\n"
               << "    slab_count=" << slab.getBlockCount()
               << " retained_bytes=" << slab.getAllocatedMemory()
               << " availability_map_bytes=" << slab.getAvailabilityMapBytes()
@@ -965,9 +965,9 @@ struct PoolPmrBackend
 // Bare size-class engine (16B slots). Only meaningful for size==16, align<=16.
 struct Slab16Backend
 {
-    static constexpr const char* name = "Slab<16,16>";
+    static constexpr const char* name = "Slab<16>";
 
-    spallocator::Slab<16, 16> slab;
+    spallocator::Slab<16> slab{16};
 
     void* allocate(std::size_t n, std::size_t /*align*/)
     {
@@ -1010,11 +1010,11 @@ struct Slab16LockBackend
 {
     static std::string label()
     {
-        return std::string("Slab<16,16,") +
+        return std::string("Slab<16,") +
                std::string(mlvlib::lock_traits<Lock>::name) + ">";
     }
 
-    spallocator::Slab<16, 16, Lock> slab;
+    spallocator::Slab<16, Lock> slab{16};
 
     void* allocate(std::size_t n, std::size_t /*align*/)
     {
@@ -1624,7 +1624,7 @@ void run_default_align_suite(Options const& opt)
 {
     constexpr std::size_t kSize = 16;
     // Cap bulk live-set size (pointer vector + retained slabs). Default packing
-    // is 512 slots/Block for Slab<16,16> (8 KiB target); Pool default-align 16B
+    // is 512 slots/Block for Slab<16> (8 KiB target); Pool default-align 16B
     // user → 32B class with 256 slots/Block. Require ≥8 Blocks of the denser
     // (512-slot) packing so free always exercises multi-Block address lookup.
     constexpr int kMinBulkForEightBlocks = 8 * 512; // 4096
@@ -1896,7 +1896,7 @@ void run_default_align_suite(Options const& opt)
         }
         else
         {
-            // Slab<16,16> holds 512 slots/buffer at default packing; count>>512
+            // Slab<16> holds 512 slots/buffer at default packing; count>>512
             // forces multi-buffer growth (and map-backed free when m>1).
             std::cout << "Alloc-then-free-all (size=16, count=" << bulk_count
                       << "; multi-buffer growth)\n";

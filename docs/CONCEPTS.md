@@ -177,38 +177,35 @@ choosing which sizes deserve a class and when to fall back to the system
 allocator. That is independent of whether those slabs live inside one pool or
 many.
 
-API: [API.md — Slab, SlabEngine & SlabProxy](API.md#slab-slabengine--slabproxy).
+API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 ---
 
 ## How this library composes them
 
 ```text
-  Pool                                 ← lifetime / routing / isolation boundary (lock-free routing)
-    ├── SlabEngine<16, Lock>           ← alignment-class 16 ladder (runtime elem_size; shared type)
-    │     └── RuntimeBlock → Slot
-    ├── Slab<ElemSize, 32|64, Lock>    ← alignment-class 32 / 64 ladders (compile-time ElemSize)
+  Pool                            ← lifetime / routing / isolation boundary (lock-free routing)
+    ├── Slab<16|32|64, Lock>      ← size-class engine per alignment ladder (runtime elem_size)
     │     └── Block → Slot
-    └── SlabProxy                      ← oversized: system new[] / delete[] (no Block/Slot recycle)
+    └── SlabProxy                 ← oversized: system new[] / delete[] (no Block/Slot recycle)
 
-  Item (allocateItem) = backend allocation at the engine layer (= slot base for size-class engines).
+  Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
   User pointer (Pool::allocate) = slot base + header.
 ```
 
 | Concept | Role here |
 |---------|-----------|
-| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of backends, provide `trim` / accounting |
-| **`SlabEngine`** | Size-class engine with runtime `elem_size`; alignment-class 16 in `Pool` so the ladder is one concrete type behind `ISlab` |
-| **`Slab`** | Size-class engine with compile-time `ElemSize`; alignment-class 32 / 64 in `Pool` |
-| **`Block` / `RuntimeBlock`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
+| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of Slabs, provide `trim` / accounting |
+| **`Slab`** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
+| **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
 | **`SlabProxy`** | Same *interface* as a size-class backend, different *strategy* (direct `new[]`/`delete[]`, no Block/Slot recycling) |
 
-Destroying a `Pool` destroys its backends and drops that whole allocation domain.
+Destroying a `Pool` destroys its slabs and drops that whole allocation domain.
 Using several `Pool` instances isolates domains (for example per shard). Speeding
-up alloc/free of 64-byte objects is primarily a **size-class engine** concern;
-naming “the memory for this request handler” is primarily a **pool** concern.
+up alloc/free of 64-byte objects is primarily a **slab** concern; naming “the
+memory for this request handler” is primarily a **pool** concern.
 
-The sections below (size classes, bitsets, address lookup) describe engine
+The sections below (size classes, bitsets, address lookup) describe slab
 mechanics and how the pool *routes* into them — not a single blended “slab pool”
 abstraction.
 
@@ -755,7 +752,7 @@ reading headers or teaching from the repo.
 
 ### Template metaprogramming
 
-- `constexpr` size ladders and `Slab<ElemSize, Alignment>` specializing layout
+- `constexpr` size ladders and `Slab<Alignment>` specializing layout
   at compile time  
 - `requires` / concepts on factory overloads for clear errors  
 - Zero-cost abstraction: templates that instantiate into straight-line code  
@@ -825,7 +822,7 @@ line up with - or deliberately differ from - this codebase:
 
 **Alignment note:** Roy's academic chunked example often rounds categories to
 powers of two so contiguous slots stay aligned. This library instead uses
-explicit `Slab<ElemSize, Alignment>` alignment classes and a pool header of
+explicit `Slab<Alignment>` alignment classes and a pool header of
 `max(8, alignment)`, so high-align traffic does not share a layout that cannot
 recover alignment class and slot base on free.
 

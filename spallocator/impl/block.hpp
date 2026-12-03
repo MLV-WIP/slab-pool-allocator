@@ -82,7 +82,7 @@ namespace spallocator
         return slots * ElemSize;
     }
 
-    // Runtime twin of selectBlockSize<> for SlabEngine (elem_size is a runtime
+    // Runtime twin of selectBlockSize<> for Slab (elem_size is a runtime
     // value, not a template parameter). Same packing rule:
     // slots = max(multiplier, target/elem).
     constexpr std::size_t selectBlockSizeRuntime(std::size_t elem_size) noexcept
@@ -130,7 +130,7 @@ namespace spallocator
         // Next clear bit at or after `start`. Returns N if none.
         std::size_t find_next_clear(std::size_t start) const noexcept;
 
-        // Bounded scan for RuntimeBlock: only bits in [0, bit_count) are live.
+        // Bounded scan for Block: only bits in [0, bit_count) are live.
         // Returns bit_count if none. bit_count must be <= N.
         std::size_t find_next_clear(std::size_t start, std::size_t bit_count) const noexcept;
 
@@ -141,116 +141,34 @@ namespace spallocator
     };
 
 
-    // Owns one aligned backing buffer, its generation tag, live slot count, and
-    // per-slot freemap. Kept non-copyable and noexcept-movable so Slab can store
-    // Blocks in an index-stable std::vector<Block> without reallocation copies.
-    // A trimmed Block has buffer_ == nullptr (empty shell eligible for O(1) refill).
-    template<std::size_t ElemSize, std::size_t Alignment = 16>
+    // Runtime-geometry Block for Slab<Alignment, Lock>.
+    // Freemap storage is sized for the worst-case slot count at this Alignment
+    // (elem_size == Alignment); only the first slots_per_block_ bits are live.
+    template<std::size_t Alignment>
     class Block
     {
     public: // constants
         static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64,
             "Block Alignment must be 16, 32, or 64");
-        static_assert(ElemSize % Alignment == 0,
-            "ElemSize must be a multiple of Alignment");
-        static_assert(ElemSize >= Alignment,
-            "ElemSize must be at least Alignment");
 
-        static constexpr std::size_t block_bytes{selectBlockSize<ElemSize>()};
-        static constexpr std::size_t slots_per_block{block_bytes / ElemSize};
-        static_assert(block_bytes == slots_per_block * ElemSize,
-            "Block must be an exact multiple of ElemSize (zero tail)");
-        static_assert(slots_per_block >= kSlabTargetMultiplier,
-            "Block must hold at least kSlabTargetMultiplier slots");
-        static_assert(slots_per_block <= std::numeric_limits<std::uint16_t>::max(),
-            "slots_per_block must fit in uint16_t routing hint");
+        static constexpr std::size_t kMaxSlots{maxSlotsForAlignment<Alignment>()};
+        static_assert(kMaxSlots >= kSlabTargetMultiplier,
+            "Block kMaxSlots must hold at least kSlabTargetMultiplier slots");
+        static_assert(kMaxSlots <= std::numeric_limits<std::uint16_t>::max(),
+            "Block kMaxSlots must fit in uint16_t");
 
     public: // construction & lifetime
         Block() noexcept = default;
-        Block(std::byte* buffer, std::uint16_t generation) noexcept;
+        Block(std::byte* buffer,
+                     std::uint16_t generation,
+                     std::size_t elem_size,
+                     std::uint16_t slots_per_block) noexcept;
         ~Block() noexcept;
 
         Block(const Block&) = delete;
         Block& operator=(const Block&) = delete;
         Block(Block&& other) noexcept;
         Block& operator=(Block&& other) noexcept;
-
-    public: // buffer allocation
-        static std::byte* allocateRawBuffer();
-        static void freeRawBuffer(std::byte* ptr) noexcept;
-
-    public: // queries
-        bool isLive() const noexcept { return buffer_ != nullptr; }
-        bool isEmpty() const noexcept { return live_count_ == 0; }
-        bool isFull() const noexcept { return live_count_ == slots_per_block; }
-        bool hasFree() const noexcept;
-
-        std::byte* buffer() const noexcept { return buffer_; }
-        std::uint16_t generation() const noexcept { return generation_; }
-        std::uint16_t liveCount() const noexcept { return live_count_; }
-        const SlotFreemap<slots_per_block>& freemap() const noexcept { return freemap_; }
-
-        std::byte* slotAddress(std::size_t slot_index) const noexcept;
-        bool containsAddress(const std::byte* ptr) const noexcept;
-
-    public: // buffer attach / detach & slot ops
-        void attachBuffer(std::byte* buf, std::uint16_t gen) noexcept;
-
-        // Caller must verify isLive() && isEmpty() and free the returned buffer
-        // (typically after releasing the slab lock).
-        std::byte* detachBuffer() noexcept;
-
-        // Next-fit slot allocation starting at slot_start (wraps within this Block).
-        // Fast path checks slot_start directly (inlineable); cold word scan is
-        // split out so Slab::allocateItem keeps its hot path flat.
-        // Returns slots_per_block if full or not live.
-        std::size_t allocateSlot(std::size_t slot_start) noexcept;
-        bool testSlot(std::size_t slot_index) const noexcept;
-        void deallocateSlot(std::size_t slot_index) noexcept;
-
-        // --- Internal implementation ---
-
-    private: // internal helpers
-        SPALLOCATOR_COLD_NOINLINE std::size_t allocateSlotSlow(std::size_t slot_start) noexcept;
-
-    private: // data members
-        // live_count_ packed before freemap_ for O(1) isEmpty/isFull in the
-        // alignment gap ahead of freemap_'s uint64_t array (perf placement).
-        std::byte* buffer_{nullptr};
-        std::uint16_t generation_{0};
-        std::uint16_t live_count_{0};
-        SlotFreemap<slots_per_block> freemap_{};
-    };
-
-
-    // Runtime-geometry Block for SlabEngine<Alignment, Lock>.
-    // Freemap storage is sized for the worst-case slot count at this Alignment
-    // (elem_size == Alignment); only the first slots_per_block_ bits are live.
-    template<std::size_t Alignment>
-    class RuntimeBlock
-    {
-    public: // constants
-        static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64,
-            "RuntimeBlock Alignment must be 16, 32, or 64");
-
-        static constexpr std::size_t kMaxSlots{maxSlotsForAlignment<Alignment>()};
-        static_assert(kMaxSlots >= kSlabTargetMultiplier,
-            "RuntimeBlock kMaxSlots must hold at least kSlabTargetMultiplier slots");
-        static_assert(kMaxSlots <= std::numeric_limits<std::uint16_t>::max(),
-            "RuntimeBlock kMaxSlots must fit in uint16_t");
-
-    public: // construction & lifetime
-        RuntimeBlock() noexcept = default;
-        RuntimeBlock(std::byte* buffer,
-                     std::uint16_t generation,
-                     std::size_t elem_size,
-                     std::uint16_t slots_per_block) noexcept;
-        ~RuntimeBlock() noexcept;
-
-        RuntimeBlock(const RuntimeBlock&) = delete;
-        RuntimeBlock& operator=(const RuntimeBlock&) = delete;
-        RuntimeBlock(RuntimeBlock&& other) noexcept;
-        RuntimeBlock& operator=(RuntimeBlock&& other) noexcept;
 
     public: // buffer allocation
         static std::byte* allocateRawBuffer(std::size_t block_bytes);
@@ -423,172 +341,8 @@ namespace spallocator
     // Block
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline Block<ElemSize, Alignment>::Block(std::byte* buffer,
-                                             std::uint16_t generation) noexcept
-        : buffer_(buffer), generation_(generation), live_count_(0)
-    {
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline Block<ElemSize, Alignment>::~Block() noexcept
-    {
-        if (buffer_ != nullptr)
-        {
-            freeRawBuffer(buffer_);
-        }
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline Block<ElemSize, Alignment>::Block(Block&& other) noexcept
-        : buffer_(other.buffer_),
-          generation_(other.generation_),
-          live_count_(other.live_count_),
-          freemap_(other.freemap_)
-    {
-        other.buffer_ = nullptr;
-        other.generation_ = 0;
-        other.live_count_ = 0;
-        other.freemap_.clear();
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline Block<ElemSize, Alignment>&
-    Block<ElemSize, Alignment>::operator=(Block&& other) noexcept
-    {
-        if (this != &other)
-        {
-            if (buffer_ != nullptr)
-            {
-                freeRawBuffer(buffer_);
-            }
-            buffer_ = other.buffer_;
-            generation_ = other.generation_;
-            live_count_ = other.live_count_;
-            freemap_ = other.freemap_;
-            other.buffer_ = nullptr;
-            other.generation_ = 0;
-            other.live_count_ = 0;
-            other.freemap_.clear();
-        }
-        return *this;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline std::byte* Block<ElemSize, Alignment>::allocateRawBuffer()
-    {
-        return new (std::align_val_t{Alignment}) std::byte[block_bytes];
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline void Block<ElemSize, Alignment>::freeRawBuffer(std::byte* ptr) noexcept
-    {
-        // Explicit align_val_t delete for portability across C++20/23 + ASan.
-        ::operator delete[](ptr, std::align_val_t{Alignment});
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline bool Block<ElemSize, Alignment>::hasFree() const noexcept
-    {
-        return buffer_ != nullptr && live_count_ < slots_per_block;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline std::byte*
-    Block<ElemSize, Alignment>::slotAddress(std::size_t slot_index) const noexcept
-    {
-        return buffer_ + slot_index * ElemSize;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline bool
-    Block<ElemSize, Alignment>::containsAddress(const std::byte* ptr) const noexcept
-    {
-        return buffer_ != nullptr && ptr >= buffer_ && ptr < buffer_ + block_bytes;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline void
-    Block<ElemSize, Alignment>::attachBuffer(std::byte* buf, std::uint16_t gen) noexcept
-    {
-        buffer_ = buf;
-        generation_ = gen;
-        live_count_ = 0;
-        freemap_.clear();
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline std::byte* Block<ElemSize, Alignment>::detachBuffer() noexcept
-    {
-        std::byte* doomed = buffer_;
-        buffer_ = nullptr;
-        live_count_ = 0;
-        freemap_.clear();
-        return doomed;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline std::size_t
-    Block<ElemSize, Alignment>::allocateSlot(std::size_t slot_start) noexcept
-    {
-        if (hasFree() && slot_start < slots_per_block && !freemap_.test(slot_start))
-        {
-            freemap_.set(slot_start);
-            ++live_count_;
-            return slot_start;
-        }
-        return allocateSlotSlow(slot_start);
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline bool
-    Block<ElemSize, Alignment>::testSlot(std::size_t slot_index) const noexcept
-    {
-        return freemap_.test(slot_index);
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    inline void
-    Block<ElemSize, Alignment>::deallocateSlot(std::size_t slot_index) noexcept
-    {
-        freemap_.reset(slot_index);
-        --live_count_;
-    }
-
-    template<std::size_t ElemSize, std::size_t Alignment>
-    SPALLOCATOR_COLD_NOINLINE std::size_t
-    Block<ElemSize, Alignment>::allocateSlotSlow(std::size_t slot_start) noexcept
-    {
-        if (!hasFree())
-        {
-            return slots_per_block;
-        }
-
-        std::size_t item_index = freemap_.find_next_clear(slot_start);
-        if (item_index >= slots_per_block && slot_start > 0)
-        {
-            item_index = freemap_.find_next_clear(0);
-            if (item_index >= slot_start)
-            {
-                item_index = slots_per_block;
-            }
-        }
-
-        if (item_index < slots_per_block)
-        {
-            freemap_.set(item_index);
-            ++live_count_;
-        }
-        return item_index;
-    }
-
-
-    // ---------------------------------------------------------------------------
-    // RuntimeBlock
-    // ---------------------------------------------------------------------------
-
     template<std::size_t Alignment>
-    inline RuntimeBlock<Alignment>::RuntimeBlock(std::byte* buffer,
+    inline Block<Alignment>::Block(std::byte* buffer,
                                                  std::uint16_t generation,
                                                  std::size_t elem_size,
                                                  std::uint16_t slots_per_block) noexcept
@@ -601,7 +355,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment>
-    inline RuntimeBlock<Alignment>::~RuntimeBlock() noexcept
+    inline Block<Alignment>::~Block() noexcept
     {
         if (buffer_ != nullptr)
         {
@@ -610,7 +364,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment>
-    inline RuntimeBlock<Alignment>::RuntimeBlock(RuntimeBlock&& other) noexcept
+    inline Block<Alignment>::Block(Block&& other) noexcept
         : buffer_(other.buffer_),
           generation_(other.generation_),
           live_count_(other.live_count_),
@@ -627,8 +381,8 @@ namespace spallocator
     }
 
     template<std::size_t Alignment>
-    inline RuntimeBlock<Alignment>&
-    RuntimeBlock<Alignment>::operator=(RuntimeBlock&& other) noexcept
+    inline Block<Alignment>&
+    Block<Alignment>::operator=(Block&& other) noexcept
     {
         if (this != &other)
         {
@@ -653,47 +407,47 @@ namespace spallocator
     }
 
     template<std::size_t Alignment>
-    inline std::byte* RuntimeBlock<Alignment>::allocateRawBuffer(std::size_t block_bytes)
+    inline std::byte* Block<Alignment>::allocateRawBuffer(std::size_t block_bytes)
     {
         return new (std::align_val_t{Alignment}) std::byte[block_bytes];
     }
 
     template<std::size_t Alignment>
-    inline void RuntimeBlock<Alignment>::freeRawBuffer(std::byte* ptr) noexcept
+    inline void Block<Alignment>::freeRawBuffer(std::byte* ptr) noexcept
     {
         // Explicit align_val_t delete for portability across C++20/23 + ASan.
         ::operator delete[](ptr, std::align_val_t{Alignment});
     }
 
     template<std::size_t Alignment>
-    inline bool RuntimeBlock<Alignment>::hasFree() const noexcept
+    inline bool Block<Alignment>::hasFree() const noexcept
     {
         return buffer_ != nullptr && live_count_ < slots_per_block_;
     }
 
     template<std::size_t Alignment>
-    inline std::size_t RuntimeBlock<Alignment>::blockBytes() const noexcept
+    inline std::size_t Block<Alignment>::blockBytes() const noexcept
     {
         return static_cast<std::size_t>(slots_per_block_) * elem_size_;
     }
 
     template<std::size_t Alignment>
     inline std::byte*
-    RuntimeBlock<Alignment>::slotAddress(std::size_t slot_index) const noexcept
+    Block<Alignment>::slotAddress(std::size_t slot_index) const noexcept
     {
         return buffer_ + slot_index * elem_size_;
     }
 
     template<std::size_t Alignment>
     inline bool
-    RuntimeBlock<Alignment>::containsAddress(const std::byte* ptr) const noexcept
+    Block<Alignment>::containsAddress(const std::byte* ptr) const noexcept
     {
         return buffer_ != nullptr && ptr >= buffer_ && ptr < buffer_ + blockBytes();
     }
 
     template<std::size_t Alignment>
     inline void
-    RuntimeBlock<Alignment>::attachBuffer(std::byte* buf, std::uint16_t gen) noexcept
+    Block<Alignment>::attachBuffer(std::byte* buf, std::uint16_t gen) noexcept
     {
         buffer_ = buf;
         generation_ = gen;
@@ -702,7 +456,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment>
-    inline std::byte* RuntimeBlock<Alignment>::detachBuffer() noexcept
+    inline std::byte* Block<Alignment>::detachBuffer() noexcept
     {
         std::byte* doomed = buffer_;
         buffer_ = nullptr;
@@ -713,7 +467,7 @@ namespace spallocator
 
     template<std::size_t Alignment>
     inline std::size_t
-    RuntimeBlock<Alignment>::allocateSlot(std::size_t slot_start) noexcept
+    Block<Alignment>::allocateSlot(std::size_t slot_start) noexcept
     {
         const std::size_t n = slots_per_block_;
         if (hasFree() && slot_start < n && !freemap_.test(slot_start))
@@ -727,14 +481,14 @@ namespace spallocator
 
     template<std::size_t Alignment>
     inline bool
-    RuntimeBlock<Alignment>::testSlot(std::size_t slot_index) const noexcept
+    Block<Alignment>::testSlot(std::size_t slot_index) const noexcept
     {
         return freemap_.test(slot_index);
     }
 
     template<std::size_t Alignment>
     inline void
-    RuntimeBlock<Alignment>::deallocateSlot(std::size_t slot_index) noexcept
+    Block<Alignment>::deallocateSlot(std::size_t slot_index) noexcept
     {
         freemap_.reset(slot_index);
         --live_count_;
@@ -742,7 +496,7 @@ namespace spallocator
 
     template<std::size_t Alignment>
     SPALLOCATOR_COLD_NOINLINE std::size_t
-    RuntimeBlock<Alignment>::allocateSlotSlow(std::size_t slot_start) noexcept
+    Block<Alignment>::allocateSlotSlow(std::size_t slot_start) noexcept
     {
         const std::size_t n = slots_per_block_;
         if (!hasFree())

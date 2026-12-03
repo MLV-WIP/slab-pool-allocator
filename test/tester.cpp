@@ -281,7 +281,7 @@ TEST(SlabTest, NextFitPrefersCursorOverEarlierFree)
     // Slot indices are derived from selectBlockSize<>() so the scenario stays
     // valid across kSlabTargetBytes / multiplier configure knobs (old tests
     // hard-coded 200/50 for a 256-slot 4 KiB buffer).
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     static_assert(kSlots >= 16);
     constexpr std::size_t kCursor = kSlots / 2;
@@ -321,7 +321,7 @@ TEST(SlabTest, NextFitWrapsWithinBuffer)
     //
     // Fill the whole buffer, park the cursor near the end, free a low slot,
     // then prove the next alloc returns that low slot without adding a buffer.
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     static_assert(kSlots >= 16);
     constexpr std::size_t kHigh = kSlots - 6;
@@ -361,7 +361,7 @@ TEST(SlabTest, NextFitSurvivesReclaim)
     // shells, so the next-fit cursor must remain valid. After growing to two
     // Blocks, freeing all, and reclaiming one, alloc/free on the survivor must
     // still work.
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     std::vector<std::byte*> items;
     items.reserve(kSlots + 1);
@@ -391,7 +391,7 @@ TEST(SlabTest, AllocFreeChurnMicrobench)
 {
     // Warm a full buffer then LIFO churn; slot count follows selectBlockSize
     // so the warm-up still saturates exactly one buffer under any packing knobs.
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
 #if defined(NDEBUG)
     constexpr int kIters = 500000;
@@ -436,7 +436,7 @@ TEST(SlabTest, ReclaimEmptyBlocksReturnsBuffers)
     // Why: empty buffers are retained by default (monotonic growth); reclaim
     // must drop extras while keeping ≥ keep_min. Capacity is selectBlockSize
     // based so “fill one buffer + 1” still forces a second buffer after packing.
-    Slab<16, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(16, /*preallocate_first_block=*/true);
     constexpr std::size_t kSlotsPerSlab = selectBlockSize<16>() / 16;
     EXPECT_EQ(slab.getBlockCount(), 1u);
     const std::size_t baseline = slab.getAllocatedMemory();
@@ -1092,7 +1092,7 @@ TEST(SlabTest, AvailabilityMapScalesWithLiveSlabs)
     // a second live slab so we also check the map grows with live count only.
     constexpr std::size_t kLegacyFixedBytes = 128_KB;
 
-    Slab<16, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(16, /*preallocate_first_block=*/true);
     EXPECT_EQ(slab.getBlockCount(), 1u);
     EXPECT_GT(slab.getAvailabilityMapBytes(), 0u);
     EXPECT_LT(slab.getAvailabilityMapBytes(), kLegacyFixedBytes);
@@ -1145,9 +1145,9 @@ TEST(SlabTest, SelectBlockSizeExactPackAndFloors)
     EXPECT_EQ(selectBlockSize<1_KB>(), kSlabTargetMultiplier * 1_KB);
     EXPECT_EQ(selectBlockSize<4096>(), kSlabTargetMultiplier * 4096u);
 
-    // Slab<> must publish the same size the freemap/bitset was compiled with.
-    Slab<48, 16> s48;
-    Slab<384, 16> s384;
+    // Slab must publish block bytes matching selectBlockSize for its elem_size.
+    Slab<16> s48(48);
+    Slab<16> s384(384);
     EXPECT_EQ(s48.getAllocSize(), selectBlockSize<48>());
     EXPECT_EQ(s384.getAllocSize(), selectBlockSize<384>());
     EXPECT_EQ(s48.getAllocSize() / 48u, kSlabTargetBytes / 48u);
@@ -1162,7 +1162,7 @@ TEST(SlabTest, CreateSlabs)
     // an odd ElemSize that is not a KiB multiple (KB-multiple assert removed).
     // Pass preallocate_first_block=true so cold engines report one data block.
     {
-        Slab<64> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(64, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 64u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<64>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<64>());
@@ -1170,14 +1170,14 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<128> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(128, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 128u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<128>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<128>());
     }
 
     {
-        Slab<1_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(1_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 1_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<1_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<1_KB>());
@@ -1185,7 +1185,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<2_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(2_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 2_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<2_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<2_KB>());
@@ -1193,7 +1193,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<16_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(16_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 16_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<16_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<16_KB>());
@@ -1201,7 +1201,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<12336> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(12336, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 12336u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<12336>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<12336>());
@@ -1215,7 +1215,7 @@ TEST(SlabTest, ZeroBlockEngineGrowsOnFirstAlloc)
 {
     // Why: Pool leaves large / high-align engines empty until first use.
     // allocateItem must create the first data block without a prior warm map.
-    Slab<512, 16> slab(/*preallocate_first_block=*/false);
+    Slab<16> slab(512, /*preallocate_first_block=*/false);
     EXPECT_EQ(slab.getBlockCount(), 0u);
     EXPECT_EQ(slab.getAllocatedMemory(), 0u);
 
@@ -1269,7 +1269,7 @@ TEST(SlabTest, AllocateItems)
     // Why: growth must happen only after a buffer is full, and retained empty
     // buffers stay mapped until trim/reclaim (monotonic). Drive fills from
     // selectBlockSize so expectations track packing knobs.
-    Slab<128> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(128, /*preallocate_first_block=*/true);
 
     constexpr std::size_t kBuf = selectBlockSize<128>();
     constexpr std::size_t kSlots = kBuf / 128;
@@ -1317,7 +1317,7 @@ TEST(SlabTest, AllocateItems)
 
 TEST(SlabTest, DeallocateInvalidItem)
 {
-    Slab<256> slab;
+    Slab<16> slab(256);
 
     auto item1 = slab.allocateItem(200);
     EXPECT_NE(item1, nullptr);
@@ -1342,7 +1342,7 @@ TEST(SlabTest, DeallocateInvalidItem)
 // Size limits must throw in all build types (not only DEBUG via runtime_assert).
 TEST(SlabTest, AllocateOversizedThrows)
 {
-    Slab<128> slab;
+    Slab<16> slab(128);
     EXPECT_THROW(slab.allocateItem(129), std::invalid_argument);
     EXPECT_NO_THROW(slab.allocateItem(128));
 }
@@ -1363,7 +1363,7 @@ TEST(SlabProxyTest, SizeLimitsThrow)
 
 TEST(SlabTest, Alignment)
 {
-    Slab<64> slab;
+    Slab<16> slab(64);
 
     std::vector<std::byte*> items;
     for (int i = 0; i < 10; ++i)
@@ -2440,7 +2440,7 @@ TYPED_TEST(LockPolicyTest, MetadataAndSlabProxy)
     EXPECT_EQ(Traits::is_thread_safe, expected_thread_safe);
     EXPECT_EQ(Traits::name, expected_name);
 
-    Slab<64, 16, Lock> slab;
+    Slab<16, Lock> slab(64);
     EXPECT_EQ(slab.isThreadSafe(), expected_thread_safe);
     EXPECT_EQ(slab.lockPolicyName(), expected_name);
     EXPECT_EQ(slab.isThreadSafe(), Traits::is_thread_safe);
@@ -2469,7 +2469,7 @@ TYPED_TEST(LockPolicyTest, SlabLifecycleKnownBaseFreeAndReclaim)
 {
     using Lock = TypeParam;
 
-    Slab<64, 16, Lock> slab(/*preallocate_first_block=*/true);
+    Slab<16, Lock> slab(64, /*preallocate_first_block=*/true);
     ASSERT_EQ(slab.getBlockCount(), 1u);
 
     const std::size_t slots_per_block = slab.getAllocSize() / slab.getElemSize();
@@ -2626,27 +2626,27 @@ TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
     EXPECT_EQ(default_pool.lockPolicyName(),
               mlvlib::lock_traits<DefaultSlabLock>::name);
 
-    EXPECT_LT(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, std::mutex>));
+    EXPECT_LT(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, std::mutex>));
 
 #ifdef NDEBUG
-    static_assert(sizeof(Slab<64, 16, mlvlib::NullLock>) <
-                  sizeof(Slab<64, 16, mlvlib::SpinLock>),
+    static_assert(sizeof(Slab<16, mlvlib::NullLock>) <
+                  sizeof(Slab<16, mlvlib::SpinLock>),
                   "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release Slab");
-    static_assert(sizeof(Slab<64, 16, mlvlib::NullLock>) <
-                  sizeof(Slab<64, 16, std::mutex>));
+    static_assert(sizeof(Slab<16, mlvlib::NullLock>) <
+                  sizeof(Slab<16, std::mutex>));
     static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
                   sizeof(SlabProxy<mlvlib::SpinLock>),
                   "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release SlabProxy");
     static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
                   sizeof(SlabProxy<std::mutex>));
-    EXPECT_LT(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    EXPECT_LT(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, mlvlib::SpinLock>));
     EXPECT_LT(sizeof(SlabProxy<mlvlib::NullLock>),
               sizeof(SlabProxy<mlvlib::SpinLock>));
 #else
-    EXPECT_LE(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    EXPECT_LE(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, mlvlib::SpinLock>));
     EXPECT_LE(sizeof(SlabProxy<mlvlib::NullLock>),
               sizeof(SlabProxy<mlvlib::SpinLock>));
 #endif
@@ -2660,7 +2660,10 @@ TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
 
 TEST(BlockTest, LifecycleNoexceptMoveAndDetachAttach)
 {
-    using Block64 = Block<64, 16>;
+    using Block64 = Block<16>;
+    constexpr std::size_t kBlock64Elem = 64;
+    constexpr std::size_t kBlock64Slots = selectBlockSize<64>() / 64;
+    constexpr std::size_t kBlock64Bytes = selectBlockSize<64>();
     static_assert(std::is_nothrow_move_constructible_v<Block64>);
     static_assert(std::is_nothrow_move_assignable_v<Block64>);
     static_assert(!std::is_copy_constructible_v<Block64>);
@@ -2669,10 +2672,12 @@ TEST(BlockTest, LifecycleNoexceptMoveAndDetachAttach)
     EXPECT_FALSE(empty.isLive());
     EXPECT_TRUE(empty.isEmpty());
     EXPECT_FALSE(empty.hasFree());
-    EXPECT_EQ(empty.allocateSlot(0), Block64::slots_per_block);
+    // Default shell has no geometry yet (slots_per_block_ == 0); allocate fails closed.
+    EXPECT_EQ(empty.allocateSlot(0), 0u);
+    EXPECT_EQ(empty.slotsPerBlock(), 0u);
 
-    std::byte* buf = Block64::allocateRawBuffer();
-    Block64 blk(buf, 7);
+    std::byte* buf = Block64::allocateRawBuffer(kBlock64Bytes);
+    Block64 blk(buf, 7, kBlock64Elem, static_cast<std::uint16_t>(kBlock64Slots));
     EXPECT_TRUE(blk.isLive());
     EXPECT_TRUE(blk.isEmpty());
     EXPECT_TRUE(blk.hasFree());
@@ -2700,7 +2705,7 @@ TEST(BlockTest, LifecycleNoexceptMoveAndDetachAttach)
     std::byte* detached = moved.detachBuffer();
     EXPECT_EQ(detached, buf);
     EXPECT_FALSE(moved.isLive());
-    Block64::freeRawBuffer(detached);
+    Block<16>::freeRawBuffer(detached);
 }
 
 TEST(DynBitsetTest, FindNextSetAcrossWordBoundaries)
@@ -2785,7 +2790,7 @@ TEST(DynBitsetTest, FindPrevSetPopBackAndShrinkToFit)
 
 TEST(SlabStableIndexTest, TrimPreservesLiveBlockIndicesAndRefillsWithBumpedGeneration)
 {
-    Slab<64, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(64, /*preallocate_first_block=*/true);
     const std::size_t slots = slab.getAllocSize() / slab.getElemSize();
 
     // Fill 3 Blocks: block 0, block 1, block 2.
@@ -2856,7 +2861,7 @@ TEST(SlabStableIndexTest, TrimPreservesLiveBlockIndicesAndRefillsWithBumpedGener
 
 TEST(SlabStableIndexTest, TrimCompactsTrailingShellsNotDeallocate)
 {
-    Slab<64, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(64, /*preallocate_first_block=*/true);
     const std::size_t slots = slab.getAllocSize() / slab.getElemSize();
 
     // Grow to 70 Blocks (above shrink hysteresis threshold of 64).
@@ -2961,12 +2966,12 @@ TEST(SlabTest, AddressIndexLazySortAndRefill)
 {
     constexpr std::size_t kElem = 64;
     constexpr std::size_t kBlocks = 48;
-    constexpr std::size_t kSlots = Block<kElem, 16>::slots_per_block;
+    constexpr std::size_t kSlots = selectBlockSize<kElem>() / kElem;
 
     // Seed glibc's free list with many same-sized blocks so the second Slab
     // is likely to receive buffers in non-ascending (LIFO) address order.
     {
-        Slab<kElem, 16, mlvlib::NullLock> primer;
+        Slab<16, mlvlib::NullLock> primer(64);
         std::vector<std::byte*> primer_ptrs;
         primer_ptrs.reserve(kBlocks * kSlots);
         for (std::size_t i = 0; i < kBlocks * kSlots; ++i)
@@ -2979,7 +2984,7 @@ TEST(SlabTest, AddressIndexLazySortAndRefill)
         }
     }
 
-    Slab<kElem, 16, mlvlib::NullLock> slab;
+    Slab<16, mlvlib::NullLock> slab(64);
     std::vector<AllocateItemResult> items;
     items.reserve(kBlocks * kSlots);
     for (std::size_t i = 0; i < kBlocks * kSlots; ++i)
@@ -3300,7 +3305,7 @@ TEST(PoolTest, MultiThreadHeapPoolRetiresAfterFullToAvailableEdge)
 
 TEST(SlabTest, ShardedMultiThreadTrimDrainsSecondaryShardsToOneBlock)
 {
-    Slab<64, 16, std::mutex> slab(/*preallocate_first_block=*/true);
+    Slab<16, std::mutex> slab(64, /*preallocate_first_block=*/true);
     ASSERT_EQ(slab.getBlockCount(), 1u);
     ASSERT_EQ(slab.getBlockCapacity(), 1u);
 
@@ -3453,21 +3458,21 @@ TEST(PoolTest, ShardedAlign8CompactHintsAcrossMultipleThreads)
 
 TEST(SlabTest, DynamicShardCountAutoAndOverrides)
 {
-    Slab<64, 16, std::mutex> auto_slab(/*preallocate_first_block=*/true);
+    Slab<16, std::mutex> auto_slab(64, /*preallocate_first_block=*/true);
     const std::size_t auto_k = auto_slab.getShardCount();
     EXPECT_GE(auto_k, 1u);
     EXPECT_LE(auto_k, 64u);
     EXPECT_EQ(auto_k & (auto_k - 1), 0u);
 
     // NullLock compiles out sharding regardless of constructor override.
-    Slab<64, 16, mlvlib::NullLock> null_slab(/*preallocate_first_block=*/false, /*shard_count=*/16);
+    Slab<16, mlvlib::NullLock> null_slab(64, /*preallocate_first_block=*/false, /*shard_count=*/16);
     EXPECT_EQ(null_slab.getShardCount(), 1u);
 
     // Explicit per-Slab shard count overrides normalize to power-of-2 in [1, 64].
-    Slab<64, 16, std::mutex> s1(false, 1);
-    Slab<64, 16, std::mutex> s3(false, 3);
-    Slab<64, 16, std::mutex> s64(false, 64);
-    Slab<64, 16, std::mutex> s_over(false, 256);
+    Slab<16, std::mutex> s1(64, false, 1);
+    Slab<16, std::mutex> s3(64, false, 3);
+    Slab<16, std::mutex> s64(64, false, 64);
+    Slab<16, std::mutex> s_over(64, false, 256);
     EXPECT_EQ(s1.getShardCount(), 1u);
     EXPECT_EQ(s3.getShardCount(), 4u);
     EXPECT_EQ(s64.getShardCount(), 64u);
@@ -3490,7 +3495,7 @@ TEST(SlabTest, OversubscribedShardHoppingUnderHighContention)
 {
     // Force K=4 shards with 16 concurrent threads (4x oversubscribed) to exercise
     // try_lock() shard hopping, adaptive hint updates, and cross-shard frees.
-    Slab<64, 16, std::mutex> slab(/*preallocate_first_block=*/true, /*shard_count=*/4);
+    Slab<16, std::mutex> slab(64, /*preallocate_first_block=*/true, /*shard_count=*/4);
     ASSERT_EQ(slab.getShardCount(), 4u);
 
     constexpr std::size_t kThreads = 16;
@@ -3548,7 +3553,7 @@ TEST(SlabTest, BasicLockableWithoutTryLockCompilesAndWorks)
     static_assert(mlvlib::BasicLockable<MinimalBasicLock>);
     static_assert(!mlvlib::lock_traits<MinimalBasicLock>::supports_try_lock);
 
-    Slab<64, 16, MinimalBasicLock> slab(/*preallocate_first_block=*/true, /*shard_count=*/4);
+    Slab<16, MinimalBasicLock> slab(64, /*preallocate_first_block=*/true, /*shard_count=*/4);
     ASSERT_EQ(slab.getShardCount(), 4u);
 
     constexpr std::size_t kThreads = 6;
