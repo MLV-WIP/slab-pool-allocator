@@ -8,7 +8,7 @@
  * (where applicable) bare Slab. Reports ns/op and ratio vs ::new.
  *
  * Usage:
- *   bench_allocators [--align=8|16|32|64] [--iters=N] [--threads=N]
+ *   bench_allocators [--align=8|16|32|64|128] [--iters=N] [--threads=N]
  *                   [--scenario=...] [--backend=...] [--help]
  *
  * Locality chase (opt-in; not part of --scenario=all):
@@ -744,11 +744,11 @@ Options parse_args(int argc, char** argv)
         opt.batch = 1;
     }
     if (opt.alignment != 8 && opt.alignment != 16 && opt.alignment != 32 &&
-        opt.alignment != 64)
+        opt.alignment != 64 && opt.alignment != 128)
     {
         std::cerr << "--align must be 8|16 (full suite; default "
                   << spallocator::kDefaultAlignment
-                  << ") or 32|64 (Pool vs ::new spot-check)\n";
+                  << ") or 32|64|128 (Pool vs ::new spot-check)\n";
         opt.help = true;
     }
     if (opt.stride < sizeof(void*) || (opt.stride % sizeof(void*)) != 0)
@@ -766,8 +766,8 @@ void print_help()
         "bench_allocators - compare allocation backends (on-demand; not a CI gate)\n"
         "\n"
         "Options:\n"
-        "  --align=8|16|32|64  Payload alignment (default kDefaultAlignment, typically 16).\n"
-        "                      8|16 run the full suite; 32|64 are Pool vs ::new spot-checks.\n"
+        "  --align=8|16|32|64|128  Payload alignment (default kDefaultAlignment, typically 16).\n"
+        "                          8|16 run the full suite; 32|64|128 are Pool vs ::new spot-checks.\n"
         "  --iters=N           Timed alloc/free pairs per scenario (default release 300000)\n"
         "  --threads=N         Worker threads for multi-thread multi-size churn (default 1)\n"
         "  --batch=N           Per-thread live batch for threaded scenario (default 1024)\n"
@@ -2275,7 +2275,10 @@ int main(int argc, char** argv)
     if (opt.help)
     {
         print_help();
-        return (opt.alignment == 8 || opt.alignment == 32 || opt.alignment == 64) ? 0 : 2;
+        return (opt.alignment == 8 || opt.alignment == 32 || opt.alignment == 64 ||
+                opt.alignment == 128)
+                   ? 0
+                   : 2;
     }
 
     print_banner(opt);
@@ -2300,7 +2303,7 @@ int main(int argc, char** argv)
     {
         Options suite = opt;
         suite.scenarios = rest;
-        if (suite.alignment == 32 || suite.alignment == 64)
+        if (suite.alignment == 32 || suite.alignment == 64 || suite.alignment == 128)
         {
             run_high_align_spot(suite);
         }

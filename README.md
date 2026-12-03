@@ -24,7 +24,7 @@ README.md             # this overview + build/run
 ## Key Features
 
 - **Pool as allocation domain** — construct, share `Pool&` / `PoolHandle`, destroy to dispose; shard pools to isolate or reduce contention
-- **Slab size classes** — alignment-class ladders 16 (16B–4KB), 32 (32B–8KB), 64 (64B–16KB); large fallback via `SlabProxy`
+- **Slab size classes** — alignment-class ladders 16 (16B–4KB), 32 (32B–8KB), 64 (64B–16KB), 128 (128B–24KB, 15 rungs); large fallback via `SlabProxy`
 - **Compile-time selectable per-slab locking** — lock-free pool routing + per-slab lock (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains via `--with-lock-policy=` or `Pool(std::in_place_type<Lock>)`)
 - **Smart pointers & STL** — `make_pool_unique` / `make_pool_shared` / `PoolAllocator<T>` (via `PoolLifetimeToken`)
 - **Optional PMR bridge** — `PoolMemoryResource` in `pool_pmr.hpp` for `std::pmr` containers (prefer `PoolAllocator` when types can bake it in)
@@ -186,9 +186,10 @@ Per-alignment ladders (`Slab<ElemSize, Alignment>`). Align 4/8 use the 16-byte a
 Alignment class 16: 16 … 4096 (16 rungs; engines eager, Blocks may map on demand)
 Alignment class 32: 32 … 8192
 Alignment class 64: 64 … 16384
+Alignment class 128: 128 … 24576 (15 rungs; cold)
 ```
 
-Beyond an alignment-class max → `SlabProxy` (always 64-byte aligned `new[]`).
+Beyond an alignment-class max → `SlabProxy` (`new[]` with `align_val_t{max(HDIS, request)}`).
 
 Intermediate sizes (48, 96, 192, 384, 768) reduce internal fragmentation. Slabs are selected by **total footprint** (requested size + allocation header), not the user size alone — see [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 

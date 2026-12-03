@@ -59,17 +59,21 @@ namespace spallocator
     // Written at user_ptr - 6; validated (then cleared) on deallocate.
     inline constexpr std::uint8_t kAllocMagic = 0xA7;
 
-    // Compact 8-byte header encoding for align=4/8 size-class allocations
-    // (all live in slabs16; header_size stays 8 bytes with zero footprint growth):
-    //   user - 8 .. -7 : uint16_t block_generation
-    //   user - 6       : uint8_t  kAllocMagic (0xA7)
-    //   user - 5       : uint8_t  kCompactHeader8Flag | class_index (0x80..0x8F)
-    //   user - 4 .. -1 : uint32_t (block_index << 12) | slot_index
-    // Large align=4/8 allocations (SlabProxy) or custom builds exceeding the
-    // 20-bit block_index / 12-bit slot_index widths fall back transparently to
-    // the standard unhinted 8-byte header (header_size = 8, uint32_t alloc_size).
-    inline constexpr std::uint8_t kCompactHeader8Mask = 0xF0u;
-    inline constexpr std::uint8_t kCompactHeader8Flag = 0x80u;
+    // Header tag at user_ptr - 5 is a packed enum byte (not a sparse literal size):
+    //   bit  7      : is_compact (1 = compact-8, 0 = standard/full)
+    //   bits 6..4   : AlignId (0=4, 1=8, 2=16, 3=32, 4=64, 5=128)
+    //   bits 3..0   : class_index when compact; 0 when standard
+    // Physical header width is derived: compact/fallback → 8; else max(8, align).
+    // Compact with AlignId==0 stays in 0x80..0x8F (same band as the prior flag|class).
+    inline constexpr std::uint8_t kHeaderTagCompactBit = 0x80u;
+    inline constexpr std::uint8_t kHeaderTagAlignIdShift = 4u;
+    inline constexpr std::uint8_t kHeaderTagAlignIdMask = 0x07u;
+    inline constexpr std::uint8_t kHeaderTagClassIndexMask = 0x0Fu;
+    inline constexpr std::uint8_t kHeaderAlignIdCount = 6u;
+
+    // Compact-8 field packing (generation / indices). Tag uses the packed form above.
+    inline constexpr std::uint8_t kCompactHeader8Flag = kHeaderTagCompactBit;
+    inline constexpr std::uint8_t kCompactHeader8Mask = 0xF0u; // AlignId==0 → 0x80..0x8F
     inline constexpr unsigned kCompactHeader8SlotBits = 12u;
     inline constexpr std::uint32_t kCompactHeader8SlotMask =
         (1u << kCompactHeader8SlotBits) - 1u;
@@ -83,6 +87,113 @@ namespace spallocator
     // unhinted 8-byte fallback header must resolve its slab from alloc_size.
     inline constexpr std::uint16_t kHeaderLargeClassIndex = 0xFFFFu;
     inline constexpr std::uint16_t kHeaderResolveClassIndex = 0xFFFEu;
+
+    constexpr std::uint8_t headerAlignIdFromAlignment(std::size_t alignment) noexcept
+    {
+        switch (alignment)
+        {
+        case 4: return 0;
+        case 8: return 1;
+        case 16: return 2;
+        case 32: return 3;
+        case 64: return 4;
+        case 128: return 5;
+        default: return 0xffu;
+        }
+    }
+
+    constexpr std::size_t alignmentFromHeaderAlignId(std::uint8_t align_id) noexcept
+    {
+        constexpr std::size_t kTable[kHeaderAlignIdCount] = {4, 8, 16, 32, 64, 128};
+        return (align_id < kHeaderAlignIdCount) ? kTable[align_id] : 0u;
+    }
+
+    constexpr std::size_t physicalHeaderWidthForAlignment(std::size_t alignment) noexcept
+    {
+        return (alignment < 8u) ? 8u : alignment;
+    }
+
+    constexpr std::size_t alignmentClassFromRequestAlign(std::size_t alignment) noexcept
+    {
+        return (alignment <= 16u) ? 16u : alignment;
+    }
+
+    constexpr std::uint8_t encodeCompactHeaderTag(std::size_t class_index) noexcept
+    {
+        // AlignId bits forced 0 so compact tags remain 0x80..0x8F.
+        return static_cast<std::uint8_t>(
+            kHeaderTagCompactBit | (class_index & kHeaderTagClassIndexMask));
+    }
+
+    constexpr std::uint8_t encodeStandardHeaderTag(std::size_t request_alignment) noexcept
+    {
+        const std::uint8_t align_id = headerAlignIdFromAlignment(request_alignment);
+        return static_cast<std::uint8_t>(
+            (align_id & kHeaderTagAlignIdMask) << kHeaderTagAlignIdShift);
+    }
+
+    struct DecodedHeaderTag
+    {
+        bool valid{false};
+        bool is_compact{false};
+        std::uint8_t class_index_nibble{0};
+        std::size_t request_alignment{0};
+        std::size_t physical_width{0};
+        std::size_t alignment_class{0};
+    };
+
+    constexpr DecodedHeaderTag decodeHeaderTag(std::uint8_t header_tag) noexcept
+    {
+        DecodedHeaderTag out{};
+        if ((header_tag & kHeaderTagCompactBit) != 0)
+        {
+            // Compact: require AlignId==0 (tag in 0x80..0x8F).
+            if ((header_tag & 0x70u) != 0)
+            {
+                return out;
+            }
+            out.valid = true;
+            out.is_compact = true;
+            out.class_index_nibble =
+                static_cast<std::uint8_t>(header_tag & kHeaderTagClassIndexMask);
+            out.request_alignment = 8; // size-class compact always maps to class 16
+            out.physical_width = 8;
+            out.alignment_class = 16;
+            return out;
+        }
+
+        // Standard: low nibble must be 0; AlignId in 0..5.
+        if ((header_tag & kHeaderTagClassIndexMask) != 0)
+        {
+            return out;
+        }
+        const std::uint8_t align_id = static_cast<std::uint8_t>(
+            (header_tag >> kHeaderTagAlignIdShift) & kHeaderTagAlignIdMask);
+        const std::size_t alignment = alignmentFromHeaderAlignId(align_id);
+        if (alignment == 0)
+        {
+            return out;
+        }
+        out.valid = true;
+        out.is_compact = false;
+        out.request_alignment = alignment;
+        out.physical_width = physicalHeaderWidthForAlignment(alignment);
+        out.alignment_class = alignmentClassFromRequestAlign(alignment);
+        return out;
+    }
+
+    static_assert(encodeCompactHeaderTag(0) == 0x80u);
+    static_assert(encodeCompactHeaderTag(15) == 0x8Fu);
+    static_assert(encodeStandardHeaderTag(4) == 0x00u);
+    static_assert(encodeStandardHeaderTag(8) == 0x10u);
+    static_assert(encodeStandardHeaderTag(16) == 0x20u);
+    static_assert(encodeStandardHeaderTag(32) == 0x30u);
+    static_assert(encodeStandardHeaderTag(64) == 0x40u);
+    static_assert(encodeStandardHeaderTag(128) == 0x50u);
+    static_assert(decodeHeaderTag(0x50u).physical_width == 128u);
+    static_assert(decodeHeaderTag(0x50u).alignment_class == 128u);
+    static_assert(decodeHeaderTag(0x80u).is_compact);
+    static_assert(!decodeHeaderTag(0x90u).valid); // old 128 sentinel must fail closed
 
 
     namespace detail
@@ -185,11 +296,11 @@ namespace spallocator
         // and return the user pointer (slot_ptr + header_size).
         //
         // Layouts:
-        //   Standard (header_size = 16/32/64, or fallback 8 for SlabProxy):
+        //   Standard (physical width = max(8, request_alignment)):
         //     user - 4 .. -1 : uint32_t alloc_size
-        //     user - 5       : uint8_t  header_size (8, 16, 32, or 64)
+        //     user - 5       : packed tag encodeStandardHeaderTag(request_alignment)
         //     user - 6       : uint8_t  magic (kAllocMagic)
-        //     (when header_size >= 16)
+        //     (when width >= 16)
         //     user - 8 .. -7 : uint16_t block_generation
         //     user -10 .. -9 : uint16_t class_index (0..15, or kHeaderLargeClassIndex)
         //     user -12 ..-11 : uint16_t slot_index
@@ -197,7 +308,7 @@ namespace spallocator
         //
         //   Compact-8 (align 4/8 size-class slabs16 allocations):
         //     user - 4 .. -1 : uint32_t (block_index << 12) | slot_index
-        //     user - 5       : uint8_t  kCompactHeader8Flag | class_index (0x80..0x8F)
+        //     user - 5       : encodeCompactHeaderTag(class_index) (0x80..0x8F)
         //     user - 6       : uint8_t  magic (kAllocMagic)
         //     user - 8 .. -7 : uint16_t block_generation
         SPALLOCATOR_ALWAYS_INLINE std::byte* writeAllocHeader(
@@ -206,7 +317,8 @@ namespace spallocator
             std::size_t alloc_size,
             bool has_class_index,
             std::size_t class_index,
-            const AllocateItemResult& item) noexcept
+            const AllocateItemResult& item,
+            std::size_t request_alignment) noexcept
         {
             // Slot may have been header-poisoned on a prior free (e.g., 16B
             // header in slabs16 reused as an 8B compact header + user payload).
@@ -217,8 +329,8 @@ namespace spallocator
                 auto* size_ptr = reinterpret_cast<std::uint32_t*>(slot_ptr + header_size - 4);
                 *size_ptr = static_cast<std::uint32_t>(alloc_size & 0xffffffffu);
 
-                auto* header_size_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + header_size - 5);
-                *header_size_ptr = static_cast<std::uint8_t>(header_size & 0xffu);
+                auto* tag_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + header_size - 5);
+                *tag_ptr = encodeStandardHeaderTag(request_alignment);
 
                 auto* magic_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + header_size - 6);
                 *magic_ptr = kAllocMagic;
@@ -247,7 +359,7 @@ namespace spallocator
                               static_cast<std::uint32_t>(item.slot_index);
 
                 auto* tag_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + 3);
-                *tag_ptr = static_cast<std::uint8_t>(kCompactHeader8Flag | class_index);
+                *tag_ptr = encodeCompactHeaderTag(class_index);
 
                 auto* magic_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + 2);
                 *magic_ptr = kAllocMagic;
@@ -262,8 +374,8 @@ namespace spallocator
                 auto* size_ptr = reinterpret_cast<std::uint32_t*>(slot_ptr + 4);
                 *size_ptr = static_cast<std::uint32_t>(alloc_size & 0xffffffffu);
 
-                auto* header_size_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + 3);
-                *header_size_ptr = 8;
+                auto* tag_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + 3);
+                *tag_ptr = encodeStandardHeaderTag(request_alignment);
 
                 auto* magic_ptr = reinterpret_cast<std::uint8_t*>(slot_ptr + 2);
                 *magic_ptr = kAllocMagic;
@@ -292,12 +404,18 @@ namespace spallocator
             asanUnpoison(user_ptr - kHeaderPeek, kHeaderPeek);
 
             const std::uint8_t header_tag = *reinterpret_cast<std::uint8_t*>(user_ptr - 5);
-            const bool is_compact8 = (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
-
-            if (is_compact8)
+            const DecodedHeaderTag tag = decodeHeaderTag(header_tag);
+            if (!tag.valid) [[unlikely]]
             {
-                const std::uint16_t class_index =
-                    static_cast<std::uint16_t>(header_tag & 0x0Fu);
+                debug_println("Invalid allocation header tag {:#x} at ptr={}",
+                              header_tag, static_cast<void*>(user_ptr));
+                poison_state.repoisonIfNeeded(user_ptr - kHeaderPeek, kHeaderPeek);
+                return DecodedAllocHeader{};
+            }
+
+            if (tag.is_compact)
+            {
+                const std::uint16_t class_index = tag.class_index_nibble;
                 const std::uint8_t magic = *reinterpret_cast<std::uint8_t*>(user_ptr - 6);
                 std::byte* const original_ptr = user_ptr - kHeaderPeek;
                 if (class_index >= ladder_class_count ||
@@ -340,15 +458,8 @@ namespace spallocator
                 return hdr;
             }
 
-            const std::size_t header_size = header_tag;
-            if (header_size != 8 && header_size != 16 &&
-                header_size != 32 && header_size != 64) [[unlikely]]
-            {
-                debug_println("Invalid allocation header_size {} at ptr={}",
-                              header_size, static_cast<void*>(user_ptr));
-                poison_state.repoisonIfNeeded(user_ptr - kHeaderPeek, kHeaderPeek);
-                return DecodedAllocHeader{};
-            }
+            const std::size_t header_size = tag.physical_width;
+            const std::size_t alignment_class = tag.alignment_class;
 
             if (header_size > kHeaderPeek)
             {
@@ -380,10 +491,6 @@ namespace spallocator
             }
 
             std::byte* const original_ptr = user_ptr - header_size;
-
-            // header_size 8 or 16 -> alignment class 16; 32 -> 32; 64 -> 64.
-            const std::size_t alignment_class =
-                (header_size <= native_alignment) ? native_alignment : header_size;
 
             // Fail closed on geometry before freemap / proxy delete: slot bases
             // are always alignment_class-aligned. Metadata lives only in the
@@ -461,8 +568,11 @@ namespace spallocator
 
             asanUnpoison(user_ptr - 8, 8);
             const std::uint8_t header_tag = *reinterpret_cast<std::uint8_t*>(user_ptr - 5);
-            const bool is_compact8 = (header_tag & kCompactHeader8Mask) == kCompactHeader8Flag;
-            const std::size_t header_size = is_compact8 ? 8u : static_cast<std::size_t>(header_tag);
+            const DecodedHeaderTag tag = decodeHeaderTag(header_tag);
+            // Tag was valid when decode invalidated; treat undecodable as width 8.
+            const bool is_compact8 = tag.valid && tag.is_compact;
+            const std::size_t header_size =
+                tag.valid ? tag.physical_width : 8u;
             if (header_size > 8)
             {
                 asanUnpoison(user_ptr - header_size, header_size - 8);

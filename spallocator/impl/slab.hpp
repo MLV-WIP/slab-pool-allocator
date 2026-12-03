@@ -242,11 +242,13 @@ namespace spallocator
                             std::size_t shard_count = 0);
         ~Slab() override;
 
-        AllocateItemResult allocateItem(std::size_t size) override;
+        AllocateItemResult allocateItem(std::size_t size,
+                                        std::size_t alignment = 0) override;
         bool deallocateItem(std::byte* item,
                             std::uint32_t block_index = kInvalidBlockIndex,
                             std::uint16_t slot_index = 0,
-                            std::uint16_t block_generation = 0) override;
+                            std::uint16_t block_generation = 0,
+                            std::size_t alignment = 0) override;
 
         // Release backing buffers of fully empty Blocks back to the OS while
         // retaining at least keep_min total live Blocks (clamped to >= 1).
@@ -571,8 +573,19 @@ namespace spallocator
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult Slab<Alignment, Lock>::allocateItem(std::size_t size)
+    inline AllocateItemResult Slab<Alignment, Lock>::allocateItem(std::size_t size,
+                                                                  std::size_t alignment)
     {
+        // Pool passes request alignment so SlabProxy can honor it; size-class
+        // Slab ignores it (Block buffers already match template Alignment).
+        // Cheap invariant: when non-zero, the request must map to this ladder
+        // (align 4/8/16 → Slab<16>; 32→32; 64→64; 128→128).
+        runtime_assert(
+            alignment == 0 ||
+                alignment == Alignment ||
+                (Alignment == 16 && (alignment == 4 || alignment == 8)),
+            "Slab::allocateItem alignment must map to this Slab Alignment");
+
         // Must remain active in release builds: an oversized request would
         // otherwise be placed in a too-small slot (silent overrun).
         if (size > elem_size_) [[unlikely]]
@@ -655,7 +668,8 @@ namespace spallocator
     inline bool Slab<Alignment, Lock>::deallocateItem(std::byte* item,
                                                                 std::uint32_t block_index,
                                                                 std::uint16_t slot_index,
-                                                                std::uint16_t block_generation)
+                                                                std::uint16_t block_generation,
+                                                                std::size_t /*alignment*/)
     {
         if (!item) [[unlikely]]
         {

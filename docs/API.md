@@ -75,9 +75,8 @@ convenience and defines allocator-only size caps.
                     └──────────────┬──────────────────────┘
          ┌─────────────────────────┼─────────────────────────┐
          ▼                         ▼                         ▼
-   Slab<16,Lock>             Slab<32,Lock>             SlabProxy
-   (slabs16)                 / Slab<64,Lock>           (beyond ladder max)
-                             (slabs32 / slabs64)
+   Slab<16,Lock>             Slab<32|64|128,Lock>      SlabProxy
+   (slabs16)                 (slabs32/64/128)          (beyond ladder max)
          │                         │
          └── Block<Alignment> → Slot (cell)
   Smart pointers / PoolAllocator / PoolMemoryResource ──► PoolLifetimeToken / PoolHandle
@@ -145,10 +144,10 @@ Why pools exist as a concept: [CONCEPTS.md — Pool](CONCEPTS.md#what-is-a-pool-
 | Name | Meaning |
 |------|---------|
 | `kMinAlignment` | Smallest allowed alignment (`4`) |
-| `kMaxAlignment` | Largest allowed alignment (`64`) |
+| `kMaxAlignment` | Largest allowed alignment (`128`) |
 | `kSlabNativeAlignment` | Native alignment class for request align 4/8/16 (`16`) |
-| `kLadder16` / `kLadder32` / `kLadder64` | Slot sizes available on each alignment class |
-| `kLadder*Count` | Number of entries in each ladder |
+| `kLadder16` / `kLadder32` / `kLadder64` / `kLadder128` | Slot sizes available on each alignment class |
+| `kLadder*Count` | Number of entries in each ladder (128 has **15** rungs; others 16) |
 | `kAllocMagic` | Byte written into the allocation header; checked (then cleared) on free |
 | `kSlabIndexNpos` | Sentinel from class selection meaning “use large path” |
 
@@ -156,16 +155,17 @@ Why pools exist as a concept: [CONCEPTS.md — Pool](CONCEPTS.md#what-is-a-pool-
 Alignment class 16 (eager): 16 … 4096 (16 rungs)
 Alignment class 32:  32 … 8192 (16 rungs)
 Alignment class 64:  64 … 16384 (16 rungs)
+Alignment class 128: 128 … 24576 (15 rungs; cold — not preallocated)
 ```
 
 If the footprint exceeds the maximum class on that alignment class, the pool uses
-`SlabProxy` (system `new[]` / `delete[]`, always 64-byte aligned).
+`SlabProxy` (`new[]` / `delete[]` with `align_val_t{max(HDIS, request)}`).
 
 Helpers you may see in headers (usually not called directly from apps):
 
 | Function | Role |
 |----------|------|
-| `nativeAlignmentClass(alignment)` | Maps request align 4/8 → 16; otherwise returns 32 or 64 |
+| `nativeAlignmentClass(alignment)` | Maps request align 4/8 → 16; otherwise returns 32, 64, or 128 |
 | `alignmentClassMaxElem(alignment_class)` | Max size-class slot on that alignment class |
 | `selectClassIndex(alloc_size, alignment_class)` | Ladder index or `kSlabIndexNpos` for large |
 
@@ -372,7 +372,7 @@ a pointer to that payload (past the hidden header).
 | Parameter | Description |
 |-----------|-------------|
 | `size` | Number of bytes the caller will use. Must be `≤ kMaxAllocationBytes` (default 1 GiB). |
-| `alignment` | Required alignment of the returned pointer. Default `kDefaultAlignment` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically **16** — same guarantee as `::operator new`). Must be a power of two in `[kMinAlignment, kMaxAlignment]` (`4`…`64`). |
+| `alignment` | Required alignment of the returned pointer. Default `kDefaultAlignment` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically **16** — same guarantee as `::operator new`). Must be a power of two in `[kMinAlignment, kMaxAlignment]` (`4`…`128`). |
 
 | | |
 |--|--|
@@ -499,7 +499,7 @@ constexpr std::size_t selectClassIndex(std::size_t alloc_size,
 ```
 
 Free function (namespace `spallocator`). Maps a **footprint** onto a size-class
-**index** for the given **alignment class** (16 / 32 / 64) — not a `Slab*`.
+**index** for the given **alignment class** (16 / 32 / 64 / 128) — not a `Slab*`.
 Use `nativeAlignmentClass(alignment)` to map a request alignment onto a class
 before calling. Overflow past that ladder’s max returns `kSlabIndexNpos`
 (large / `SlabProxy` path).
@@ -507,7 +507,7 @@ before calling. Overflow past that ladder’s max returns `kSlabIndexNpos`
 | Parameter | Description |
 |-----------|-------------|
 | `alloc_size` | Footprint to classify (user size + header when matching the pool path). |
-| `alignment_class` | `16`, `32`, or `64` (from `nativeAlignmentClass` or an explicit ladder). |
+| `alignment_class` | `16`, `32`, `64`, or `128` (from `nativeAlignmentClass` or an explicit ladder). |
 
 | | |
 |--|--|
@@ -526,7 +526,7 @@ class a footprint would hit. (`selectSlab` was removed.)
 
 A **Slab** is a size-class engine: **Blocks** carved into equal **Slots**, with
 bitmaps (and related maps) tracking free vs in-use. Slot size is a **runtime**
-constructor argument (`elem_size`); `Alignment` (16 / 32 / 64) remains a
+constructor argument (`elem_size`); `Alignment` (16 / 32 / 64 / 128) remains a
 template parameter so each Pool ladder shares one concrete type / vtable.
 That is a storage strategy, not a lifetime domain — the **Pool** owns which
 Slabs exist and when they go away. `SlabProxy` implements the same backend
@@ -546,11 +546,13 @@ Polymorphic interface shared by size-class Slabs and the large-allocation proxy.
 ```cpp
 class ISlab {
 public:
-    virtual AllocateItemResult allocateItem(std::size_t size) = 0;
+    virtual AllocateItemResult allocateItem(std::size_t size,
+                                            std::size_t alignment = 0) = 0;
     virtual bool deallocateItem(std::byte* item,
                                 std::uint32_t block_index = /*invalid*/,
                                 std::uint16_t slot_index = 0,
-                                std::uint16_t block_generation = 0) = 0;
+                                std::uint16_t block_generation = 0,
+                                std::size_t alignment = 0) = 0;
     virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
     virtual std::size_t getAllocatedMemory() const;
     virtual bool isThreadSafe() const noexcept = 0;
@@ -561,8 +563,8 @@ public:
 
 | Method | Description |
 |--------|-------------|
-| `allocateItem(size)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. |
-| `deallocateItem(...)` | Free an **Item** (a **slot base** for `Slab`). With header routing hints, uses an exact indexed free; otherwise searches by address. |
+| `allocateItem(size, alignment=0)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. `alignment` is the caller request; size-class `Slab` ignores it, `SlabProxy` uses `max(HDIS, alignment)`. |
+| `deallocateItem(..., alignment=0)` | Free an **Item** (a **slot base** for `Slab`). With header routing hints, uses an exact indexed free; otherwise searches by address. `alignment` recovers Proxy `delete[]` pairing from the header. |
 | `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). |
 | `getAllocatedMemory()` | Bytes retained by this backend’s **Blocks** (default `0`). |
 | `isThreadSafe()` / `lockPolicyName()` | Report lock thread-safety and name via `mlvlib::lock_traits<Lock>`. |
@@ -578,7 +580,7 @@ class Slab : public ISlab;
 ```
 
 Fixed-alignment Slot allocator: each Slot is `elem_size` bytes (runtime) and
-`Alignment`-aligned (`Alignment` must be 16, 32, or 64; `elem_size` must be a
+`Alignment`-aligned (`Alignment` must be 16, 32, 64, or 128; `elem_size` must be a
 non-zero multiple of `Alignment`). Internally uses `Block<Alignment>`. Thread-safe
 policies partition **Blocks** across `K` cache-line-aligned **Shards**;
 `mlvlib::NullLock` compiles out sharding (`K = 1`).
@@ -682,7 +684,7 @@ unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, std::size_t size);
 | | |
 |--|--|
 | **Returns** | `unique_pool_ptr<T>` owning the constructed object. |
-| **Alignment** | Uses `alignof(T)`; `static_assert` that it is `≤ 64`. |
+| **Alignment** | Uses `alignof(T)`; `static_assert` that it is `≤ kMaxAlignment` (`128`). |
 | **Exceptions** | If construction throws, the raw block is returned to the pool, then the exception propagates (**strong guarantee**). Allocation failures throw as from `Pool::allocate`. |
 
 **Unbounded array `T = U[]`**
@@ -823,7 +825,7 @@ public:
 | Surface | Behavior |
 |---------|----------|
 | Constructors | `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (token = `block_refs` pin). |
-| `allocate(bytes, alignment)` | Alignment below `kMinAlignment` (4) is raised to 4. Non-power-of-two or `> kMaxAlignment` (64) throws `bad_alloc`. Dead pool throws `bad_alloc`. Pool contract failures (`invalid_argument` / `out_of_range`) are mapped to `bad_alloc` (PMR contract). |
+| `allocate(bytes, alignment)` | Alignment below `kMinAlignment` (4) is raised to 4. Non-power-of-two or `> kMaxAlignment` (128) throws `bad_alloc`. Dead pool throws `bad_alloc`. Pool contract failures (`invalid_argument` / `out_of_range`) are mapped to `bad_alloc` (PMR contract). |
 | `deallocate(p, bytes, alignment)` | `noexcept`. Null is a no-op. Bad pointers **abort** while alive; **no-op** if `!alive` (arena). `bytes` / `alignment` are unused (pool frees by header). |
 | `is_equal` | True iff `other` is a `PoolMemoryResource` on the same `PoolControlBlock*`. |
 

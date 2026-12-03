@@ -57,8 +57,9 @@ namespace spallocator
     //
     // Live-allocation tracking is dispersed into each Slab / SlabProxy (stored
     // per-Block / per-SlabProxy under its own lock). PoolControlBlock maintains
-    // only a sticky 49-bit non_empty_slabs_ bitmask (bits 0..47 = size classes,
-    // bit 48 = large_slab) latched once per slab on its first allocation — zero
+    // only a sticky 64-bit non_empty_slabs_ bitmask (bits 0..47 = class 16/32/64,
+    // bits 48..62 = class 128, bit 63 = large_slab) latched once per slab on its
+    // first allocation — zero
     // per-op Pool-global atomics and zero 0<->1 transition fences in steady state.
     class PoolControlBlock
     {

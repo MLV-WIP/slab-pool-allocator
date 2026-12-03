@@ -13,7 +13,7 @@ Historically **“slab”** was overloaded to mean two different things:
 
 | Sense | Meaning in this codebase | Examples |
 |-------|--------------------------|----------|
-| **(A) Object / engine** | The growable size-class container — one fixed slot size + alignment, sharded Blocks, freemaps, growth, reclaim. Type: `Slab<Alignment, Lock>` with runtime `elem_size`. | type `Slab`; registries `slabs16[]` / `slabs32[]` / `slabs64[]` |
+| **(A) Object / engine** | The growable size-class container — one fixed slot size + alignment, sharded Blocks, freemaps, growth, reclaim. Type: `Slab<Alignment, Lock>` with runtime `elem_size`. | type `Slab`; registries `slabs16[]` / `slabs32[]` / `slabs64[]` / `slabs128[]` |
 | **(B) Chunk of memory** | One mapped buffer holding a fixed count of those slots | **Block** (`Block<Alignment>`, `getBlockCount()`, `reclaimEmptyBlocks()`) |
 
 Secondary collisions: **“block”** also appears in lifetime metadata (`PoolControlBlock`), and **“slot”** / **“item”** / **“buffer”** / **“engine”** can overlap in prose if not kept distinct.
@@ -46,7 +46,7 @@ Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling
 | **Item** | Backend allocation returned by `ISlab::allocateItem` / freed by `deallocateItem`. For `Slab`, the Item **is** the **slot base**; for `SlabProxy`, a standalone `new[]` base. Not the Pool **user pointer**. | Keeps the `ISlab` Item API clear; use Slot/slot base in slab-layer prose and user pointer at Pool. |
 | **SlabProxy** | Backend for large / overflow footprints: each allocate is a standalone system `new[]` (no Block/Slot freemap). Implements `ISlab`. | Clear overflow backend name. |
 | **Footprint** | `user_size + header_size` used for class selection — not bare user size. | Avoids off-by-header misestimates. |
-| **Alignment class / ladder / size class** | Alignment class (16/32/64) and its discrete `ElemSize` rungs. | Prefer “alignment class” over retired “axis”. |
+| **Alignment class / ladder / size class** | Alignment class (16/32/64/128) and its discrete `ElemSize` rungs (128 has 15 rungs). | Prefer “alignment class” over retired “axis”. |
 | **Header** | Pool-owned metadata bytes at the slot base (magic, tag/header width, footprint or compact-8/standard routing hints). | Slab backends never interpret it. |
 
 ### Retired informal aliases

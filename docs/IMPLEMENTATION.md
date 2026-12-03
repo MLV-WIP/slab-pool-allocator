@@ -150,14 +150,14 @@ Case 2 — Standard header_size ≥ 16 (default align 16, or 32/64; naturally-al
 │       │ (uint32/4B) │ (uint16/2B)│ (u16/2B)   │ (u16/2B)  │ (1 B) │ (1 B)   │ (u32/4 B)  │              │
 └───────┴─────────────┴────────────┴────────────┴───────────┴───────┴─────────┴────────────┴──────────────┘
           −16…−13       −12…−11      −10…−9       −8…−7       −6      −5        −4…−1
-  (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64)
+  (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64, 112 B for align 128)
 ```
 
 | Offset from user ptr | Type | Present when | Meaning |
 |----------------------|------|--------------|---------|
 | `−4 … −1` | `uint32_t` | Compact-8 (`0x80..0x8F`) | Bit-packed `(block_index << 12) | slot_index` (20-bit `block_index`, 12-bit `slot_index`); O(1) routed free without widening the 8-byte header |
 | `−4 … −1` | `uint32_t` | Fallback 8B or `header_size ≥ 16` | Footprint `alloc_size = N + header_size` (validated on free; selects backend on fallback 8B) |
-| `−5` | `uint8_t` | All | Tag byte: `kCompactHeader8Flag | class_index` (`0x80..0x8F`) for compact-8 (`header_size = 8`, `slabs16`), or raw `header_size` (`8`, `16`, `32`, or `64`) |
+| `−5` | `uint8_t` | All | Packed tag: bit7 = compact; bits6..4 = AlignId (`4/8/16/32/64/128`); bits3..0 = class_index when compact (else 0). Physical width is derived (`compact`/`align≤8` → 8; else = align). Compact with AlignId 0 is `0x80..0x8F`. |
 | `−6` | `uint8_t` | All | `kAllocMagic`; validated then cleared on free |
 | `−8 … −7` | `uint16_t` | Compact-8 or `header_size ≥ 16` | `block_generation` (non-zero for live `Slab` Blocks; `0` for `SlabProxy`) |
 | `−10 … −9` | `uint16_t` | `header_size ≥ 16` | `class_index` (`0 … 15` for size-class ladder, or `kHeaderLargeClassIndex = 0xFFFF` for `SlabProxy`; direct O(1) slab dispatch on free without re-running `selectClassIndex`) |
@@ -189,7 +189,7 @@ puts all “pointer looks like a pool allocation” policy in one place.
 Before trusting the header (fail closed; read only the fixed bytes immediately
 behind the user pointer — do not scan neighboring memory to invent ownership):
 
-1. Tag byte (`−5`) is either compact-8 (`0x80..0x8F` → `header_size = 8`, `class_index = tag & 0x0F`, alignment class 16) or a standard width `{8, 16, 32, 64}`  
+1. Tag byte (`−5`) is a packed enum: compact (`0x80..0x8F` → width 8, class_index = low nibble, alignment class 16) or standard AlignId (`0x00/10/20/30/40/50` → align 4/8/16/32/64/128; width = `max(8, align)`)  
 2. Magic equals `kAllocMagic`  
 3. For standard headers: footprint in a plausible range (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`) and `class_index` valid (`< kClassCount` or `kHeaderLargeClassIndex` when `header_size ≥ 16`)  
 4. Recovered slot base (`user_ptr − header_size`) is aligned to `header_size` (and alignment class)  
@@ -240,6 +240,7 @@ peek or slab free fails.
 | 16 | 16 (default) | 16 | 32 | 32B | 100% |
 | 128 | 8 | 8 | 136 | 192B | ~6% |
 | 64 | 64 | 64 | 128 | 128B (alignment class 64) | 100% |
+| 64 | 128 | 128 | 192 | 192B (alignment class 128) | 200% |
 
 Tiny objects pay a higher relative header tax; that is expected. Bitset and
 class waste are additional — always reason in footprints when estimating.
@@ -265,13 +266,13 @@ Alignment is both a **user contract** (`allocate`’s second argument /
 | Rule | Detail |
 |------|--------|
 | Default | `alignment = kDefaultAlignment` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically **16**) |
-| Allowed | Power of two in `[4, 64]`; else `invalid_argument` in **all** builds (including release) |
+| Allowed | Power of two in `[4, 128]`; else `invalid_argument` in **all** builds (including release) |
 | Header width | `header_size = max(8, alignment)` |
-| Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64 |
+| Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64; 128 → 128 |
 | Storage | `Slab<Alignment, Lock>` per alignment ladder (runtime elem_size per rung) |
-| High-align ladders | 32/64 engines installed eagerly; Blocks may map on first use |
-| Over alignment-class max | `SlabProxy` with `align_val_t{64}` |
-| Factories | `static_assert(alignof(T) ≤ 64)` |
+| High-align ladders | 32/64/128 engines installed eagerly; Blocks may map on first use (128 stays cold — no first-block prealloc) |
+| Over alignment-class max | `SlabProxy` with `align_val_t{max(HDIS, request)}` |
+| Factories | `static_assert(alignof(T) ≤ kMaxAlignment)` (`128`) |
 
 Non-power-of-two values in range (for example 12) are rejected even in release:
 header/alignment-class math assumes power-of-two alignment.
@@ -286,7 +287,7 @@ slot bases would not guarantee the user’s alignment. Separate
 
 - slot stride = `ElemSize` (multiple of `Alignment`)  
 - freemap bit ↔ exact slot base  
-- `header_size` recoverable as 8/16/32/64 and mapped back to an alignment class  
+- `header_size` recoverable as 8/16/32/64/128 and mapped back to an alignment class  
 
 ### Alignment ladders
 
@@ -294,10 +295,11 @@ slot bases would not guarantee the user’s alignment. Separate
 Alignment class 16 (eager): 16 … 4096
 Alignment class 32:  32 … 8192
 Alignment class 64:  64 … 16384
+Alignment class 128: 128 … 24576 (15 rungs; footprints above → SlabProxy)
 ```
 
 Request align 4/8 **over-aligns** into alignment class 16 (slots are at least 16-aligned).
-That is intentional: one hot ladder for the common case; pay for 32/64 only on
+That is intentional: one hot ladder for the common case; pay for 32/64/128 only on
 first use.
 
 **Examples:**
@@ -307,6 +309,7 @@ first use.
 | `allocate(64)` | 16 | 80 | 96B class, alignment class 16 |
 | `allocate(64, 8)` | 8 | 72 | 96B class, alignment class 16 |
 | `allocate(64, 64)` | 64 | 128 | 128B class, alignment class 64 |
+| `allocate(64, 128)` | 128 | 192 | 192B class, alignment class 128 |
 
 ### Ladder and prealloc sizing (empirical context)
 
@@ -408,7 +411,7 @@ calling out lock boundaries and asymptotic cost at each step.
      installed once in `Pool()` and never replaced or nulled, so **no Pool lock
      exists or is acquired**. Each ladder’s rungs are `Slab<Alignment, Lock>`
      instances (runtime `elem_size`; one type per ladder).
-   - Calls virtual `ISlab::allocateItem(alloc_size)` (one vtable dispatch;
+   - Calls virtual `ISlab::allocateItem(alloc_size, alignment)` (one vtable dispatch;
      monomorphic across rungs of the same alignment class).
 3. **Size-class `allocateItem` — size check & shard acquire (O(1)):**
    - Checks `size <=` the engine’s elem size unlocked (throws
@@ -529,14 +532,15 @@ When `alloc_size` exceeds the alignment class's maximum rung (e.g., `> 4096` for
 alignment class 16):
 
 - `resolveSlab` returns `&large_slab` (lock-free, **O(1)**).
-- `SlabProxy::allocateItem(alloc_size)` allocates directly via aligned
-  `operator new[]` (`align_val_t{kMaxAlignment}`) **outside** any lock, then
-  briefly takes `live_lock_` to increment `live_allocs_` (and latch its sticky
-  bit in `non_empty_slabs_` on first touch), returning
+- `SlabProxy::allocateItem(alloc_size, alignment)` allocates directly via
+  aligned `operator new[]` (`align_val_t{max(HDIS, request)}`) **outside** any
+  lock, then briefly takes `live_lock_` to increment `live_allocs_` (and latch
+  its sticky bit in `non_empty_slabs_` on first touch), returning
   `{ptr, kInvalidBlockIndex, 0, 0}`.
 - `Pool::allocate` writes the front header (with `kHeaderLargeClassIndex` and
   sentinel hints on `header_size ≥ 16`, or fallback 8B header on `align 4/8`)
-  and returns `ptr + header_size`.
+  and returns `ptr + header_size`. Free recovers Proxy align from
+  `header_size` via the same `max(HDIS, header_size)` pairing.
 
 ---
 
@@ -552,7 +556,7 @@ alignment class 16):
      - Decodes either a **compact-8** header (`tag ∈ [0x80, 0x8F]` → `header_size = 8`,
        `class_index = tag & 0x0F`, `block_index = packed >> 12`,
        `slot_index = packed & 0xFFF`, `block_generation`) or a **standard**
-       header (`header_size ∈ {8, 16, 32, 64}`, `alloc_size`, and for `≥ 16`
+       header (`header_size ∈ {8, 16, 32, 64, 128}`, `alloc_size`, and for `≥ 16`
        `class_index`, `block_index`, `slot_index`, `block_generation`).
      - Validates `magic == kAllocMagic`, range/alignment invariants, saves the
        original header into `detail::SavedAllocHeader`, invalidates the header
@@ -565,7 +569,7 @@ alignment class 16):
      into `slabs16` / `slabs32` / `slabs64` (or `large_slab` when
      `class_index == kHeaderLargeClassIndex`) without re-running
      `selectClassIndex`. (Only fallback 8B headers route by `(alloc_size, 16)`.)
-   - Calls virtual `slab->deallocateItem(original_ptr, hdr.block_index, hdr.slot_index, hdr.block_generation)`.
+   - Calls virtual `slab->deallocateItem(original_ptr, hdr.block_index, hdr.slot_index, hdr.block_generation, hdr.header_size)`.
 3. **`Slab::deallocateItem` — O(1) indexed fast path (under `shard.lock`):**
    - Sees `has_index && has_gen` (`block_index != kInvalidBlockIndex && block_generation != 0`).
    - Decodes `shard_id = decodeShardId(block_index)` and
@@ -1072,7 +1076,8 @@ Types live in `pool_lifetime.hpp` (pulled in by `pool.hpp`). Methods that
 in `pool.hpp` after `class Pool` is complete.
 
 Every `Pool` is paired with a heap-allocated **`PoolControlBlock`**: alive flag,
-sticky 49-bit `non_empty_slabs_` mask, `retire_epoch_`, `handle_refs`,
+sticky 64-bit `non_empty_slabs_` mask (bits 0..47 = class 16/32/64, 48..62 =
+class 128, 63 = large), `retire_epoch_`, `handle_refs`,
 `block_refs`, and a back-pointer to the `Pool` (packed into a single 64-byte
 cache line). Live-allocation counts are **dispersed** per `Slab::Shard`
 (`live_allocs_`) and `SlabProxy` (`live_allocs_` under `live_lock_`) so normal
