@@ -180,13 +180,12 @@ namespace spallocator
         }
     } // namespace detail
 
-
     // Compound key: every slot is Alignment-aligned because each Block uses
-    // align_val_t{Alignment} and ElemSize is a multiple of Alignment.
+    // align_val_t{Alignment} and elem_size_ is a multiple of Alignment.
     //
     // Relationship between Slab, Shard, and Block:
     //
-    //   Slab<ElemSize, Alignment, Lock>
+    //   Slab<Alignment, Lock>
     //    ├── primary_shard_ (Shard[0], inline — zero extra heap alloc in ST)
     //    └── shard_dir_.secondary_shards (Shard[1..K-1], lazily allocated on first MT touch)
     //          │
@@ -196,11 +195,11 @@ namespace spallocator
     //          ├── block_available_map_, address_index_, trimmed_blocks_     [cold]
     //          └── blocks_[0 .. M-1]
     //                │
-    //                ▼   Each live Block owns one aligned OS buffer (block_bytes)
+    //                ▼   Each live Block owns one aligned OS buffer (block_bytes_)
     //               Block[local_idx]
     //                ├── freemap_ (bitmask of occupied slots), generation_
     //                └── buffer_ ──► [ Slot 0 | Slot 1 | ... | Slot N-1 ]
-    //                                 (each slot is ElemSize bytes, Alignment-aligned)
+    //                                 (each slot is runtime elem_size_ bytes, Alignment-aligned)
     //
     //   Encoded routing hint: block_index = (local_idx << shard_dir_.shard_bits) | s
     //
@@ -222,15 +221,14 @@ namespace spallocator
     //     block_index so shard 0 / local 0 encodes as 0, and even at K = 64
     //     (6 shard bits) the 20-bit compact-8 header still addresses 16,384
     //     Blocks/shard (128 MiB/shard, 8 GiB/class) with zero header expansion.
-    template<std::size_t ElemSize,
-             std::size_t Alignment = 16,
+    template<std::size_t Alignment = 16,
              mlvlib::BasicLockable Lock = DefaultSlabLock>
     class Slab: public ISlab
     {
     public: // types
         using lock_type = Lock;
         using lock_traits = mlvlib::lock_traits<Lock>;
-        using block_type = Block<ElemSize, Alignment>;
+        using block_type = Block<Alignment>;
 
     public: // Pool / ISlab interface
         // preallocate_first_block: map one data block in primary_shard_ (shard 0)
@@ -239,7 +237,9 @@ namespace spallocator
         // shard_count: 0 selects defaultShardCount() (runtime hw_concurrency or
         // SPALLOCATOR_SLAB_SHARDS); non-zero overrides K for this Slab (rounded
         // up to a power of two in [1, kMaxShardCount], ignored for NullLock).
-        explicit Slab(bool preallocate_first_block = false, std::size_t shard_count = 0);
+        explicit Slab(std::size_t elem_size,
+                            bool preallocate_first_block = false,
+                            std::size_t shard_count = 0);
         ~Slab() override;
 
         AllocateItemResult allocateItem(std::size_t size) override;
@@ -254,7 +254,7 @@ namespace spallocator
         // to 0 Blocks while shard 0 retains the warm Block.
         std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1) override;
 
-        std::size_t getAllocatedMemory() const override { return getBlockCount() * block_bytes; }
+        std::size_t getAllocatedMemory() const override { return getBlockCount() * block_bytes_; }
         std::uint64_t liveAllocationCount() const override;
 
         bool isThreadSafe() const noexcept override { return lock_traits::is_thread_safe; }
@@ -263,9 +263,9 @@ namespace spallocator
         void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept override { lifetime_ = hook; }
 
     public: // Slab inspection & direct-use queries
-        constexpr std::size_t getElemSize() const noexcept { return ElemSize; }
+        std::size_t getElemSize() const noexcept { return elem_size_; }
         constexpr std::size_t getAlignment() const noexcept { return Alignment; }
-        constexpr std::size_t getAllocSize() const noexcept { return block_bytes; }
+        std::size_t getAllocSize() const noexcept { return block_bytes_; }
         std::size_t getShardCount() const noexcept;
         std::size_t getBlockCount() const noexcept { return total_live_blocks_.load(std::memory_order_relaxed); }
         std::size_t getBlockCapacity() const noexcept;
@@ -350,7 +350,7 @@ namespace spallocator
         using RawBufferPtr = std::unique_ptr<std::byte, RawBufferDeleter>;
 
         // Transactional rollback guard for a single reserved slot against
-        // total_live_blocks_ (max_blocks budget) held while allocating a new OS
+        // total_live_blocks_ (max_blocks_ budget) held while allocating a new OS
         // buffer outside shard.lock. Calls fetch_sub(1) on scope exit unless
         // commit() is invoked after the Block is published into its shard.
         struct BlockBudgetGuard
@@ -407,7 +407,7 @@ namespace spallocator
 
         // Publish a pre-allocated buffer into a trimmed Block (O(1)) or append
         // a new Block inside `shard`. Caller must hold shard.lock and a reserved
-        // max_blocks budget slot. Returns {local_block_index, alloc_result}.
+        // max_blocks_ budget slot. Returns {local_block_index, alloc_result}.
         std::pair<std::size_t, AllocateItemResult> publishBlockBufferLocked(
             Shard& shard,
             std::size_t shard_id,
@@ -436,15 +436,12 @@ namespace spallocator
             Shard& shard, std::byte* slot_base) noexcept;
         std::optional<std::size_t> findBlockForSlotInShardConstLocked(
             const Shard& shard, std::byte* slot_base) const noexcept;
-        static std::optional<std::size_t> binarySearchAddressIndex(
-            const Shard& shard, std::byte* slot_base) noexcept;
+        std::optional<std::size_t> binarySearchAddressIndex(
+            const Shard& shard, std::byte* slot_base) const noexcept;
         static void appendAddressEntryNoThrow(
             Shard& shard, std::byte* base, std::uint32_t local_idx) noexcept;
 
     private: // compile-time constants
-        static constexpr std::size_t block_bytes{block_type::block_bytes};
-        static constexpr std::size_t slots_per_block{block_type::slots_per_block};
-        static constexpr std::size_t max_blocks{kMaxClassBytes / block_bytes};
         static constexpr std::size_t kConfiguredShards{
             static_cast<std::size_t>(SPALLOCATOR_SLAB_SHARDS)};
         static constexpr std::size_t kMinAutoShards{
@@ -467,19 +464,22 @@ namespace spallocator
                           (kConfiguredShards >= 1 && kConfiguredShards <= kMaxShardCount &&
                            (kConfiguredShards & (kConfiguredShards - 1)) == 0),
                       "SPALLOCATOR_SLAB_SHARDS must be 0 (auto) or a power of two in [1, SPALLOCATOR_MAX_SLAB_SHARDS]");
-        static_assert(max_blocks >= 1,
-                      "kMaxClassBytes must allow at least one Block of this ElemSize");
-        static_assert(max_blocks <= (std::numeric_limits<std::uint32_t>::max() >> kMaxShardBits),
-                      "max_blocks << kMaxShardBits must fit in uint32_t block_index routing hint");
+        // max_blocks_ validated at runtime in the constructor (depends on elem_size).
 
     private: // data members (ordered for cache locality & EBO)
-        // Shard 0 lives inline so single-threaded Slabs never heap-allocate
-        // secondary shards. Its 64B alignment also isolates it from the
-        // read-mostly metadata below.
+        // Shard 0 lives inline first so ST engines never heap-allocate secondary
+        // shards and so its hot lock/cursor stay isolated from metadata below
+        // (perf placement — not visual outward-API order).
         Shard primary_shard_{};
 
         MLVLIB_NO_UNIQUE_ADDRESS
         std::conditional_t<kCanShard, DynamicShardDir, EmptyShardDir> shard_dir_{};
+
+        // Runtime geometry fixed at construction (cold vs shard-0 hot path).
+        std::size_t elem_size_{0};
+        std::size_t block_bytes_{0};
+        std::size_t slots_per_block_{0};
+        std::size_t max_blocks_{0};
 
         // Exact sum of live Blocks across all shards (updated only on rare Block
         // growth or reclaimEmptyBlocks; never touched in steady-state alloc/free).
@@ -495,8 +495,8 @@ namespace spallocator
     // Slab::BlockBudgetGuard
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline Slab<ElemSize, Alignment, Lock>::BlockBudgetGuard::~BlockBudgetGuard() noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline Slab<Alignment, Lock>::BlockBudgetGuard::~BlockBudgetGuard() noexcept
     {
         if (counter != nullptr)
         {
@@ -509,10 +509,34 @@ namespace spallocator
     // Slab — Pool / ISlab interface
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline Slab<ElemSize, Alignment, Lock>::Slab(bool preallocate_first_block,
-                                                 std::size_t shard_count)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline Slab<Alignment, Lock>::Slab(std::size_t elem_size,
+                                                   bool preallocate_first_block,
+                                                   std::size_t shard_count)
     {
+        if (elem_size == 0 || (elem_size % Alignment) != 0 || elem_size < Alignment) [[unlikely]]
+        {
+            detail::throwInvalidArgument(
+                "Slab elem_size must be a non-zero multiple of Alignment");
+        }
+        elem_size_ = elem_size;
+        block_bytes_ = selectBlockSizeRuntime(elem_size_);
+        slots_per_block_ = block_bytes_ / elem_size_;
+        if (slots_per_block_ == 0 || slots_per_block_ > block_type::kMaxSlots ||
+            slots_per_block_ > std::numeric_limits<std::uint16_t>::max()) [[unlikely]]
+        {
+            detail::throwInvalidArgument("Slab slots_per_block out of range");
+        }
+        max_blocks_ = kMaxClassBytes / block_bytes_;
+        if (max_blocks_ < 1) [[unlikely]]
+        {
+            detail::throwInvalidArgument("Slab block_bytes exceeds kMaxClassBytes");
+        }
+        if (max_blocks_ > (std::numeric_limits<std::uint32_t>::max() >> kMaxShardBits)) [[unlikely]]
+        {
+            detail::throwInvalidArgument("Slab max_blocks exceeds routing hint width");
+        }
+
         if constexpr (kCanShard)
         {
             const std::size_t count = detail::normalizeShardCount(shard_count);
@@ -533,27 +557,27 @@ namespace spallocator
         {
             (void)tryReserveBlockBudget();
             BlockBudgetGuard budget(&total_live_blocks_);
-            RawBufferPtr staged_buf(block_type::allocateRawBuffer());
+            RawBufferPtr staged_buf(block_type::allocateRawBuffer(block_bytes_));
             typename lock_traits::guard_type guard(primary_shard_.lock);
             (void)publishBlockBufferLocked(primary_shard_, 0, staged_buf, false);
             budget.commit();
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline Slab<ElemSize, Alignment, Lock>::~Slab()
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline Slab<Alignment, Lock>::~Slab()
     {
         debug_println("Slab destroyed, freeing {} bytes of memory", getAllocatedMemory());
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateItem(std::size_t size)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline AllocateItemResult Slab<Alignment, Lock>::allocateItem(std::size_t size)
     {
         // Must remain active in release builds: an oversized request would
         // otherwise be placed in a too-small slot (silent overrun).
-        if (size > ElemSize) [[unlikely]]
+        if (size > elem_size_) [[unlikely]]
         {
-            detail::throwSizeExceedsElemSize(size, ElemSize);
+            detail::throwSizeExceedsElemSize(size, elem_size_);
         }
 
         if constexpr (!kCanShard)
@@ -627,8 +651,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline bool Slab<ElemSize, Alignment, Lock>::deallocateItem(std::byte* item,
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline bool Slab<Alignment, Lock>::deallocateItem(std::byte* item,
                                                                 std::uint32_t block_index,
                                                                 std::uint16_t slot_index,
                                                                 std::uint16_t block_generation)
@@ -673,7 +697,7 @@ namespace spallocator
                         "Invalid item pointer; block generation mismatch");
                 }
 
-                if (slot_index >= slots_per_block || item != blk.slotAddress(slot_index)) [[unlikely]]
+                if (slot_index >= slots_per_block_ || item != blk.slotAddress(slot_index)) [[unlikely]]
                 {
                     debug_println(
                         "Invalid item pointer; slot_index address mismatch: "
@@ -728,8 +752,8 @@ namespace spallocator
         return deallocateUnhinted(item);
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
     {
         if (keep_min < 1)
         {
@@ -768,8 +792,8 @@ namespace spallocator
         return to_free.size();
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::uint64_t Slab<ElemSize, Alignment, Lock>::liveAllocationCount() const
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint64_t Slab<Alignment, Lock>::liveAllocationCount() const
     {
         std::uint64_t total = 0;
         {
@@ -796,8 +820,8 @@ namespace spallocator
     // Slab — Inspection & direct-use queries
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::getShardCount() const noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<Alignment, Lock>::getShardCount() const noexcept
     {
         if constexpr (kCanShard)
         {
@@ -809,8 +833,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::getBlockCapacity() const noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<Alignment, Lock>::getBlockCapacity() const noexcept
     {
         if constexpr (!kCanShard)
         {
@@ -836,8 +860,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::size_t Slab<ElemSize, Alignment, Lock>::getAvailabilityMapBytes() const noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::size_t Slab<Alignment, Lock>::getAvailabilityMapBytes() const noexcept
     {
         if constexpr (!kCanShard)
         {
@@ -863,8 +887,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::optional<std::size_t> Slab<ElemSize, Alignment, Lock>::findBlockForSlot(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::optional<std::size_t> Slab<Alignment, Lock>::findBlockForSlot(
         std::byte* slot_base) const
     {
         if (primary_shard_.live_block_count_.load(std::memory_order_acquire) != 0)
@@ -906,9 +930,9 @@ namespace spallocator
     // Slab — Internal helpers (sharding & index encoding)
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
-    Slab<ElemSize, Alignment, Lock>::tryGetShard(std::size_t shard_id) noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<Alignment, Lock>::Shard*
+    Slab<Alignment, Lock>::tryGetShard(std::size_t shard_id) noexcept
     {
         if constexpr (!kCanShard)
         {
@@ -929,9 +953,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline const typename Slab<ElemSize, Alignment, Lock>::Shard*
-    Slab<ElemSize, Alignment, Lock>::tryGetShard(std::size_t shard_id) const noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline const typename Slab<Alignment, Lock>::Shard*
+    Slab<Alignment, Lock>::tryGetShard(std::size_t shard_id) const noexcept
     {
         if constexpr (!kCanShard)
         {
@@ -952,9 +976,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<ElemSize, Alignment, Lock>::Shard&
-    Slab<ElemSize, Alignment, Lock>::getOrCreateShard(std::size_t shard_id)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<Alignment, Lock>::Shard&
+    Slab<Alignment, Lock>::getOrCreateShard(std::size_t shard_id)
     {
         if constexpr (!kCanShard)
         {
@@ -970,9 +994,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    typename Slab<ElemSize, Alignment, Lock>::Shard*
-    Slab<ElemSize, Alignment, Lock>::initSecondaryShards()
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    typename Slab<Alignment, Lock>::Shard*
+    Slab<Alignment, Lock>::initSecondaryShards()
     {
         if constexpr (kCanShard)
         {
@@ -992,9 +1016,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<ElemSize, Alignment, Lock>::Shard*
-    Slab<ElemSize, Alignment, Lock>::ensureSecondaryShards()
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline typename Slab<Alignment, Lock>::Shard*
+    Slab<Alignment, Lock>::ensureSecondaryShards()
     {
         if constexpr (kCanShard)
         {
@@ -1011,8 +1035,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::uint32_t Slab<ElemSize, Alignment, Lock>::encodeBlockIndex(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint32_t Slab<Alignment, Lock>::encodeBlockIndex(
         std::size_t shard_id, std::size_t local_idx) const noexcept
     {
         if constexpr (!kCanShard)
@@ -1025,9 +1049,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::pair<std::size_t, std::size_t>
-    Slab<ElemSize, Alignment, Lock>::decodeBlockIndex(std::uint32_t block_index) const noexcept
+    Slab<Alignment, Lock>::decodeBlockIndex(std::uint32_t block_index) const noexcept
     {
         if constexpr (!kCanShard)
         {
@@ -1047,9 +1071,9 @@ namespace spallocator
     // Slab — Internal helpers (allocation)
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     SPALLOCATOR_ALWAYS_INLINE AllocateItemResult
-    Slab<ElemSize, Alignment, Lock>::tryAllocateInShardLocked(
+    Slab<Alignment, Lock>::tryAllocateInShardLocked(
         Shard& shard, std::size_t shard_id) noexcept
     {
         const std::size_t nblocks = shard.blocks_.size();
@@ -1073,14 +1097,14 @@ namespace spallocator
         return {};
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     SPALLOCATOR_ALWAYS_INLINE AllocateItemResult
-    Slab<ElemSize, Alignment, Lock>::allocateSlotFromBlockLocked(
+    Slab<Alignment, Lock>::allocateSlotFromBlockLocked(
         Shard& shard, std::size_t shard_id, std::size_t local_idx, block_type& blk) noexcept
     {
         const std::size_t item_index = blk.allocateSlot(shard.alloc_cursor_slot_);
         shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
-            (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+            (item_index + 1 < slots_per_block_) ? (item_index + 1) : 0);
         if (blk.isFull()) [[unlikely]]
         {
             shard.block_available_map_.reset(local_idx);
@@ -1098,8 +1122,8 @@ namespace spallocator
         };
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    std::size_t Slab<ElemSize, Alignment, Lock>::findAvailableBlockLocked(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    std::size_t Slab<Alignment, Lock>::findAvailableBlockLocked(
         const Shard& shard, std::size_t start, std::size_t nblocks) const noexcept
     {
         if (nblocks == 0)
@@ -1122,8 +1146,8 @@ namespace spallocator
         return found;
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateContended(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    AllocateItemResult Slab<Alignment, Lock>::allocateContended(
         std::size_t& pref_ref, std::size_t start_shard)
     {
         if constexpr (kCanShard && lock_traits::supports_try_lock)
@@ -1171,12 +1195,12 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    AllocateItemResult Slab<ElemSize, Alignment, Lock>::allocateSlow(std::size_t shard_id)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    AllocateItemResult Slab<Alignment, Lock>::allocateSlow(std::size_t shard_id)
     {
         if (!tryReserveBlockBudget()) [[unlikely]]
         {
-            // At max_blocks: before failing, re-check this shard and steal a free
+            // At max_blocks_: before failing, re-check this shard and steal a free
             // slot from any other shard so sharding never causes a premature
             // out_of_range failure.
             if constexpr (kCanShard)
@@ -1200,13 +1224,13 @@ namespace spallocator
                     }
                 }
             }
-            detail::throwMaxBlocksExceeded(max_blocks, block_bytes);
+            detail::throwMaxBlocksExceeded(max_blocks_, block_bytes_);
         }
 
         // Declared BEFORE shard.lock so any unused staged buffer (or rollback on
         // exception) is freed outside all locks and releases the reserved budget.
         BlockBudgetGuard budget(&total_live_blocks_);
-        RawBufferPtr staged_buf(block_type::allocateRawBuffer());
+        RawBufferPtr staged_buf(block_type::allocateRawBuffer(block_bytes_));
 
         Shard& shard = getOrCreateShard(shard_id);
         typename lock_traits::guard_type guard(shard.lock);
@@ -1226,13 +1250,13 @@ namespace spallocator
         return alloc_res;
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline bool Slab<ElemSize, Alignment, Lock>::tryReserveBlockBudget() noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline bool Slab<Alignment, Lock>::tryReserveBlockBudget() noexcept
     {
         if constexpr (!kCanShard)
         {
             const std::size_t cur = total_live_blocks_.load(std::memory_order_relaxed);
-            if (cur >= max_blocks) [[unlikely]]
+            if (cur >= max_blocks_) [[unlikely]]
             {
                 return false;
             }
@@ -1242,7 +1266,7 @@ namespace spallocator
         else
         {
             std::size_t cur = total_live_blocks_.load(std::memory_order_relaxed);
-            while (cur < max_blocks)
+            while (cur < max_blocks_)
             {
                 if (total_live_blocks_.compare_exchange_weak(
                         cur, cur + 1,
@@ -1256,9 +1280,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::pair<std::size_t, AllocateItemResult>
-    Slab<ElemSize, Alignment, Lock>::publishBlockBufferLocked(
+    Slab<Alignment, Lock>::publishBlockBufferLocked(
         Shard& shard,
         std::size_t shard_id,
         RawBufferPtr& raw_buf,
@@ -1295,7 +1319,7 @@ namespace spallocator
         }
         else
         {
-            shard.blocks_.emplace_back(base, gen);
+            shard.blocks_.emplace_back(base, gen, elem_size_, static_cast<std::uint16_t>(slots_per_block_));
             shard.block_available_map_.push_clear();
         }
 
@@ -1306,7 +1330,7 @@ namespace spallocator
             const std::size_t item_index = blk.allocateSlot(0);
             shard.alloc_cursor_block_ = local_idx;
             shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
-                (item_index + 1 < slots_per_block) ? (item_index + 1) : 0);
+                (item_index + 1 < slots_per_block_) ? (item_index + 1) : 0);
             ++shard.live_allocs_;
             if (!slab_published_.load(std::memory_order_relaxed)) [[unlikely]]
             {
@@ -1335,8 +1359,8 @@ namespace spallocator
         return {local_idx, alloc_res};
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline std::uint16_t Slab<ElemSize, Alignment, Lock>::nextBlockGenerationLocked(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline std::uint16_t Slab<Alignment, Lock>::nextBlockGenerationLocked(
         Shard& shard) noexcept
     {
         std::uint16_t gen = shard.next_block_generation_++;
@@ -1347,8 +1371,8 @@ namespace spallocator
         return gen;
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    void Slab<ElemSize, Alignment, Lock>::publishSlabActive() noexcept
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    void Slab<Alignment, Lock>::publishSlabActive() noexcept
     {
         lifetime_.publishActive();
         slab_published_.store(true, std::memory_order_relaxed);
@@ -1359,8 +1383,8 @@ namespace spallocator
     // Slab — Internal helpers (deallocation, reclaim & address index)
     // ---------------------------------------------------------------------------
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline void Slab<ElemSize, Alignment, Lock>::reclaimShardLocked(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<Alignment, Lock>::reclaimShardLocked(
         Shard& shard, std::size_t keep_min, std::vector<std::byte*>& to_free)
     {
         mlvlib::assert_lock_held(shard.lock);
@@ -1511,8 +1535,8 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    bool Slab<ElemSize, Alignment, Lock>::deallocateUnhinted(std::byte* item)
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    bool Slab<Alignment, Lock>::deallocateUnhinted(std::byte* item)
     {
         if constexpr (!kCanShard)
         {
@@ -1551,9 +1575,9 @@ namespace spallocator
         }
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::pair<bool, bool>
-    Slab<ElemSize, Alignment, Lock>::tryDeallocateUnhintedInShardLocked(
+    Slab<Alignment, Lock>::tryDeallocateUnhintedInShardLocked(
         Shard& shard, std::byte* item)
     {
         mlvlib::assert_lock_held(shard.lock);
@@ -1591,8 +1615,8 @@ namespace spallocator
                 "Invalid item pointer; address is before block start");
         }
         const std::size_t byte_offset = static_cast<std::size_t>(offset);
-        const std::size_t item_index = byte_offset / ElemSize;
-        if (item_index >= slots_per_block || item != blk.slotAddress(item_index)) [[unlikely]]
+        const std::size_t item_index = byte_offset / elem_size_;
+        if (item_index >= slots_per_block_ || item != blk.slotAddress(item_index)) [[unlikely]]
         {
             detail::throwInvalidArgument(
                 "Invalid item pointer; not aligned to a slot boundary");
@@ -1621,9 +1645,9 @@ namespace spallocator
         return {true, pinned};
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::findBlockForSlotInShardLocked(
+    Slab<Alignment, Lock>::findBlockForSlotInShardLocked(
         Shard& shard, std::byte* slot_base) noexcept
     {
         mlvlib::assert_lock_held(shard.lock);
@@ -1636,9 +1660,9 @@ namespace spallocator
         return binarySearchAddressIndex(shard, slot_base);
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::findBlockForSlotInShardConstLocked(
+    Slab<Alignment, Lock>::findBlockForSlotInShardConstLocked(
         const Shard& shard, std::byte* slot_base) const noexcept
     {
         mlvlib::assert_lock_held(shard.lock);
@@ -1648,7 +1672,7 @@ namespace spallocator
             for (const BlockAddrEntry& entry : shard.address_index_)
             {
                 std::byte* const block_start = entry.base;
-                std::byte* const block_end = block_start + block_bytes;
+                std::byte* const block_end = block_start + block_bytes_;
                 if (!std::ranges::less{}(slot_base, block_start) &&
                     std::ranges::less{}(slot_base, block_end))
                 {
@@ -1660,10 +1684,10 @@ namespace spallocator
         return binarySearchAddressIndex(shard, slot_base);
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::optional<std::size_t>
-    Slab<ElemSize, Alignment, Lock>::binarySearchAddressIndex(
-        const Shard& shard, std::byte* slot_base) noexcept
+    Slab<Alignment, Lock>::binarySearchAddressIndex(
+        const Shard& shard, std::byte* slot_base) const noexcept
     {
         const std::size_t n = shard.address_index_.size();
         if (n == 0)
@@ -1675,7 +1699,7 @@ namespace spallocator
         {
             const BlockAddrEntry& entry = shard.address_index_[0];
             std::byte* const block_start = entry.base;
-            std::byte* const block_end = block_start + block_bytes;
+            std::byte* const block_end = block_start + block_bytes_;
             if (!std::ranges::less{}(slot_base, block_start) &&
                 std::ranges::less{}(slot_base, block_end))
             {
@@ -1690,7 +1714,7 @@ namespace spallocator
         {
             const BlockAddrEntry& candidate = *std::prev(it);
             std::byte* const block_start = candidate.base;
-            std::byte* const block_end = block_start + block_bytes;
+            std::byte* const block_end = block_start + block_bytes_;
             if (!std::ranges::less{}(slot_base, block_start) &&
                 std::ranges::less{}(slot_base, block_end))
             {
@@ -1700,8 +1724,8 @@ namespace spallocator
         return std::nullopt;
     }
 
-    template<std::size_t ElemSize, std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline void Slab<ElemSize, Alignment, Lock>::appendAddressEntryNoThrow(
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<Alignment, Lock>::appendAddressEntryNoThrow(
         Shard& shard, std::byte* base, std::uint32_t local_idx) noexcept
     {
         if (shard.address_index_sorted_ && !shard.address_index_.empty() &&
@@ -1713,5 +1737,7 @@ namespace spallocator
     }
 
 } // namespace spallocator
+
+
 
 #endif // SPALLOCATOR_IMPL_SLAB_HPP_

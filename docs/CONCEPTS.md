@@ -185,10 +185,9 @@ API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 ```text
   Pool                            ← lifetime / routing / isolation boundary (lock-free routing)
-    ├── Slab<ElemSize, Align>     ← size-class engine (alignment class 16 / 32 / 64; per-slab lock)
-    │     └── Block               ← owns one mapped chunk + generation + live count + SlotFreemap
-    │           └── Slot          ← one ElemSize cell (freemap unit)
-    └── SlabProxy                 ← oversized: system new[] / delete[] (no lock, no Block/Slot recycle)
+    ├── Slab<16|32|64, Lock>      ← size-class engine per alignment ladder (runtime elem_size)
+    │     └── Block → Slot
+    └── SlabProxy                 ← oversized: system new[] / delete[] (no Block/Slot recycle)
 
   Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
   User pointer (Pool::allocate) = slot base + header.
@@ -196,10 +195,10 @@ API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 | Concept | Role here |
 |---------|-----------|
-| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of slabs, provide `trim` / accounting |
-| **`Slab`** | Per–size-class engine: durable `vector<Block>`, availability bitset, trimmed-shell refill list, cold address map, per-slab lock, out-of-lock growth / reclaim |
-| **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), 16-bit ABA generation tag, exact `live_count_`, and inline `SlotFreemap` |
-| **`SlabProxy`** | Same *interface* as a slab backend, different *strategy* (lock-free direct `new[]`/`delete[]`, no Block/Slot recycling) |
+| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of Slabs, provide `trim` / accounting |
+| **`Slab`** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
+| **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
+| **`SlabProxy`** | Same *interface* as a size-class backend, different *strategy* (direct `new[]`/`delete[]`, no Block/Slot recycling) |
 
 Destroying a `Pool` destroys its slabs and drops that whole allocation domain.
 Using several `Pool` instances isolates domains (for example per shard). Speeding
@@ -753,7 +752,7 @@ reading headers or teaching from the repo.
 
 ### Template metaprogramming
 
-- `constexpr` size ladders and `Slab<ElemSize, Alignment>` specializing layout
+- `constexpr` size ladders and `Slab<Alignment>` specializing layout
   at compile time  
 - `requires` / concepts on factory overloads for clear errors  
 - Zero-cost abstraction: templates that instantiate into straight-line code  
@@ -823,7 +822,7 @@ line up with - or deliberately differ from - this codebase:
 
 **Alignment note:** Roy's academic chunked example often rounds categories to
 powers of two so contiguous slots stay aligned. This library instead uses
-explicit `Slab<ElemSize, Alignment>` alignment classes and a pool header of
+explicit `Slab<Alignment>` alignment classes and a pool header of
 `max(8, alignment)`, so high-align traffic does not share a layout that cannot
 recover alignment class and slot base on free.
 

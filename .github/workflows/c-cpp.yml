@@ -43,6 +43,8 @@ jobs:
             build-type: "threadsan"
             # Privileged so we can lower vm.mmap_rnd_bits for TSan on
             # modern Ubuntu hosts (default 32 breaks older/container TSan).
+            # Test step also uses setarch -R as a process-local ASLR off switch
+            # (same class of TSan shadow / unexpected-mapping failures).
             container-options: "--privileged"
 
     container:
@@ -64,7 +66,14 @@ jobs:
     - name: make
       run: make
     - name: make test
+      if: matrix.sanitizer-config.name != 'threadsan'
       run: make test
+    # Linux TSan: disable ASLR for the test process so the sanitizer shadow
+    # layout stays valid (unexpected memory mapping under high mmap entropy).
+    # Makefile intentionally does not wrap setarch — CI owns this workaround.
+    - name: make test (threadsan, setarch -R)
+      if: matrix.sanitizer-config.name == 'threadsan'
+      run: setarch "$(uname -m)" -R make test
     - name: coverage report
       if: matrix.sanitizer-config.name == 'release'
       run: make coverage
