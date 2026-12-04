@@ -96,19 +96,28 @@ namespace spallocator
     public: // core allocation & reclamation
         virtual ~ISlab() = default;
 
-        virtual AllocateItemResult allocateItem(std::size_t size) = 0;
+        // `alignment` is the caller's request alignment. Size-class Slab ignores
+        // it (Block buffers already match template Alignment). SlabProxy uses
+        // max(cache_line, alignment) for operator new[]/delete[] pairing; 0 means
+        // "use cache-line size only" (direct Proxy callers / tests without a
+        // request align).
+        virtual AllocateItemResult allocateItem(std::size_t size,
+                                                std::size_t alignment = 0) = 0;
 
         // Optional (block_index, slot_index, block_generation) hints: when
         // provided (Pool free with header_size >= 16 or compact-8), Slab indexes
         // directly into its Block directory in O(1) and verifies generation +
         // exact slot address. When omitted (kInvalidBlockIndex / gen 0), Slab
         // falls back to O(log m) address-range lookup.
+        // `alignment` recovers the Proxy new[] align on free (Pool passes
+        // header_size); size-class Slab ignores it.
         // Returns true iff this free pinned handle_refs on a heap-owned Pool
         // (caller must call release_handle_ref() after finishing all Pool accesses).
         virtual bool deallocateItem(std::byte* item,
                                     std::uint32_t block_index = kInvalidBlockIndex,
                                     std::uint16_t slot_index = 0,
-                                    std::uint16_t block_generation = 0) = 0;
+                                    std::uint16_t block_generation = 0,
+                                    std::size_t alignment = 0) = 0;
 
         // Release fully empty Blocks back to the OS. Default: no-op
         // (SlabProxy). Returns the number of Blocks deleted.

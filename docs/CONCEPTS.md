@@ -185,7 +185,7 @@ API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 ```text
   Pool                            ← lifetime / routing / isolation boundary (lock-free routing)
-    ├── Slab<16|32|64, Lock>      ← size-class engine per alignment ladder (runtime elem_size)
+    ├── Slab<16|32|64|128, Lock>  ← size-class engine per alignment ladder (runtime elem_size)
     │     └── Block → Slot
     └── SlabProxy                 ← oversized: system new[] / delete[] (no Block/Slot recycle)
 
@@ -228,6 +228,7 @@ space (a 33-byte need may jump to 64). **Intermediate classes** (48, 96, 192,
 Alignment class 16 (eager): 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096
 Alignment class 32:  32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192
 Alignment class 64:  64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384
+Alignment class 128: 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576 (15 rungs; cold)
 ```
 
 ### Internal vs external fragmentation
@@ -266,10 +267,11 @@ Alignment is part of the size-class story:
 
 - Request align **4 or 8** shares the native **16-byte** alignment class (slots may be
   over-aligned; that is fine).  
-- Align **32** or **64** uses a **separate ladder** so the user pointer can meet
+- Align **32**, **64**, or **128** uses a **separate ladder** so the user pointer can meet
   a stricter align while the header still fits in front.  
 - Higher alignment-class **engines** are installed with the Pool; **Blocks** on
-  those ladders often map on first use (prealloc knobs control warm start).  
+  those ladders often map on first use (class 128 stays cold — no first-block
+  prealloc by default; prealloc knobs control warm start).  
 
 Contracts for `allocate(size, alignment)`: [API.md — Pool](API.md#pool).
 
@@ -325,10 +327,10 @@ recovers the slot base, and asks the owning slab backend to free that base (or
 
 ### Routing hints in alignment padding
 
-Default allocations (`align = 16`, or `32` / `64`) already require at least a
-16-byte header so the returned user pointer stays aligned. The core metadata
-(`alloc_size`, `header_size`, `magic`) only needs 6 bytes, leaving 10 bytes of
-alignment padding that would otherwise sit unused.
+Default allocations (`align = 16`, or `32` / `64` / `128`) already require at
+least a 16-byte header so the returned user pointer stays aligned. The core
+metadata (`alloc_size`, header tag, `magic`) only needs 6 bytes, leaving 10 bytes
+of alignment padding that would otherwise sit unused.
 
 This library packs **routing hints** into those padding bytes: the owning
 `Block`'s durable index (`block_index`), the `Slot` index (`slot_index`), and
@@ -337,9 +339,11 @@ Block addresses and dividing by `ElemSize`, the `Slab` indexes directly into
 `blocks_[block_index]` and verifies `generation` and
 `item == blk.slotAddress(slot_index)` in **O(1)**.
 
-Requests with `align ≤ 8` use a compact 8-byte header with no room for hints
-and intentionally fall back to the address-lookup path rather than doubling the
-header size to 16 bytes.
+Requests with `align ≤ 8` keep an 8-byte **compact** header that still carries
+routing hints (flagged class index + packed block/slot); only oversized or
+extreme cases fall back to an unhinted 8-byte layout. Align-128 uses physical
+header width 128 with tag sentinel `0x90` (literal `0x80` is reserved for
+compact-8) — see IMPLEMENTATION.
 
 ### What to remember as a user
 
@@ -349,7 +353,7 @@ header size to 16 bytes.
 - Header width grows with alignment (`max(8, alignment)`), which is why
   high-align requests change footprint and sometimes alignment class.  
 
-Byte-level layout: [IMPLEMENTATION.md — Memory layout](IMPLEMENTATION.md#memory-layout).
+Byte-level layout (including the align-128 `0x90` tag): [IMPLEMENTATION.md — Memory layout](IMPLEMENTATION.md#memory-layout).
 
 **Teaching angle:** metadata placement is a recurring systems theme — allocator
 headers, network packet headers, and database row headers all trade a few hidden
@@ -491,7 +495,7 @@ central bottleneck when many threads allocate different sizes.
 This library avoids a Pool lock altogether:
 
 1. **Pool routing — lock-free:** every size-class `Slab` across alignment
-   classes 16, 32, and 64 is installed eagerly in `Pool()` and never replaced
+   classes 16, 32, 64, and 128 is installed eagerly in `Pool()` and never replaced
    (cold classes simply start with zero mapped Blocks). `Pool::resolveSlab` only
    reads immutable pointers — **zero Pool lock** on allocate or free.
 2. **Per-Shard locks — fine-grained:** each `Slab` owns compile-time selectable

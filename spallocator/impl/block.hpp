@@ -100,8 +100,9 @@ namespace spallocator
     template<std::size_t Alignment>
     constexpr std::size_t maxSlotsForAlignment() noexcept
     {
-        static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64,
-                      "Alignment must be 16, 32, or 64");
+        static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64 ||
+                          Alignment == 128,
+                      "Alignment must be 16, 32, 64, or 128");
         // Smallest legal elem_size for this alignment class ⇒ most slots/Block.
         return selectBlockSize<Alignment>() / Alignment;
     }
@@ -148,8 +149,9 @@ namespace spallocator
     class Block
     {
     public: // constants
-        static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64,
-            "Block Alignment must be 16, 32, or 64");
+        static_assert(Alignment == 16 || Alignment == 32 || Alignment == 64 ||
+                          Alignment == 128,
+            "Block Alignment must be 16, 32, 64, or 128");
 
         static constexpr std::size_t kMaxSlots{maxSlotsForAlignment<Alignment>()};
         static_assert(kMaxSlots >= kSlabTargetMultiplier,
