@@ -77,6 +77,10 @@ namespace spallocator
     {
         PoolLifetimeToken token;
 
+        // Default-constructible so unique_pool_ptr can be empty without wrapping
+        // in std::optional (avoids GCC 16 -Werror=maybe-uninitialized false
+        // positives on optional payload destruction under -O3).
+        PoolDeleter() noexcept = default;
         explicit PoolDeleter(PoolLifetimeToken t) noexcept : token(std::move(t)) {}
         explicit PoolDeleter(Pool& pool) noexcept : token(pool.lifetime_token()) {}
         explicit PoolDeleter(PoolHandle const& handle) noexcept
@@ -171,7 +175,7 @@ namespace spallocator
     unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, Args&&... args)
     {
         static_assert(alignof(T) <= kMaxAlignment,
-            "make_pool_unique: alignof(T) exceeds Pool max alignment (64)");
+            "make_pool_unique: alignof(T) exceeds Pool max alignment (128)");
         Pool* pool = detail::require_live_pool(token);
         void* mem = pool->allocate(sizeof(T), alignof(T));
         try
@@ -209,7 +213,7 @@ namespace spallocator
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
-            "make_pool_unique: alignof(element) exceeds Pool max alignment (64)");
+            "make_pool_unique: alignof(element) exceeds Pool max alignment (128)");
 
         Pool* pool = detail::require_live_pool(token);
         std::size_t array_size = sizeof(ElementType) * size;
@@ -291,7 +295,7 @@ namespace spallocator
         using is_always_equal = std::false_type;
 
         static_assert(alignof(T) <= kMaxAlignment,
-            "PoolAllocator: alignof(T) exceeds Pool max alignment (64)");
+            "PoolAllocator: alignof(T) exceeds Pool max alignment (128)");
 
         explicit PoolAllocator(PoolLifetimeToken token) noexcept
             : token_(std::move(token))
@@ -377,7 +381,7 @@ namespace spallocator
     std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, Args&&... args)
     {
         static_assert(alignof(T) <= kMaxAlignment,
-            "make_pool_shared: alignof(T) exceeds Pool max alignment (64)");
+            "make_pool_shared: alignof(T) exceeds Pool max alignment (128)");
         Pool* pool = detail::require_live_pool(token);
         void* mem = pool->allocate(sizeof(T), alignof(T));
         try
@@ -413,7 +417,7 @@ namespace spallocator
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
-            "make_pool_shared: alignof(element) exceeds Pool max alignment (64)");
+            "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         Pool* pool = detail::require_live_pool(token);
         std::size_t array_size = sizeof(ElementType) * size;
@@ -466,7 +470,7 @@ namespace spallocator
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
-            "make_pool_shared: alignof(element) exceeds Pool max alignment (64)");
+            "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         Pool* pool = detail::require_live_pool(token);
         std::size_t array_size = sizeof(ElementType) * size;

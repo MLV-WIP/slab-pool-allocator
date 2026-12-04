@@ -149,8 +149,14 @@ else ifeq ($(BUILD_TYPE),threadsan)
     # or a stale config.mk left it off.
     CXXFLAGS += -fsanitize=thread
     LDFLAGS += -fsanitize=thread
-    # UBSan is opt-in only for threadsan (not auto): pairing it with TSan under
-    # GCC has produced false-positive races in std::thread state teardown.
+    # UBSan is opt-in only for threadsan: pairing it with TSan under GCC produces
+    # intermittent false races in libstdc++ std::thread teardown
+    # (IsAccessibleMemoryRange/pipe; google/sanitizers#1106). A stale config.mk
+    # from an addrsan configure often leaves ENABLE_UBSAN=yes — ignore that
+    # unless the user passed ENABLE_UBSAN=yes on the make command line.
+    ifneq ($(origin ENABLE_UBSAN),command line)
+        ENABLE_UBSAN := no
+    endif
     ifeq ($(ENABLE_UBSAN),yes)
         CXXFLAGS += -fsanitize=undefined
         LDFLAGS += -fsanitize=undefined
@@ -435,6 +441,7 @@ help:
 	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--threads=4'"
 	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--align=32'"
 	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--align=64'"
+	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--align=128'"
 	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--scenario=lifo --backend=pool'"
 	@echo "  make bench BUILD_TYPE=release BENCH_ARGS='--scenario=threaded --threads=4'  # batch=1024,size-mix=class"
 	@echo "  make profile BENCH_ARGS='--scenario=lifo --backend=slab16 --iters=2000000'"

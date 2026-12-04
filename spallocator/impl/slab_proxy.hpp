@@ -33,6 +33,8 @@
 #ifndef SPALLOCATOR_IMPL_SLAB_PROXY_HPP_
 #define SPALLOCATOR_IMPL_SLAB_PROXY_HPP_
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -42,48 +44,82 @@
 
 #include "impl/helper.hpp"
 #include "impl/islab.hpp"
+#include "impl/slab_mutex.hpp"
+
 
 namespace spallocator
 {
 
-    //
-    // SlabProxy does not manage its own memory; it delegates to
-    // standard memory allocation methods for large memory
-    // allocations that aren't suitable for small-memory slab
-    // optimizations
-    //
+    // Oversize / beyond-alignment-class-max path. One multi-align Proxy:
+    // operator new[]/delete[] use max(cache_line, requested_alignment) so a
+    // request ≤64 on typical Linux x86_64 stays 64-aligned while request 128
+    // gets 128. Cache-line size is
+    // mlvlib::hardware_destructive_interference_size (64 on typical Linux
+    // x86_64; 128 on Apple Silicon).
+    inline constexpr std::size_t kProxyNativeAlignment =
+        mlvlib::hardware_destructive_interference_size;
+
+    constexpr std::size_t proxyAlignmentFor(std::size_t requested_alignment) noexcept
+    {
+        return (std::max)(kProxyNativeAlignment, requested_alignment);
+    }
+
+
+    // SlabProxy does not manage its own memory; it delegates to aligned
+    // operator new[]/delete[] for large allocations beyond the size-class
+    // ladders. Lock guards only the per-proxy live counter and sticky-active /
+    // orphaned-drain lifetime hooks (never held across new[]/delete[]).
+    template<mlvlib::BasicLockable Lock = DefaultSlabLock>
     class SlabProxy: public ISlab
     {
-    public: // methods
-        AllocateItemResult allocateItem(std::size_t size) override;
-        void deallocateItem(std::byte* item,
-                            std::byte* block_base = nullptr,
-                            std::uint16_t block_generation = 0) override;
+    public: // types
+        using lock_type = Lock;
+        using lock_traits = mlvlib::lock_traits<Lock>;
 
-        bool isThreadSafe() const noexcept override { return true; }
-        std::string_view lockPolicyName() const noexcept override { return "system"; }
-
+    public: // Pool / ISlab interface
         SlabProxy() = default;
         ~SlabProxy() override = default;
 
-    private: // methods
+        AllocateItemResult allocateItem(std::size_t size,
+                                        std::size_t alignment = 0) override;
+        bool deallocateItem(std::byte* item,
+                            std::uint32_t block_index = kInvalidBlockIndex,
+                            std::uint16_t slot_index = 0,
+                            std::uint16_t block_generation = 0,
+                            std::size_t alignment = 0) override;
+
+        std::uint64_t liveAllocationCount() const override;
+
+        bool isThreadSafe() const noexcept override { return lock_traits::is_thread_safe; }
+        std::string_view lockPolicyName() const noexcept override { return lock_traits::name; }
+
+        void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept override { lifetime_ = hook; }
+
+        // --- Internal implementation ---
+
+    private: // non-copyable / non-movable
         SlabProxy(const SlabProxy&) = delete;
         SlabProxy& operator=(const SlabProxy&) = delete;
         SlabProxy(SlabProxy&&) = delete;
         SlabProxy& operator=(SlabProxy&&) = delete;
 
-    private: // data members
+    private: // data members (ordered for EBO on empty Lock)
+        std::uint64_t live_allocs_{0};
+        // Placed between 8-byte-aligned fields so [[no_unique_address]] collapses
+        // empty Lock types (NullLock in release) to 0 bytes.
+        MLVLIB_NO_UNIQUE_ADDRESS mutable Lock live_lock_{};
+        SlabLifetimeHook lifetime_{};
+        bool slab_published_{false};
     };
 
+
     // ---------------------------------------------------------------------------
-    // SlabProxy
+    // SlabProxy — Pool / ISlab interface
     // ---------------------------------------------------------------------------
 
-    // Oversize / beyond-alignment-class-max path. Always uses 64-byte aligned new/delete
-    // so any Pool request alignment ≤ 64 is satisfied.
-    inline constexpr std::size_t kProxyAlignment = 64;
-
-    inline AllocateItemResult SlabProxy::allocateItem(std::size_t elem_size)
+    template<mlvlib::BasicLockable Lock>
+    inline AllocateItemResult SlabProxy<Lock>::allocateItem(std::size_t elem_size,
+                                                            std::size_t alignment)
     {
         // Active in all build types (not runtime_assert): mis-sized large
         // allocations must fail loudly rather than allocate or be rejected
@@ -100,20 +136,53 @@ namespace spallocator
                 std::format("Requested size {} exceeds maximum allowed size for SlabProxy", elem_size));
         }
 
-        std::byte* item = new(std::align_val_t{kProxyAlignment}) std::byte[elem_size];
+        const std::size_t proxy_align = proxyAlignmentFor(alignment);
+        std::byte* item = new(std::align_val_t{proxy_align}) std::byte[elem_size];
+        {
+            typename lock_traits::guard_type guard(live_lock_);
+            ++live_allocs_;
+            if (!slab_published_) [[unlikely]]
+            {
+                slab_published_ = true;
+                lifetime_.publishActive();
+            }
+        }
         debug_println("Allocated {} bytes via SlabProxy (align={}), ptr={}",
-                      elem_size, kProxyAlignment, static_cast<void*>(item));
-        return AllocateItemResult{item, nullptr, 0};
+                      elem_size, proxy_align, static_cast<void*>(item));
+        return AllocateItemResult{item, kInvalidBlockIndex, 0, 0};
     }
 
 
-    inline void SlabProxy::deallocateItem(std::byte* item,
-                                          std::byte* /*block_base*/,
-                                          std::uint16_t /*block_generation*/)
+    template<mlvlib::BasicLockable Lock>
+    inline bool SlabProxy<Lock>::deallocateItem(std::byte* item,
+                                                std::uint32_t /*block_index*/,
+                                                std::uint16_t /*slot_index*/,
+                                                std::uint16_t /*block_generation*/,
+                                                std::size_t alignment)
     {
+        if (!item) [[unlikely]]
+        {
+            return false;
+        }
         debug_println("Deallocated item via SlabProxy, ptr={}", static_cast<void*>(item));
 
-        ::operator delete[](item, std::align_val_t{kProxyAlignment});
+        const std::size_t proxy_align = proxyAlignmentFor(alignment);
+        ::operator delete[](item, std::align_val_t{proxy_align});
+
+        typename lock_traits::guard_type guard(live_lock_);
+        if (live_allocs_ > 0 && --live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
+        {
+            return lifetime_.tryPinIfOrphanedHeapPool();
+        }
+        return false;
+    }
+
+
+    template<mlvlib::BasicLockable Lock>
+    inline std::uint64_t SlabProxy<Lock>::liveAllocationCount() const
+    {
+        typename lock_traits::guard_type guard(live_lock_);
+        return live_allocs_;
     }
 
 } // namespace spallocator

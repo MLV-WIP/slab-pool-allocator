@@ -28,7 +28,7 @@ distinct while reading below. See [terminology-glossary.md](terminology-glossary
 - [Component map](#component-map)
 - [Memory layout](#memory-layout)
 - [Alignment design](#alignment-design)
-- [Request lifecycle](#request-lifecycle)
+- [Request lifecycle (hot & cold paths)](#request-lifecycle-hot--cold-paths)
 - [Pool routing & registries](#pool-routing--registries)
 - [Slab strategy](#slab-strategy)
 - [Bitset tracking](#bitset-tracking)
@@ -64,37 +64,48 @@ you need the “why pools / why slabs” story without code structure.
 ## Component map
 
 ```
-                    ┌─────────────────────────────────────┐
-                    │  Pool — lifetime / routing domain   │
-                    │  (header protocol, locks)           │
-                    └──────────────┬──────────────────────┘
-                                   │
-              ┌────────────────────┼────────────────────┐
-              ▼                    ▼                    ▼
-     ISlab                  ISlab                 SlabProxy
-     Slab<…> …         (size-class engine)   (>class max → ::new[])
-              │
-              └── Block → Slot; per-slab Lock (default SpinLock), bitsets, base_address_map
+                    ┌─────────────────────────────────────────┐
+                    │  Pool — lifetime / routing domain       │
+                    │  (header protocol, lock-free routing)   │
+                    └───────────────────┬─────────────────────┘
+                 ┌──────────────────────┼──────────────────────┐
+                 ▼                      ▼                      ▼
+           Slab<16,Lock>          Slab<32|64|128,Lock>     SlabProxy
+           (slabs16)              (slabs32/64/128)         (>class max → ::new[])
+                 │                      │
+                 ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
+                 └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
+                       └── Shard:
+                             ├── Lock (default mlvlib::SpinLock; or std::mutex / NullLock)
+                             ├── blocks_  (Block<Alignment>; durable indices; trimmed shells)
+                             ├── alloc_cursor_{block,slot}_, live_allocs_, next_block_generation_
+                             ├── DynBitset block_available_map_ (word/CTZ scan across Blocks)
+                             ├── trimmed_blocks_  (O(1) refill list for trimmed shells)
+                             └── address_index_   (lazy-sorted flat unhinted lookup)
 
   Smart pointers / PoolAllocator / PoolMemoryResource ──► clients via PoolLifetimeToken / PoolHandle
-  LifetimeObserver                 (stand-alone; not part of Pool)
+  LifetimeObserver                                    (stand-alone in mlvlib; not part of Pool)
 ```
 
 | Layer | Responsibility |
 |-------|----------------|
-| **`Pool`** | Allocation *domain*: construct/destroy as a unit, isolate shards, route by footprint + alignment, write/validate the allocation header, `trim` / accounting, pool-level locks |
-| **`Slab`** | Size-class *engine*: freemap, address map, growth/reclaim of empty **Blocks**, per-slab lock |
-| **`SlabProxy`** | Same backend interface; system `new[]` / `delete[]` for oversized requests (no Block/Slot freemap) |
+| **`Pool`** | Allocation *domain*: construct/destroy as a unit, isolate tenants, lock-free LUT routing by footprint + alignment, write/validate the allocation header (compact-8 or 16B+ routing hints), `trim` / accounting |
+| **`Slab`** | Size-class *engine* (`Slab<Alignment, Lock>`): **runtime** `elem_size` so each ladder shares one concrete type / vtable. Partitions **Blocks** across `K` cache-line-aligned **Shards** (`K = 1` for `NullLock`). |
+| **`Block`** | Single backing chunk (`spallocator/impl/block.hpp`): RAII aligned buffer (`nullptr` when trimmed), 16-bit `generation_`, `live_count_`, and freemap sized for worst-case slots at `Alignment` |
+| **`SlabProxy`** | Same `ISlab` interface; system `new[]` / `delete[]` for oversized requests (no Block/Slot freemap or retention; tracks `live_allocs_` under a dedicated `live_lock_`) |
 | **Smart pointers** | Clients via `PoolLifetimeToken` / `PoolHandle` (typed RAII) |
-| **`LifetimeObserver`** | Independent of pool/slab |
+| **`LifetimeObserver`** | Independent of pool/slab (`mlvlib`) |
 
-Destroying a `Pool` destroys its slab backends. Speeding up 64-byte churn is
-primarily a slab concern; naming “memory for this shard” is a pool concern.
+Destroying a `Pool` destroys its backends (each Slab’s Shards free all live
+backing buffers via `~Block`). Speeding up 64-byte churn is primarily a
+slab/block concern; naming “memory for this domain” is a pool concern.
 Background: [CONCEPTS.md](CONCEPTS.md#what-is-a-pool-and-why-use-one).
 
-`ISlab` is the narrow virtual interface (`allocateItem` /
-`deallocateItem` / reclaim / accounting) that lets `Pool` treat size-class
-`Slab`s and `SlabProxy` uniformly after routing.
+`ISlab` is the narrow virtual interface (`allocateItem` / `deallocateItem` /
+reclaim / accounting) that lets `Pool` treat `Slab` and `SlabProxy` uniformly
+after routing, while keeping `Pool` non-templated even when backends are
+parameterized by `Lock`. Each alignment ladder uses one `Slab<Alignment, Lock>`
+type so mixed-size traffic within that ladder is monomorphic at the vtable.
 
 ---
 
@@ -103,41 +114,101 @@ Background: [CONCEPTS.md](CONCEPTS.md#what-is-a-pool-and-why-use-one).
 Every `Pool::allocate(N, alignment)` reserves a **header** in front of the user
 payload. The pointer returned to the caller is past that header; free reads
 metadata behind it. The **slab** (or `SlabProxy`) only ever sees the **slot
-base**; the pool is responsible for the header protocol.
+base**; the pool is responsible for the header protocol (`spallocator/impl/alloc_header.hpp`).
 
 ```
-Layout when header_size = 8 (request align ≤ 8). Default allocate() uses
-kDefaultAlignment (__STDCPP_DEFAULT_NEW_ALIGNMENT__, typically 16) →
-header_size = 16 (same fields; more pad before magic).
+Case 1a — Compact-8 header (header_size = 8, request align 4 or 8 in slabs16; O(1) routed):
 
-  slab slot base                                                user pointer
-  │                                                             │
-  ▼                                                             ▼
-┌──────────┬─────────┬────────────────┬────────────────┬──────────────────┐
-│ pad      │ magic   │ header_size    │ alloc_size     │ payload (N B)    │
-│          │ (1 B)   │ (1 byte)       │ (uint32 / 4 B) │                  │
-└──────────┴─────────┴────────────────┴────────────────┴──────────────────┘
-             ▲         ▲                ▲
-             │         │                └─ user_ptr − 4
-             │         └─ user_ptr − 5
-             └─ user_ptr − 6  (kAllocMagic; cleared on free)
+  slot base                                                    user pointer
+  │                                                            │
+  ▼                                                            ▼
+┌──────────────┬─────────┬────────────────────────┬───────────────────────────┬──────────────────┐
+│ block_gen    │ magic   │ 0x80 | class_index     │ (block_idx<<12)|slot_idx  │ payload (N B)    │
+│ (uint16/2B)  │ (1 B)   │ (1 B, 0x80..0x8F)      │ (uint32 / 4 B)            │                  │
+└──────────────┴─────────┴────────────────────────┴───────────────────────────┴──────────────────┘
+  −8…−7          −6        −5                       −4…−1
+
+Case 1b — Fallback unhinted 8-byte header (header_size = 8, SlabProxy large align 4/8
+          or custom builds exceeding 20-bit block_index / 12-bit slot_index):
+
+  slot base                                                    user pointer
+  │                                                            │
+  ▼                                                            ▼
+┌──────────┬─────────┬──────────────┬─────────────────┬──────────────────┐
+│ pad (2B) │ magic   │ header_size  │ alloc_size      │ payload (N B)    │
+│ (0)      │ (1 B)   │ (1 B, = 8)   │ (uint32 / 4 B)  │                  │
+└──────────┴─────────┴──────────────┴─────────────────┴──────────────────┘
+  −8…−7      −6        −5             −4…−1
+
+Case 2 — Standard header_size ≥ 16 (default align 16, or 32/64/128; naturally-aligned routing hints):
+
+  slot base                                                                          user pointer
+  │                                                                                  │
+  ▼                                                                                  ▼
+┌───────┬─────────────┬────────────┬────────────┬───────────┬───────┬─────────┬────────────┬──────────────┐
+│ pad*  │ block_index │ slot_index │ class_idx  │ block_gen │ magic │ tag     │ alloc_size │ payload (NB) │
+│       │ (uint32/4B) │ (uint16/2B)│ (u16/2B)   │ (u16/2B)  │ (1 B) │ (1 B)   │ (u32/4 B)  │              │
+└───────┴─────────────┴────────────┴────────────┴───────────┴───────┴─────────┴────────────┴──────────────┘
+          −16…−13       −12…−11      −10…−9       −8…−7       −6      −5        −4…−1
+  (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64, 112 B for align 128)
 ```
 
-| Offset from user ptr | Type | Meaning |
-|----------------------|------|---------|
-| `−4 … −1` | `uint32_t` | Footprint `alloc_size = N + header_size` (selects backend on free) |
-| `−5` | `uint8_t` | `header_size` itself; must be 8, 16, 32, or 64 |
-| `−6` | `uint8_t` | `kAllocMagic`; validated then cleared on free |
-| `−header_size … −7` | padding | Remaining bytes so the user pointer meets `alignment` |
+#### Header tag byte (`user_ptr − 5`)
+
+**Locked choice:** keep the long-standing **unpacked** physical-width tag
+(`8` / `16` / `32` / `64` as the literal byte) and extend it for align-128 with
+sentinel **`0x90`** (`kStandardHeader128Tag`). Write via `encodeHeaderSizeTag`;
+free via `decodeHeaderSizeTag` / `isValidStandardHeaderSizeTag`
+(`spallocator/impl/alloc_header.hpp`).
+
+**Why not store literal `128`?** Physical width for align-128 is 128 bytes, but
+byte value `128 == 0x80`, which is already `kCompactHeader8Flag` (the compact-8
+band is `0x80..0x8F`). A literal width tag would be indistinguishable from
+compact-8. The sentinel sits just above that band and maps back to width 128 on
+decode; `hdr.header_size` and Proxy free still see physical **128**.
+
+**Why not a denser packed tag?** A packed layout/alignment-id encoding was
+tried on the align-128 spike and abandoned: it complicated the free hot path
+for little gain once measured against this L1-shaped scheme. Unpacked + one
+sentinel stays closest to the existing 8/16/32/64 decode and is the locked
+product encoding.
+
+| Kind | Tag byte | Physical width | Alignment class |
+|------|----------|----------------:|----------------:|
+| Compact-8 | `0x80..0x8F` (`0x80 \| class_index`) | 8 | 16 |
+| Standard | literal `8` / `16` / `32` / `64` | = tag | `max(16, tag)` for 8/16; else = tag |
+| Standard align-128 | `0x90` (`kStandardHeader128Tag`) | **128** | 128 |
+
+Invalid tags fail closed. Compact-8 is detected as `(tag & 0xF0) == 0x80` before
+standard-width membership.
+
+| Offset from user ptr | Type | Present when | Meaning |
+|----------------------|------|--------------|---------|
+| `−4 … −1` | `uint32_t` | Compact-8 (`0x80..0x8F`) | Bit-packed `(block_index << 12) | slot_index` (20-bit `block_index`, 12-bit `slot_index`); O(1) routed free without widening the 8-byte header |
+| `−4 … −1` | `uint32_t` | Fallback 8B or `header_size ≥ 16` | Footprint `alloc_size = N + header_size` (validated on free; selects backend on fallback 8B) |
+| `−5` | `uint8_t` | All | Header tag (compact band, literal width, or `0x90`→128; see table above) |
+| `−6` | `uint8_t` | All | `kAllocMagic`; validated then cleared on free |
+| `−8 … −7` | `uint16_t` | Compact-8 or `header_size ≥ 16` | `block_generation` (non-zero for live `Slab` Blocks; `0` for `SlabProxy`) |
+| `−10 … −9` | `uint16_t` | `header_size ≥ 16` | `class_index` (`0 … 15` for size-class ladder, or `kHeaderLargeClassIndex = 0xFFFF` for `SlabProxy`; direct O(1) slab dispatch on free without re-running `selectClassIndex`) |
+| `−12 … −11` | `uint16_t` | `header_size ≥ 16` | `slot_index` within the owning `Block` (`0 … slots_per_block − 1`) |
+| `−16 … −13` | `uint32_t` | `header_size ≥ 16` | Encoded `block_index` (`(local_idx << shard_bits) | shard_id`; `kInvalidBlockIndex = UINT32_MAX` for `SlabProxy`) |
+| `−header_size … −17` | padding | `header_size ≥ 32` | Leading alignment padding so the user pointer meets `alignment` |
+
+Every multi-byte field is naturally aligned relative to the aligned user
+pointer (`uint32_t` at −4 and −16; `uint16_t` at −8, −10, −12). On `align ≤ 8`
+size-class allocations (`slabs16`), the compact-8 encoding preserves the 8-byte
+header while still delivering O(1) direct slab and slot routing; only `SlabProxy`
+overflows (or extreme custom builds where `block_index >= 2^20` or
+`slot_index >= 2^12`) fall back to the unhinted 8-byte layout.
 
 ### Division of labor
 
 | Step | Actor |
 |------|--------|
-| Choose class / allocate raw slot of `alloc_size` bytes | Slab or `SlabProxy` |
-| Write magic, `header_size`, `alloc_size`; return `base + header_size` | Pool |
-| On free: validate header, recover `base`, clear magic | Pool |
-| Mark slot free / `delete[]` | Slab or `SlabProxy` |
+| Choose class / allocate raw slot of `alloc_size` bytes; return `{slot_base, block_index, slot_index, block_generation}` | `Slab` (or `SlabProxy` with sentinel hints) |
+| Write magic, tag/header width, `alloc_size` / routing hints via `detail::writeAllocHeader`; return `slot_base + header_size` | `Pool` |
+| On free: validate & invalidate header via `detail::decodeAndInvalidateAllocHeader`, recover `slot_base` and hints (restore via `detail::restoreAllocHeaderOnFailure` on slab throw) | `Pool` |
+| Validate hints (or fall back to unhinted shard/address lookup), verify exact slot + occupied bit, clear bit / `delete[]` | `Slab` or `SlabProxy` |
 
 The slab never interprets the header. That keeps storage backends simple and
 puts all “pointer looks like a pool allocation” policy in one place.
@@ -147,17 +218,33 @@ puts all “pointer looks like a pool allocation” policy in one place.
 Before trusting the header (fail closed; read only the fixed bytes immediately
 behind the user pointer — do not scan neighboring memory to invent ownership):
 
-1. `header_size ∈ {8,16,32,64}`  
+1. Tag byte (`−5`) is compact-8 (`0x80..0x8F`) or a valid standard width tag
+   (`8` / `16` / `32` / `64`, or `0x90` → physical 128); anything else fails closed  
 2. Magic equals `kAllocMagic`  
-3. Footprint in a plausible range (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`)  
-4. Recovered slot base is aligned to the alignment class implied by `header_size`  
-5. When `header_size ≥ 16`, optional routing hints (`block_base` + generation) are
-   passed into `deallocateItem` for an exact-base freemap path; stale or forged
-   hints fail closed  
+3. For standard headers: footprint in a plausible range
+   (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`) and
+   `class_index` valid (`<` ladder count for that alignment class, or
+   `kHeaderLargeClassIndex` when `header_size ≥ 16`)  
+4. Recovered slot base (`user_ptr − header_size`) is aligned to the alignment
+   class (`16` for width 8/16; else the physical width, including 128)  
+5. For compact-8 and standard `header_size ≥ 16` headers, `Pool` reads
+   `(block_index, slot_index, block_generation, class_index)`, dispatches
+   directly via `resolveSlabByIndex(class_index, alignment_class)` into
+   `slabs16` / `slabs32` / `slabs64` / `slabs128` (or `large_slab`), and passes
+   the hints to `ISlab::deallocateItem(...)` for an **O(1) indexed** freemap
+   path (decoding `(shard_id, local_idx)` from `block_index`, checking
+   generation and O(1) geometry `item == blk.slotAddress(slot_index)`). Stale,
+   partial, or forged hints fail closed (`std::invalid_argument`) without
+   falling back.
 
-Then clear magic (and hints), re-resolve the backend, and free. Slab / proxy reject
-unknown bases and interior pointers as a second line of defense. Align-8
-(`header_size == 8`) has no hint pad and uses the address-search free path.
+Then clear magic (and hints), ASan-poison the header, resolve the backend
+(lock-free), and call `slab->deallocateItem(...)`. If the slab throws (for
+example, a forged header pointing into an occupied slot of another Block),
+`Pool::try_deallocate` restores the saved header (`detail::SavedAllocHeader` +
+`detail::AsanHeaderState`, zero bytes of extra state in non-ASan builds) via
+`detail::restoreAllocHeaderOnFailure` before failing so a live allocation is
+not silently corrupted. Fallback unhinted 8-byte headers pass sentinel hints
+(`kInvalidBlockIndex, 0, 0`) and take the unhinted address-search path.
 
 Failures:
 
@@ -171,10 +258,13 @@ Clearing magic on a successful free turns a second free of the same user
 pointer into a magic mismatch (double-free detection at the pool layer). Slab
 interior-pointer checks remain a second line of defense.
 
-Under AddressSanitizer the header region is **poisoned** after free and
-**unpoisoned** when the slot is reused. Free briefly unpoisons a fixed peek
-window so double-free / corrupt-header checks can run without ASan aborting
-first, then re-poisons if the peek path fails.
+Under AddressSanitizer (`SPALLOCATOR_HAS_ASAN`), `detail::writeAllocHeader`
+unpoisons `[slot_base, slot_base + alloc_size)` (handling mixed 16-byte /
+compact-8 reuse of the same `slabs16` slot), and free poisons the header region
+after invalidating it. Free briefly unpoisons a fixed peek window via
+`detail::AsanHeaderState` so double-free / corrupt-header checks can run
+without ASan aborting first, then restores the exact prior poison state if the
+peek or slab free fails.
 
 ### Overhead intuition
 
@@ -185,6 +275,7 @@ first, then re-poisons if the peek path fails.
 | 16 | 16 (default) | 16 | 32 | 32B | 100% |
 | 128 | 8 | 8 | 136 | 192B | ~6% |
 | 64 | 64 | 64 | 128 | 128B (alignment class 64) | 100% |
+| 64 | 128 | 128 | 192 | 192B (alignment class 128) | 200% |
 
 Tiny objects pay a higher relative header tax; that is expected. Bitset and
 class waste are additional — always reason in footprints when estimating.
@@ -210,13 +301,13 @@ Alignment is both a **user contract** (`allocate`’s second argument /
 | Rule | Detail |
 |------|--------|
 | Default | `alignment = kDefaultAlignment` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically **16**) |
-| Allowed | Power of two in `[4, 64]`; else `invalid_argument` in **all** builds (including release) |
+| Allowed | Power of two in `[4, 128]`; else `invalid_argument` in **all** builds (including release) |
 | Header width | `header_size = max(8, alignment)` |
-| Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64 |
-| Storage | `Slab<ElemSize, Alignment>` per alignment ladder |
-| High-align ladders | 32/64 engines installed eagerly; Blocks may map on first use |
-| Over alignment-class max | `SlabProxy` with `align_val_t{64}` |
-| Factories | `static_assert(alignof(T) ≤ 64)` |
+| Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64; 128 → 128 |
+| Storage | `Slab<Alignment, Lock>` per alignment ladder (runtime elem_size per rung) |
+| High-align ladders | 32/64/128 engines installed eagerly; Blocks may map on first use (128 stays cold — no first-block prealloc) |
+| Over alignment-class max | `SlabProxy` with `align_val_t{max(cache_line, request)}` (`mlvlib::hardware_destructive_interference_size`) |
+| Factories | `static_assert(alignof(T) ≤ kMaxAlignment)` (`128`) |
 
 Non-power-of-two values in range (for example 12) are rejected even in release:
 header/alignment-class math assumes power-of-two alignment.
@@ -227,11 +318,11 @@ High-align requests must not share a native-16 slot layout with a narrower
 header story. If a 64-align object lived in an alignment-class-16 128B slot with only an
 8-byte header, free could not recover a consistent alignment class from `header_size`, and
 slot bases would not guarantee the user’s alignment. Separate
-`Slab<ElemSize, Alignment>` specializations keep:
+`Slab<Alignment, Lock>` instances keep:
 
 - slot stride = `ElemSize` (multiple of `Alignment`)  
 - freemap bit ↔ exact slot base  
-- `header_size` recoverable as 8/16/32/64 and mapped back to an alignment class  
+- `header_size` recoverable as 8/16/32/64/128 and mapped back to an alignment class  
 
 ### Alignment ladders
 
@@ -239,10 +330,11 @@ slot bases would not guarantee the user’s alignment. Separate
 Alignment class 16 (eager): 16 … 4096
 Alignment class 32:  32 … 8192
 Alignment class 64:  64 … 16384
+Alignment class 128: 128 … 24576 (15 rungs; footprints above → SlabProxy)
 ```
 
 Request align 4/8 **over-aligns** into alignment class 16 (slots are at least 16-aligned).
-That is intentional: one hot ladder for the common case; pay for 32/64 only on
+That is intentional: one hot ladder for the common case; pay for 32/64/128 only on
 first use.
 
 **Examples:**
@@ -252,6 +344,7 @@ first use.
 | `allocate(64)` | 16 | 80 | 96B class, alignment class 16 |
 | `allocate(64, 8)` | 8 | 72 | 96B class, alignment class 16 |
 | `allocate(64, 64)` | 64 | 128 | 128B class, alignment class 64 |
+| `allocate(64, 128)` | 128 | 192 | 192B class, alignment class 128 |
 
 ### Ladder and prealloc sizing (empirical context)
 
@@ -309,47 +402,299 @@ edits as speculative. Configure knobs above are the low-risk experiments.
 
 ---
 
-## Request lifecycle
+## Request lifecycle (hot & cold paths)
 
-End-to-end path shows how pool and slab hand off. Locks noted are the *intent*
-of the current code; see [Thread safety](#thread-safety--lock-ordering).
+This section traces every layer (`Pool` → `ISlab` → `Slab` → `Block` /
+`SlotFreemap`, plus `SlabProxy`) through **allocate** and **deallocate**,
+calling out lock boundaries and asymptotic cost at each step.
 
-### Allocate — `pool.allocate(100)` (default align, typically 16)
+### At-a-glance path matrix
 
-1. **Validate (pool, unlocked):** reject `N > kMaxAllocationBytes`; require
-   power-of-two align in `[4, 64]`  
-2. **Compute (pool):** `header_size = 16`, `alloc_size = 116`  
-3. **Classify (pool):** `nativeAlignmentClass(16) → 16`; class **128B** (116 > 96)  
-4. **Resolve backend (lock-free):** pick eager registry index for the alignment class
-   (`slabs16` / `slabs32` / `slabs64`); Slabs are installed at `Pool()` and
-   never replaced  
-5. **Take Slot (slab lock):** find free bit, mark freemap / availability; return
-   **slot base** (may map the first Block on a cold Slab)  
-6. **Publish header (pool, after slab returns):** write magic / sizes at base;
-   return `base + header_size` (**user pointer**) to the caller  
+| Operation & Path | Trigger | Lock held? | Lookup / scan cost | OS heap call? |
+|---|---|---|---|---|
+| **Alloc — Hot** (cursor hit) | Warm `Shard`, cursor `Block` & `Slot` free | `shard.lock` (brief; `try_lock` + hop if MT sharded) | **O(1)** bit test + set | No |
+| **Alloc — Warm** (same Block scan) | Cursor `Slot` occupied, same `Block` has free slot | `shard.lock` | **O(slots / 64)** (`SlotFreemap` CTZ) | No |
+| **Alloc — Warm** (other Block scan) | Cursor `Block` full, another `Block` available in Shard | `shard.lock` | **O(blocks / 64)** (`DynBitset` CTZ) + **O(slots / 64)** | No |
+| **Alloc — Cold A** (refill / grow) | All live `Block`s in target Shard full (or first touch) | **Released** during `new[]`; re-acquired to publish | **O(1)** amortized shell pop / vector append + **O(1)** `address_index_` append | Yes (`allocateRawBuffer` **outside** lock) |
+| **Alloc — Cold B** (oversized) | `alloc_size` > alignment-class max | `SlabProxy::live_lock_` (brief accounting) | **O(1)** routing (`selectClassIndex`) | Yes (`operator new[]` **outside** lock) |
+| **Dealloc — Hot** (`align ≥ 16` or compact-8 `slabs16`) | Routed header (`header_size ≥ 16` or compact-8 `0x80..0x8F`) with valid hints | `shard.lock` (brief) | **O(1)** direct shard + array index + geometry verify; **0 address-index lookups, 0 division** | No |
+| **Dealloc — Cold A1** (unhinted, 1 Block) | Direct unhinted `Slab` call or fallback 8B header; `m == 1` in Shard | `shard.lock` | **O(1)** single-Block range check + `offset / ElemSize` | No |
+| **Dealloc — Cold A2** (unhinted, `m > 1`) | Direct unhinted `Slab` call or fallback 8B header; `m > 1` in Shard | `shard.lock` | **O(log m)** contiguous binary search over `address_index_` (lazy `std::sort` once if grown out-of-order) + `offset / ElemSize` | No |
+| **Dealloc — Cold B** (oversized) | Footprint > alignment-class max | `SlabProxy::live_lock_` (brief accounting) | **O(1)** routing | Yes (`operator delete[]` **outside** lock) |
 
-Exclusive ownership of the user pointer begins at step 6.
+*(Here `m` = number of live `Block`s in that `Shard`, `blocks` = durable
+`shard.blocks_.size()` capacity including trimmed shells, `slots` =
+`slots_per_block`, and `64` = bits per `uint64_t` freemap word.)*
 
-### Deallocate
+---
 
-1. **Peek (pool):** read header behind user pointer (ASan unpoison peek if needed)  
-2. **Validate (pool):** magic / `header_size` / footprint; else fail per API  
-3. **Recover base (pool):** `base = item - header_size`; clear magic  
-4. **Re-route (pool):** backend from `(alloc_size, alignment-class-from-header_size)`  
-5. **Free Slot (slab lock):** `deallocateItem(base)` — exact slot base only  
-6. **Retention:** empty Blocks stay mapped until [`trim`](#trim-and-rss)  
+### Allocate — Hot path (`Pool::allocate(100)`, default align 16)
 
-Free must re-select the backend from the header rather than trusting the caller
-to pass a size: that is the point of the metadata.
+1. **`Pool` — validate & classify (unlocked, O(1)):**
+   - Reject `item_size > kMaxAllocationBytes` (`std::out_of_range`) and
+     non-power-of-two or out-of-range alignment (`std::invalid_argument`) in all
+     builds.
+   - Compute `header_size = max(8, alignment)` (`16`),
+     `alloc_size = item_size + header_size` (`116`), and
+     `alignment_class = nativeAlignmentClass(alignment)` (`16`).
+2. **`Pool::resolveSlab` — lock-free routing (unlocked, O(1)):**
+   - `selectClassIndex(116, 16)` indexes the 256-byte `constexpr` lookup table
+     `detail::kClassIndexLut` (`(alloc_size - 1) >> 4`) in a single load to
+     return the `128B` rung index (`align=16/32/64` ladders all resolve via
+     `kClassIndexLut` with a single shift).
+   - Reads `slabs16[index].get()`. Every `std::unique_ptr<ISlab>` entry is
+     installed once in `Pool()` and never replaced or nulled, so **no Pool lock
+     exists or is acquired**. Each ladder’s rungs are `Slab<Alignment, Lock>`
+     instances (runtime `elem_size`; one type per ladder).
+   - Calls virtual `ISlab::allocateItem(alloc_size, alignment)` (one vtable dispatch;
+     monomorphic across rungs of the same alignment class).
+3. **Size-class `allocateItem` — size check & shard acquire (O(1)):**
+   - Checks `size <=` the engine’s elem size unlocked (throws
+     `std::invalid_argument` on misuse in all builds).
+   - **Single-threaded / unsharded fast path:** if `!kCanShard` (`NullLock`) or
+     secondary shards have not been initialized (`shard_dir_.secondary_shards == nullptr`),
+     acquires `primary_shard_.lock` directly (compiles away for `NullLock`).
+   - **Multi-threaded sharded path (`kCanShard`):** hashes the calling thread to
+     a home `shard_id ∈ [0, K)` and calls `try_lock()`; if contended, hops via
+     `allocateContended()` across up to `kMaxHopProbes` (8) shards (lazily
+     initializing `secondary_shards` once on first multi-threaded touch).
+4. **`Slab::tryAllocateInShardLocked` — Block selection (under `shard.lock`):**
+   - Reads `nblocks = shard.block_available_map_.size()` (plain `std::size_t`
+     load, avoiding a division by non-power-of-two `sizeof(Block)`). If `0`,
+     returns empty → Cold Path A.
+   - Resumes at next-fit cursor `(shard.alloc_cursor_block_, shard.alloc_cursor_slot_)`.
+   - **Hot check (O(1)):** tests `shard.block_available_map_.test(local_idx)`. If
+     set (the cursor Block has at least one free Slot), skips straight to
+     `allocateSlotFromBlockLocked`.
+   - **Warm fallback (`findAvailableBlockLocked`, O(blocks / 64)):** if the
+     cursor Block is full (or trimmed), scans `shard.block_available_map_`
+     forward from `local_idx + 1` and wraps `[0, local_idx)` using word-level
+     `DynBitset::find_next_set()` (`std::countr_zero` skips 64 full/trimmed
+     Blocks per word). Resets `slot_start = 0`. If no bit is set, returns empty
+     → Cold Path A.
+5. **`Slab::allocateSlotFromBlockLocked` / `Block::allocateSlot(slot_start)` — Slot acquisition (under `shard.lock`):**
+   - **Hot fast path (O(1), inlined into `Slab`):** checks
+     `slot_start < slots_per_block && isLive() && !isFull() && !freemap_.test(slot_start)`.
+     If clear, sets the bit (`freemap_.set(slot_start)`), increments
+     `live_count_`, and returns `slot_start`.
+   - **Warm fallback (`Block::allocateSlotSlow`, O(slots / 64)):** if `slot_start`
+     is already occupied, calls `SlotFreemap::find_next_clear(slot_start)`
+     (64-bit word scan + `std::countr_zero`) and wraps once within `[0, slot_start)`
+     before setting the bit and incrementing `live_count_`.
+6. **`Slab` — cursor, availability, live count & unlock (under `shard.lock`, O(1)):**
+   - Only on the non-full → full edge (`blk.isFull()`, O(1) via
+     `live_count_ == slots_per_block`), clears `shard.block_available_map_.reset(local_idx)`.
+   - Advances `(shard.alloc_cursor_block_, shard.alloc_cursor_slot_)` to the
+     next Slot (wrapping at `slots_per_block` and `nblocks`).
+   - Increments `++shard.live_allocs_`; on the one-time first-ever allocation in
+     this Slab (`!lifetime_active_`), calls `publishSlabActive()` to latch this
+     Slab's sticky bit in `PoolControlBlock::non_empty_slabs_` (**zero**
+     Pool-global atomics in steady state).
+   - Encodes `block_index = encodeBlockIndex(shard_id, local_idx)`
+     (`(local_idx << shard_bits) | shard_id`), populates
+     `AllocateItemResult{blk.slotAddress(item_index), block_index, item_index, blk.generation()}`,
+     and releases `shard.lock`.
+7. **`Pool::allocate` — publish header & optional stats (unlocked, O(1)):**
+   - Calls `detail::writeAllocHeader(...)`: under ASan unpoisons
+     `[slot_base, slot_base + alloc_size)`, then writes either the compact-8
+     routed header (`align 4/8` in `slabs16`), the fallback 8B header, or the
+     standard `header_size ≥ 16` header (`alloc_size`, `header_size`,
+     `kAllocMagic`, `block_generation`, `class_index`, `slot_index`,
+     `block_index`).
+   - When `SPALLOCATOR_POOL_COUNTERS` is enabled, updates optional per-pool
+     counters/HWMs. (No Pool-global `live_allocs_` atomic in default builds.)
+   - Returns `slot_base + header_size` (**user pointer**). Exclusive caller
+     ownership begins here.
+
+---
+
+### Allocate — Cold paths
+
+#### Cold Path A: Slab growth / trimmed-Block refill (`Slab::allocateSlow`)
+
+Entered when `tryAllocateInShardLocked` returns an empty result (`ptr == nullptr`, either first touch
+on a cold Shard or all live Blocks in that Shard are full):
+
+1. **Reserve global block budget & release `shard.lock`:**
+   - Releases `shard.lock` and calls `tryReserveBlockBudget()`, which atomically
+     claims one slot against `max_blocks` in `total_live_blocks_` (stealing an
+     empty Block's budget from another Shard if `total_live_blocks_ == max_blocks`
+     before throwing `std::out_of_range`). The reservation is guarded by
+     `BlockBudgetGuard` so any early return or exception releases it cleanly.
+2. **Allocate raw buffer outside all locks:**
+   - Declares `Block::RawBufferPtr staged_buf` *before* re-acquiring
+     `shard.lock` so any unused buffer is automatically freed *after*
+     `shard.lock` releases (both on normal return and on exception).
+   - Calls `Block::allocateRawBuffer()` (`::operator new[](block_bytes, align_val_t{Alignment})`)
+     **with no lock held**. Other threads freeing into this Shard or working on
+     other Shards are not stalled behind `malloc` / `mmap` / page faults.
+3. **Re-acquire `shard.lock` and double-check:**
+   - Calls `tryAllocateInShardLocked(shard, shard_id)` again. If another thread
+     freed a Slot or published a Block in this Shard while we were unlocked, we
+     consume that Slot immediately and return; `staged_buf` and the budget
+     reservation are released **after** `shard.lock` unlocks.
+4. **Publish buffer (`publishBlockBufferLocked`, under `shard.lock`):**
+   - First reserves `shard.address_index_` geometrically (`capacity * 2`,
+     amortized **O(1)**) before mutating any Shard container so appending
+     `{raw_buf, local_idx}` cannot throw.
+   - **Sub-path A1 — Refill a trimmed `Block` shell (`!shard.trimmed_blocks_.empty()`, O(1) amortized):**
+     - Pops `local_idx = shard.trimmed_blocks_.back()`.
+     - Appends `{raw_buf, local_idx}` to `shard.address_index_` (**O(1)**; clears
+       `shard.address_index_sorted_` only if `raw_buf < shard.address_index_.back().base`,
+       avoiding O(m²) shifts when OS addresses arrive in descending/LIFO order).
+     - Calls `shard.blocks_[local_idx].attachBuffer(raw_buf.release(), gen)`
+       (using and advancing `shard.next_block_generation_` to defeat ABA against
+       any stale pointer from the previous buffer at index `local_idx`), sets
+       `shard.block_available_map_.set(local_idx)`, and increments
+       `shard.live_block_count_`.
+   - **Sub-path A2 — Append a new `Block` (`shard.trimmed_blocks_.empty()`, O(1) amortized):**
+     - If `shard.blocks_.size() == shard.blocks_.capacity()`, grows
+       `shard.blocks_` geometrically (`capacity * 2`, amortized **O(1)**) and
+       reserves `shard.block_available_map_` *before* mutating any container
+       size so the final commit is non-throwing.
+     - Appends `{raw_buf, local_idx}` to `shard.address_index_` (**O(1)**),
+       calls `shard.blocks_.emplace_back(raw_buf.release(), gen)`,
+       `shard.block_available_map_.push_set()` (amortized **O(1)**), advances
+       `shard.next_block_generation_`, `++shard.live_block_count_`.
+   - Disarms `BlockBudgetGuard` (budget is now owned by the live Block).
+5. **Take Slot 0 (under `shard.lock`, O(1)):** sets cursor to
+   `(published_local_idx, 0)` and calls `allocateSlotFromBlockLocked` to claim
+   Slot 0, releases `shard.lock`, and returns to `Pool::allocate` step 7.
+
+#### Cold Path B: Oversized allocation (`SlabProxy`)
+
+When `alloc_size` exceeds the alignment class's maximum rung (e.g., `> 4096` for
+alignment class 16):
+
+- `resolveSlab` returns `&large_slab` (lock-free, **O(1)**).
+- `SlabProxy::allocateItem(alloc_size, alignment)` allocates directly via
+  aligned `operator new[]`
+  (`align_val_t{max(cache_line, request)}`) **outside** any lock, then briefly
+  takes `live_lock_` to increment `live_allocs_` (and latch its sticky bit in
+  `non_empty_slabs_` on first touch), returning
+  `{ptr, kInvalidBlockIndex, 0, 0}`.
+- `Pool::allocate` writes the front header (with `kHeaderLargeClassIndex` and
+  unused routing hints on `header_size ≥ 16`, or fallback 8B header on
+  `align 4/8`) and returns `ptr + header_size`. Free recovers Proxy align from
+  physical header width via the same `max(cache_line, width)` pairing.
+
+---
+
+### Deallocate — Hot path (`align ≥ 16` or compact-8 `slabs16`, O(1) indexed free)
+
+1. **`Pool::try_deallocate` — peek, validate & invalidate header (unlocked, O(1)):**
+   - Null pointer returns `true` immediately (`Pool::deallocate(nullptr)` is a
+     no-op).
+   - Calls `detail::decodeAndInvalidateAllocHeader(item, hdr, saved)`:
+     - Under ASan, briefly unpoisons the fixed peek window via
+       `detail::AsanHeaderState` so double-free/corrupt-header checks fail
+       cleanly instead of ASan-aborting first.
+     - Decodes either a **compact-8** header (`tag ∈ [0x80, 0x8F]` → `header_size = 8`,
+       `class_index = tag & 0x0F`, `block_index = packed >> 12`,
+       `slot_index = packed & 0xFFF`, `block_generation`) or a **standard**
+       header (tag literal `8`/`16`/`32`/`64` or `0x90`→128 → physical
+       `header_size`; `alloc_size`; and for `≥ 16` `class_index`, `block_index`,
+       `slot_index`, `block_generation`).
+     - Validates `magic == kAllocMagic`, range/alignment invariants, saves the
+       original header into `detail::SavedAllocHeader`, invalidates the header
+       in place (`magic = 0`, hints cleared, ASan-poisoned) to catch concurrent
+       double-frees early. Any mismatch fails closed (`false` from
+       `try_deallocate`, `std::invalid_argument` from `deallocate`, `std::abort`
+       from `PoolDeleter`).
+2. **`Pool::resolveSlabByIndex` — lock-free O(1) dispatch (unlocked, O(1)):**
+   - For compact-8 and standard `header_size ≥ 16` headers, indexes directly
+     into `slabs16` / `slabs32` / `slabs64` / `slabs128` (or `large_slab` when
+     `class_index == kHeaderLargeClassIndex`) without re-running
+     `selectClassIndex`. (Only fallback 8B headers route by `(alloc_size, 16)`.)
+   - Calls virtual `slab->deallocateItem(original_ptr, hdr.block_index, hdr.slot_index, hdr.block_generation, hdr.header_size)`.
+3. **`Slab::deallocateItem` — O(1) indexed fast path (under `shard.lock`):**
+   - Sees `has_index && has_gen` (`block_index != kInvalidBlockIndex && block_generation != 0`).
+   - Decodes `shard_id = decodeShardId(block_index)` and
+     `local_idx = decodeLocalBlockIndex(block_index)` (trivial bitmask + shift;
+     bounds-checks `shard_id` against active shards) and acquires `shard.lock`.
+   - **Zero `address_index_` lookup, zero integer division:**
+     1. Bounds check `local_idx < shard.block_available_map_.size()` (plain `size_t` load).
+     2. Direct index `auto& blk = shard.blocks_[local_idx]` (**O(1)**).
+     3. Verify `blk.isLive() && blk.generation() == block_generation` (rejects
+        trimmed shells, refilled-shell ABA, and cross-Slab/forged hints).
+     4. Verify `slot_index < slots_per_block && item == blk.slotAddress(slot_index)`
+        (**O(1)** exact slot geometry check — catches interior pointers and
+        corrupted `slot_index` without division or tree search).
+     5. Verify `blk.testSlot(slot_index)` (rejects already-free double-frees).
+     6. `blk.deallocateSlot(slot_index)` — clears the bit in `SlotFreemap` and
+        decrements `live_count_` (**O(1)**).
+     7. Full → non-full transition check: if `blk.liveCount() == slots_per_block - 1`,
+        sets `shard.block_available_map_.set(local_idx)` and re-primes
+        `shard.alloc_cursor_slot_ = slot_index` when
+        `shard.alloc_cursor_block_ == local_idx` (**O(1)**).
+     8. Decrements `--shard.live_allocs_`. Only on the rare
+        `shard.live_allocs_ == 0 && lifetime_.isHeapOwned()` edge does it call
+        `lifetime_.tryPinIfOrphanedHeapPool()` (preventing UAF if the last
+        `PoolHandle` already dropped on a `PoolHandle::create()` pool).
+   - Releases `shard.lock`. If `tryPinIfOrphanedHeapPool()` pinned an orphaned
+     heap-owned pool, `Pool::try_deallocate` completes retirement after
+     returning from `deallocateItem`. Empty Blocks stay mapped until
+     [`Pool::trim`](#trim-and-rss).
+4. **`Pool::try_deallocate` — rollback on error or finalize (unlocked, O(1)):**
+   - If `deallocateItem` threw (e.g., forged hint), calls
+     `detail::restoreAllocHeaderOnFailure(item, saved)` so the untouched live
+     Slot (and its prior ASan shadow state) stays valid, records fail stats, and
+     returns `false` (or throws in `Pool::deallocate`).
+   - Otherwise, if `deallocateItem` returned `true` (pinned orphaned heap pool),
+     calls `control_->release_handle_ref()`, which safely `delete`s the idle
+     `Pool` *after* `Pool` is done touching members.
+
+---
+
+### Deallocate — Cold paths
+
+#### Cold Path A: Unhinted free (direct `Slab::deallocateItem(ptr)` or fallback 8B header)
+
+When a caller invokes `Slab::deallocateItem(ptr)` directly with default sentinel
+hints (`kInvalidBlockIndex, 0, 0`) or frees a fallback unhinted 8-byte header
+(e.g., `SlabProxy` large `align 4/8` or custom builds exceeding compact-8 bit
+widths):
+
+- Note: partial hints (`has_index != has_gen`) are rejected immediately with
+  `std::invalid_argument` (fail closed).
+- Tail-calls `deallocateUnhinted(item)` (split out with `SPALLOCATOR_NOINLINE`
+  so the hinted `deallocateItem()` fast path stays compact with minimal prologue
+  spills while unhinted free still receives full `-O3` optimization).
+- `deallocateUnhinted(item)` scans active Shards (`0..active_shards - 1`),
+  calling `tryDeallocateUnhintedInShardLocked(shard, item)` under each
+  `shard.lock`:
+  - **Sub-path A1 — Single live Block (`shard.block_available_map_.size() == 1 && shard.blocks_[0].isLive()`, O(1)):**
+    range-checks `shard.blocks_[0].containsAddress(item)` directly without
+    touching `shard.address_index_`.
+  - **Sub-path A2 — Multi-Block (`findBlockForSlotLocked(shard, item)`, O(log m)):**
+    lazily runs `std::sort` on `shard.address_index_` once if any newly published
+    Blocks arrived out of ascending address order, then runs a contiguous binary
+    search over the flat `BlockAddrEntry` array (16 B/entry, cache-line dense)
+    and verifies `item ∈ [block_start, block_start + block_bytes)`.
+- Once the owning Block is located, computes `byte_offset = item - blk.buffer()`
+  and `item_index = byte_offset / ElemSize`, verifies exact slot alignment
+  (`item_index < slots_per_block && item == blk.slotAddress(item_index)`) to
+  reject interior pointers, verifies `blk.testSlot(item_index)`, calls
+  `blk.deallocateSlot(item_index)`, updates `shard.block_available_map_` on the
+  full → non-full edge, and decrements `shard.live_allocs_`.
+
+#### Cold Path B: Oversized free (`SlabProxy`)
+
+When `class_index == kHeaderLargeClassIndex` (or `alloc_size` exceeds the
+alignment class's max rung on fallback 8B), dispatch returns `&large_slab`.
+`SlabProxy::deallocateItem` ignores routing hints, calls aligned
+`operator delete[]` **outside** any lock, and briefly takes `live_lock_` to
+decrement `live_allocs_` (and check `lifetime_.tryPinIfOrphanedHeapPool()` if
+`live_allocs_` reaches `0` on a heap-owned pool).
 
 ### Footprint → class (default align → typically +16 header)
 
-| User N | Footprint | Size class |
-|--------|-----------|------------|
-| 16 | 32 | 32 |
-| 100 | 116 | 128 |
-| 128 | 144 | 192 |
-| 8 (explicit align 8) | 16 | 16 |
+| User N | Footprint | Size class | Free routing path |
+|--------|-----------|------------|-------------------|
+| 16 | 32 | 32 | O(1) indexed (`header_size = 16`) |
+| 100 | 116 | 128 | O(1) indexed (`header_size = 16`) |
+| 128 | 144 | 192 | O(1) indexed (`header_size = 16`) |
+| 8 (explicit align 8) | 16 | 16 | O(1) indexed compact-8 (`header_size = 8`, `slabs16`) |
 
 Always classify by **footprint**, not bare user size. Mis-estimating waste in
 tests or docs almost always means forgetting the header.
@@ -362,26 +707,25 @@ tests or docs almost always means forgetting the header.
 
 | Registry | When built | Contents |
 |----------|------------|----------|
-| `slabs16[12]` | With the pool (eager) | One size-class **Slab** per ladder rung; **never replaced/nulled** |
-| `slabs32` / `slabs64` | With the pool (eager) | Same shape for high-align alignment classes |
+| `slabs16[kLadder16Count]` (16 rungs) | With the pool (eager) | One size-class **Slab** per ladder rung (`16 … 4096`); **never replaced/nulled** |
+| `slabs32[kLadder32Count]` (16 rungs) | With the pool (eager) | High-align 32 ladder (`32 … 8192`); immutable after `Pool()` |
+| `slabs64[kLadder64Count]` (16 rungs) | With the pool (eager) | High-align 64 ladder (`64 … 16384`); immutable after `Pool()` |
 | `large_slab` | With the pool | Single `SlabProxy` instance |
 
 **Terminology (Slab vs Block vs Slot):** a **Slab** is the size-class engine for
-one `(ElemSize, Alignment)`. It owns zero or more **Blocks** (mapped chunks of
-Slots); each **Slot** is one `ElemSize` unit. Full glossary:
+one `(ElemSize, Alignment)`. It owns a durable index table of **Blocks**
+(`std::vector<Block<ElemSize, Alignment>>`), each owning one mapped chunk of
+equal **Slots** (or `nullptr` when trimmed). Full glossary:
 [terminology-glossary.md](terminology-glossary.md).
 
-**Phase 2 (private) done in code:** `allocateNewBlock`, `destroyBlockAt`,
-`block_bases` / `block_freemaps` / `block_available_map` / `block_bytes` /
-`max_blocks` / `slots_per_block` / `alloc_cursor_block_` / `selectBlockSize`.
-
-**Phase 3 (public) hard-renamed:** `getBlockCount`, `reclaimEmptyBlocks`,
-`findBlockForSlot`, `PoolLifetimeToken` (keep `PoolControlBlock`). Configure
-knobs `kSlabTargetBytes` / `SPALLOCATOR_SLAB_TARGET_*` still size Blocks
-(names kept). Prefer **Block** in prose.
+**Block accounting distinction:**
+- `Slab::getBlockCount()` returns `live_block_count_` — the number of **live
+  backing buffers** currently mapped (matches `getAllocatedMemory() / block_bytes`).
+- `Slab::getBlockCapacity()` returns `blocks_.size()` — the durable index table
+  length (live Blocks + trimmed shells awaiting O(1) refill).
 
 **Routing:** `resolveSlab(alloc_size, alignment_class)` runs `selectClassIndex`. A normal
-index picks a size-class Slab; `kSlabIndexNpos` means footprint exceeds that
+index picks a size-class engine; `kSlabIndexNpos` means footprint exceeds that
 alignment class’s max → `large_slab`. Lookups are **lock-free**.
 
 **Cold-start Blocks:** every Slab exists after `Pool()`, but only some map a
@@ -395,9 +739,9 @@ first Block at construction. Policy (override via `-D` / `./configure`):
 Defaults bias warm Blocks toward the small-object call-rate band; see
 [Ladder and prealloc sizing](#ladder-and-prealloc-sizing-empirical-context).
 
-Other Slabs stay at zero Blocks until the first `allocateItem` (under the
-per-slab lock). `trim` only reclaims empty **Blocks** inside Slabs — never
-registry indices.
+Other Slabs stay at zero live Blocks until the first `allocateItem` (via
+`allocateSlow()`). `trim` only detaches empty **Block** backing buffers inside
+Slabs — never registry indices.
 
 `selectClassIndex` is a pure classification helper: usable from
 tests and constexpr-friendly call sites, and shared by allocate and free so both
@@ -407,42 +751,105 @@ paths agree on the ladder.
 
 ## Slab strategy
 
-Each `Slab<ElemSize, Alignment, Lock = DefaultSlabLock>` is a **fixed-size recycler** for one rung of
+Each `Slab<Alignment, Lock = DefaultSlabLock>` is a **fixed-size recycler** for one rung of
 one alignment class.
 
-**Owns**
+### `Block<ElemSize, Alignment>` (`spallocator/impl/block.hpp`)
 
-- Zero or more equally sized **Blocks** (`block_bytes` from
-  `selectBlockSize`: exact pack of
-  `max(kSlabTargetMultiplier, kSlabTargetBytes / ElemSize)` Slots; defaults
-  **8 KiB** target / **16** min Slots, overridable at compile time via
-  `./configure --with-slab-target-*`)
-  when `ElemSize < 1_KB`, otherwise a small multiple of `ElemSize`)  
-- At most `kMaxClassBytes / block_bytes` Blocks (default **4 GiB** class
-  cap; `./configure --with-max-class-mib`)  
-- Per-Block freemap of Slots  
-- Growable availability map (`DynBitset`) across Blocks  
-- `base_address_map` for free  
-- Its own per-slab `Lock` (`MLVLIB_NO_UNIQUE_ADDRESS Lock slab_lock`, defaulting to `DefaultSlabLock` = `mlvlib::SpinLock`)  
+Each Block is a non-copyable, `noexcept`-movable RAII value stored inside
+`Slab::blocks_`:
 
-**Invariants (informal)**
+- `std::byte* buffer_` — aligned backing chunk of `block_bytes` bytes (`nullptr`
+  when trimmed into an empty shell)
+- `std::uint16_t generation_` — non-zero monotonic tag assigned on attach/refill
+  (`0` when trimmed); defeats ABA when a trimmed index is reused
+- `std::uint16_t live_count_` — exact count of occupied Slots (`O(1)` `isEmpty()`
+  and `isFull()`, avoiding multi-word freemap scans on edge checks)
+- `SlotFreemap<slots_per_block> freemap_` — fixed `uint64_t` word array
+  (`1 = occupied`, `0 = free`)
 
-- `ElemSize` is a multiple of `Alignment`; `Alignment ∈ {16,32,64}`  
-- Every in-use freemap bit corresponds to a live user allocation whose slot base
+`block_bytes` comes from `selectBlockSize<ElemSize>()`: exact pack of
+`max(kSlabTargetMultiplier, kSlabTargetBytes / ElemSize)` Slots with zero tail
+padding (defaults: **8 KiB** target, **16** minimum Slots; overridable via
+`./configure --with-slab-target-*`). `slots_per_block` is `static_assert`ed to
+fit in `uint16_t` so `slot_index` fits cleanly in the 16-byte Pool header.
+
+### `Slab` state
+
+For thread-safe lock policies (`kCanShard == true`), `Slab` partitions storage
+across `K` cache-line-aligned **Shards** (`primary_shard_` inline as Shard 0
+plus a lazily allocated `DynamicShardDir` holding Shards `1..K-1`, where `K`
+defaults to `clamp(bit_ceil(2 * hardware_concurrency()), 8, 64)` or
+`SPALLOCATOR_SLAB_SHARDS`). For `mlvlib::NullLock` (`kCanShard == false`),
+`EmptyShardDir` compiles out the directory (`K = 1`).
+
+Inside each **`Shard`**, members are ordered **hot-first** so the
+allocate/deallocate hot fields stay in the leading cache line (64 B aligned
+when `kCanShard`) while growth/trim/unhinted-lookup metadata sits behind them:
+
+- `MLVLIB_NO_UNIQUE_ADDRESS Lock lock` — per-shard lock (defaults to
+  `DefaultSlabLock` = `mlvlib::SpinLock`, zero bytes for `NullLock` in `NDEBUG`)
+- `std::vector<Block<ElemSize, Alignment>> blocks_` — durable local index table
+  (`local_idx` never shifts on trim; geometric capacity growth on append)
+- Next-fit cursor `(alloc_cursor_block_, alloc_cursor_slot_)`
+- `std::uint64_t live_allocs_` — live allocation count in this Shard (summed by
+  `Pool::live_allocation_count()` / retirement checks; no Pool-global atomic)
+- `next_block_generation_` (`uint16_t` wrapping `1..65535`, skipping `0`) and
+  `address_index_sorted_`
+- `DynBitset block_available_map_` — 1 bit per `blocks_` entry (`1` iff live AND
+  has at least one free Slot; trimmed and full Blocks both have `0`)
+- `live_block_count_` (across all Shards, `total_live_blocks_` is capped at
+  `max_blocks = kMaxClassBytes / block_bytes`, default **4 GiB** class cap)
+- `std::vector<BlockAddrEntry> address_index_` — compact 16 B/entry flat array
+  mapping live `buffer_` base → durable `uint32_t local_idx` (O(1) append on
+  publish, lazily sorted on first unhinted lookup if out of order; used only by
+  unhinted frees and `findBlockForSlot()`)
+- `std::vector<std::uint32_t> trimmed_blocks_` — LIFO list of trimmed `Block`
+  indices ready for **O(1) refill** on the next growth
+
+At the `Slab` level: `primary_shard_`, `shard_dir_` (`DynamicShardDir` or empty
+`EmptyShardDir`), `total_live_blocks_` (atomic budget across shards), and
+`lifetime_` (`SlabLifetimeHook` binding this Slab's sticky bit in
+`PoolControlBlock::non_empty_slabs_`).
+
+Cold slow paths (`Block::allocateSlotSlow`, `Slab::findAvailableBlockLocked`,
+`Slab::allocateSlow`, `Slab::initSecondaryShards`, `Slab::publishSlabActive`,
+and out-of-line `detail::throw*` helpers) are annotated with
+`SPALLOCATOR_COLD_NOINLINE` so exception construction / `std::format` IR and
+landing pads stay out of `allocateItem()` and `deallocateItem()` — see
+[Hot/cold codegen & `SPALLOCATOR_*INLINE` macros](#hotcold-codegen--spallocator_inline-macros)
+for details.
+
+**Invariants**
+
+- `ElemSize` is a multiple of `Alignment`; `Alignment ∈ {16, 32, 64}`  
+- `shard.block_available_map_.size() == shard.blocks_.size()` at all quiescent
+  points under `shard.lock`  
+- `shard.block_available_map_.test(i)` is `1` iff
+  `shard.blocks_[i].isLive() && !shard.blocks_[i].isFull()`  
+- `shard.live_block_count_ == shard.address_index_.size()`  
+- Every live `Block`'s encoded index `(local_idx << shard_bits) | shard_id`
+  remains constant while live (no swap-with-last); trimming detaches `buffer_`
+  and bumps `generation_` on refill  
+- Every set freemap bit corresponds to a live user allocation whose slot base
   the pool wrapped with a header  
-- Block count only shrinks via reclaim/trim, not via ordinary free  
 
-**Growth:** if no Block has a free Slot, allocate another Block
-(`allocateNewBlock`), zero/init its freemap, register its base, set its
-availability bit. **Monotonic by default:** a fully empty Block is *not*
-returned to the OS on the last free — see [Trim and RSS](#trim-and-rss).
+**Growth:** when no live Block in the target Shard has a free Slot,
+`allocateSlow()` reserves block budget and allocates a raw backing buffer
+**outside** all shard locks, re-acquires `shard.lock` and double-checks, then
+publishes it either by refilling a trimmed shell from `trimmed_blocks_` or
+appending a new `Block` to `blocks_`. **Monotonic by default:** a fully empty
+Block is *not* returned to the OS on the last free — see [Trim and RSS](#trim-and-rss).
 
 ### `SlabProxy`
 
 Large / overflow path behind the same `ISlab` interface:
 
-- `allocateItem` → aligned `new[]`  
-- `deallocateItem` → `delete[]` (no freemap, no retention)  
+- `allocateItem` → aligned `new[]` outside any lock, then increments
+  `live_allocs_` under `live_lock_`; returns sentinel hints
+  (`kInvalidBlockIndex, 0, 0`)  
+- `deallocateItem` → aligned `delete[]` outside any lock, then decrements
+  `live_allocs_` under `live_lock_` (no freemap, no retention)  
 - No address map: each allocation is standalone  
 
 The pool still attaches the usual header on the returned user pointer so free
@@ -453,98 +860,121 @@ footprint + alignment-class max.
 
 ## Bitset tracking
 
-Two levels of bits, both owned by the **Slab** (not the Pool):
+Two levels of bits, owned per **Shard** (`DynBitset`) and per **Block**
+(`SlotFreemap`):
 
-| Structure | Scope | Role |
-|-----------|-------|------|
-| Slot freemap | Per Block | Bit per Slot: free vs in use |
-| `DynBitset` availability | Per `Slab` object | Bit per live Block: “has free capacity?” |
+| Structure | Owner | Word scan | Role |
+|-----------|-------|-----------|------|
+| `SlotFreemap<N>` | Per `Block` | `find_next_clear(start)` via `std::countr_zero` (**O(slots / 64)**) | Bit per Slot: `1` = occupied, `0` = free |
+| `DynBitset` (`block_available_map_`) | Per `Shard` | `find_next_set(start)` (`std::countr_zero`) & `find_prev_set(before)` (`std::countl_zero`) (**O(blocks / 64)**) | Bit per `blocks_` entry: `1` iff live AND has free capacity (`0` if full or trimmed) |
 
-`DynBitset` grows with live Block count — empty size classes do not embed a
-fixed ~128 KiB phantom map (an earlier fixed-bitset design paid that tax even
-when idle).
+`DynBitset` grows geometrically with `blocks_.size()` — empty size classes do
+not embed a fixed ~128 KiB phantom map (an earlier fixed-bitset design paid that
+tax even when idle).
 
-### Alloc path (conceptual)
+### Why next-fit + word/CTZ (not intrusive freelist)?
 
-1. Resume at the Slab’s **next-fit cursor** `(block_index, slot_index)`  
-2. Skip Blocks whose availability bit is clear (full)  
-3. Find the next clear freemap bit at or after the cursor via **word scan +
-   `std::countr_zero`** (portable CTZ; same hardware class as libstdc++
-   `bitset::_Find_next`, without relying on that GNU extension). If the forward
-   scan misses and the cursor was mid-Block, **wrap once within that Block**
-   before moving on  
-4. Set the bit; if the Block is now full, clear its availability bit  
-5. Advance the cursor past the taken Slot; return
-   `base + bit_index * ElemSize` as the slot base  
-6. If a full wrap of live Blocks finds nothing: grow (`allocateNewBlock`), point
-   the cursor at the new Block, retry  
-
-`reclaimEmptyBlocks` / `destroyBlockAt` **reset** the cursor to `(0,0)` because
-swap-with-last can invalidate Block indices.
-
-### Free path (conceptual)
-
-1. Map slot base → Block via address lookup  
-2. Compute bit index from offset within the Block  
-3. Reject if already free or not an exact Slot boundary  
-4. Clear freemap bit; set availability bit (Block has room again)  
-
-Free does **not** move the alloc cursor (next-fit does not require it).
-
-### Why next-fit + CTZ (not freelist)?
-
-Bitsets stay the single source of truth for occupancy and “is full?”.
-Next-fit removes repeated re-scans of already-occupied low bits under typical
-LIFO/local churn; word/CTZ search makes a cold scan **O(slots / word_bits)**
-instead of one `test()` per Slot. An intrusive freelist can make alloc strictly
-O(1) but duplicates free-set state and complicates trim’s swap-with-last — keep
-it as a profile-driven follow-on if cursors are not enough.
+Bitsets stay the single source of truth for occupancy and double-free detection,
+while `Block::live_count_` makes `isEmpty()` / `isFull()` **O(1)** without
+scanning words. Next-fit keeps the common LIFO / sequential alloc path strictly
+**O(1)** (`!freemap_.test(slot_start)`), and 64-bit word/CTZ search makes cold
+scans **O(slots / 64)** inside a `Block` and **O(blocks / 64)** across `Block`s.
+An intrusive freelist duplicates free-set state and touches cold payload memory
+on every alloc/free; keep it as a profile-driven candidate only if profiles
+show bitset scans dominating.
 
 ---
 
 ## Address lookup
 
-On free, the Slab must answer: which **Block** owns this **slot base**?
+On free, the Slab must locate the owning **Shard**, **Block**, and **Slot** for
+`slot_base`:
 
-Blocks are intervals `[base, base + block_bytes)`. The implementation keeps
-a `std::map` keyed by Block base and uses interval logic (`upper_bound` then
-step back to the candidate owner). Cost **O(log m)** in the number of Blocks
-for that size class.
+- **Primary path (`Pool` with `align ≥ 16` or compact-8 `slabs16` `align 4/8`):**
+  **O(1) direct indexed lookup** — decodes `(shard_id, local_idx)` from
+  `block_index`, indexes `shard.blocks_[local_idx]`, and verifies in O(1)
+  against `blk.isLive()`, `blk.generation() == block_generation`, and
+  `slot_index < slots_per_block && item == blk.slotAddress(slot_index)`.
+  `address_index_` is **never touched** on this path.
+- **Fallback path (direct unhinted `Slab` calls, fallback 8B headers, and
+  `findBlockForSlot()`):** Blocks occupy half-open intervals
+  `[base, base + block_bytes)`. Each Shard's `address_index_`
+  (`std::vector<BlockAddrEntry>`, 16 B per live Block) maps each live Block's
+  base address to its durable `uint32_t local_idx` without per-node heap
+  allocations or red-black-tree pointer chasing:
+  - **O(1)** direct `shard.blocks_[0]` check in
+    `tryDeallocateUnhintedInShardLocked` when
+    `shard.block_available_map_.size() == 1 && shard.blocks_[0].isLive()`.
+  - **O(log m)** contiguous binary search (`upper_bound` style, checking
+    `slot_base ∈ [block_start, block_end)`) when `m > 1`. New Blocks are
+    appended in **O(1)** during growth and lazily sorted once on the first
+    locked unhinted lookup if any OS backing addresses arrived out of order.
 
-| Approach | Trade-off |
-|----------|-----------|
-| `std::map` (current) | Clear correctness; flexible growth/trim |
-| Hash of bases | Faster exact-base lookup; awkward if you must prove interval membership |
-| Sorted vector | Better locality; insert/delete under growth/trim more expensive |
-
-Chosen for correctness at typical Block counts; denser structures are a
-profile-driven follow-on if free shows up hot.
+| Lookup path | Cost | When used |
+|-------------|------|-----------|
+| Header hint (`block_index`, `slot_index`, `gen`) | **O(1)** | Default `Pool` (`align ≥ 16`) and compact-8 `slabs16` (`align 4/8`) |
+| Single-Block fast path (`m == 1`) | **O(1)** | Direct unhinted `Slab` / fallback 8B, 1 live Block in Shard |
+| Flat `address_index_` binary search (`m > 1`) | **O(log m)** | Direct unhinted `Slab` / fallback 8B, multiple live Blocks in Shard |
 
 ### Interior pointers
 
 The freemap bit corresponds to an **exact** slot base. Freeing
 `user_ptr + 1`, a mid-slot address, or a pointer into padding must not clear a
-neighbor’s bit. `deallocateItem` rejects those with `invalid_argument` after
-lookup. Combined with pool header validation, this is how accidental interior
-frees fail loudly instead of corrupting the freemap.
+neighbor’s bit:
 
-Trim/reclaim updates the map when Blocks are destroyed (swap-with-last style
-bookkeeping keeps indices consistent — see code).
+- On the hinted path, `item == blk.slotAddress(slot_index)` rejects any offset
+  mismatch in **O(1)** without integer division.
+- On the unhinted path, `item_index = (item - block_start) / ElemSize` followed
+  by `item == blk.slotAddress(item_index)` rejects any misaligned/interior
+  address.
+
+Combined with pool header validation, accidental interior frees fail loudly
+(`std::invalid_argument` / `false` / `std::abort` per API) instead of corrupting
+the freemap.
 
 ---
 
 ## Trim and RSS
 
-Ordinary free returns a **Slot** to a freemap. It does not shrink the process
-image. Peak RSS after a burst therefore tends to stick until something reclaims
-empty **Blocks**.
+Ordinary free returns a **Slot** to a `Block`'s `SlotFreemap`. It does not
+shrink the process image. Peak RSS after a burst therefore tends to stick until
+the caller explicitly invokes `Pool::trim()`.
 
 | Mechanism | Layer | Behavior |
 |-----------|-------|----------|
-| Ordinary free | Slab | Slot free; empty Block stays mapped |
-| `Slab::reclaimEmptyBlocks(keep_min)` | Slab | Deletes fully empty **Blocks** (swap-with-last); retains ≥ `keep_min` |
-| `Pool::trim(keep_min)` | Pool | Walks size-class Slabs and asks each to reclaim; domain policy knob |
-| `SlabProxy` free | Proxy | Memory returned immediately every time |
+| Ordinary free | `Slab` / `Block` | Clears Slot bit; empty `Block` stays mapped |
+| `Slab::reclaimEmptyBlocks(keep_min)` | `Slab` | Synchronously scans active Shards **high-to-low** (draining secondary shards to 0 while Shard 0 keeps `keep_min` total live Blocks), scans each Shard's `block_available_map_` high-to-low via `find_prev_set`, detaches empty `Block` buffers, pops trailing trimmed `Block` shells (with 4× hysteresis shrink), and **frees the raw buffers outside all shard locks** |
+| `Pool::trim(keep_min)` | `Pool` | Walks all size-class engines synchronously and calls `reclaimEmptyBlocks(keep_min)`; domain policy knob |
+| `SlabProxy` free | `SlabProxy` | Memory returned immediately every time |
+
+**Durable indices vs swap-with-last (no background thread):**
+- Earlier revisions used swap-with-last during `reclaimEmptyBlocks`, which
+  renumbered surviving Blocks and prevented storing a stable `block_index` in
+  allocation headers.
+- With durable indices, trimming an empty `Block` detaches its ≥8 KiB backing
+  buffer (`blk.detachBuffer()` → `buffer_ = nullptr`, `generation_ = 0`),
+  clears its bit in `shard.block_available_map_`, pushes `local_idx` onto
+  `shard.trimmed_blocks_`, and batch-removes detached entries from
+  `shard.address_index_` in one linear `std::erase_if` pass. Surviving live
+  Blocks keep their exact encoded `block_index` unchanged.
+- **Trailing-shell compaction in `trim()` only (never on `deallocateItem`):**
+  `reclaimEmptyBlocks` drains secondary shards high-to-low first (so idle
+  secondary shards return to 0 Blocks while Shard 0 retains `keep_min`), scans
+  empty Blocks high-to-low (`find_prev_set`) inside each Shard, then
+  synchronously pops all trailing `!isLive()` `Block` shells from
+  `shard.blocks_` (and `shard.block_available_map_`), prunes those indices from
+  `shard.trimmed_blocks_`, and applies best-effort `shrink_to_fit()` with 4×
+  hysteresis once `blocks_.capacity() > 64`. If a Shard is completely idle with
+  its sole empty Block stranded above trimmed shells (e.g., after a high-index
+  straggler was later freed), `trim()` relocates that empty buffer to index `0`
+  with a freshly bumped `generation_` (zero OS heap calls) and pops all
+  remaining shells. Interior trimmed shells below a still-live higher-index
+  Block stay at ~24–80 B for O(1) refill until the tail becomes empty and
+  `trim()` runs again. Because `next_block_generation_` is monotonic per Shard,
+  re-appending or relocating an index still rejects stale routing hints.
+- **No cleanup thread is spawned.** Both backing-buffer reclamation (outside
+  all shard locks) and trailing-shell compaction run synchronously inside
+  `Pool::trim()` — never during ordinary `deallocateItem()`.
 
 **Why monotonic default?** Alloc/free churn should not mmap/munmap thrash; the
 next burst stays warm. **Why expose trim on the pool?** “This shard is quiet —
@@ -552,12 +982,13 @@ give memory back” is a **domain** decision. The Pool knows the registry; each
 Slab knows which Blocks are empty.
 
 `keep_min` is per size class and clamped to at least 1 so a class does not
-oscillate between “zero Blocks” and “allocate a Block on every hit.”
+oscillate between “zero live Blocks” and “allocate a Block on every hit.”
 
 ### Accounting
 
-`getAllocatedMemory()` sums **retained size-class Block bytes** across the
-pool’s Slabs. It is not:
+`getAllocatedMemory()` sums **live size-class `Block` buffer bytes**
+(`live_block_count_ * block_bytes`) across the pool’s Slabs (trimmed shells
+contribute `0` bytes). It is not:
 
 - a live “bytes currently checked out to clients” gauge  
 - inclusive of in-flight `SlabProxy` blocks (those are not retained in the
@@ -682,9 +1113,14 @@ Types live in `pool_lifetime.hpp` (pulled in by `pool.hpp`). Methods that
 in `pool.hpp` after `class Pool` is complete.
 
 Every `Pool` is paired with a heap-allocated **`PoolControlBlock`**: alive flag,
-`live_allocs`, `handle_refs`, `block_refs`, and a back-pointer to the `Pool`.
-The control block can outlive the `Pool` (e.g. a `PoolHandle` still held after
-arena `~Pool`) so observers can see `!alive` safely.
+sticky 64-bit `non_empty_slabs_` mask (bits 0..47 = class 16/32/64, 48..62 =
+class 128, 63 = large), `retire_epoch_`, `handle_refs`,
+`block_refs`, and a back-pointer to the `Pool` (packed into a single 64-byte
+cache line). Live-allocation counts are **dispersed** per `Slab::Shard`
+(`live_allocs_`) and `SlabProxy` (`live_allocs_` under `live_lock_`) so normal
+allocates/frees perform **zero** Pool-global atomic RMWs. The control block can
+outlive the `Pool` (e.g. a `PoolHandle` still held after arena `~Pool`) so
+observers can see `!alive` safely.
 
 ### Heap-owned vs not
 
@@ -694,7 +1130,7 @@ one question only: *may this runtime automatically `delete` the `Pool` object?*
 | How the `Pool` was born | `heap_owned_` | Who destroys the `Pool`? |
 |-------------------------|---------------|---------------------------|
 | Stack / `unique_ptr<Pool>` / `new Pool` without `create` | **false** (default) | Caller: `~Pool` on scope exit, `delete`, etc. |
-| `PoolHandle::create()` | **true** | Runtime: when `handle_refs == 0` **and** `live_allocs == 0` |
+| `PoolHandle::create()` | **true** | Runtime: when `handle_refs == 0` **and** `live_allocation_count() == 0` |
 
 `Pool`’s constructor always builds a control block with `heap_owned_ == false`.
 Only `PoolHandle::create()` flips the flag:
@@ -707,15 +1143,20 @@ Only `PoolHandle::create()` flips the flag:
 `PoolHandle` and bumps `handle_refs`, but it **does not** set `heap_owned_`.
 Dropping those handles never `delete`s the stack object.
 
-### Retirement gate (`try_retire`)
+### Retirement gate (`release_handle_ref` + orphaned-free pin)
 
-Last handle drop and last successful free both call `try_retire()`:
-
-1. If `!heap_owned_` → return immediately (stack / caller-owned pools).  
-2. If `handle_refs != 0` or `live_allocs != 0` → not idle.  
-3. Else CAS `alive` true→false, re-check counts, then return the `Pool*` for
-   `delete` (caller deletes; on the free path that may be `delete this` after
-   `try_deallocate` finishes touching members).
+1. Each `Slab` / `SlabProxy` latches its disjoint bit in
+   `PoolControlBlock::non_empty_slabs_` once on its first allocation via
+   `SlabLifetimeHook::publishActive()`.
+2. When the last `PoolHandle` drops (`release_handle_ref()`), if `heap_owned_`
+   is true it scans only the Slabs whose bit is set in `non_empty_slabs_` to
+   check `Pool::live_allocation_count() == 0`; if idle (and `handle_refs` and
+   `retire_epoch_` did not advance), it marks the pool dead and `delete`s it.
+3. On free, only on the rare edge where a `Shard` (or `SlabProxy`) transitions
+   `live_allocs_` to `0` on a `heap_owned_` pool, `SlabLifetimeHook::tryPinIfOrphanedHeapPool()`
+   temporarily pins `handle_refs` if `handle_refs == 0`, so `Pool::try_deallocate`
+   can safely drop that pin via `release_handle_ref()` *after* unwinding out of
+   `Slab::deallocateItem` and trigger the idle retirement check.
 
 So the distinction is **not** “was the `Pool` allocated with `new`?” (a raw
 `new Pool` is still not heap-owned for auto-retire). It is **explicitly
@@ -814,21 +1255,40 @@ Teaching narrative: [CONCEPTS.md](CONCEPTS.md#observing-lifetime-without-owning)
 
 ## Thread safety & lock ordering
 
-Concurrency is layered the same way as ownership: **pool** locks protect the
-directory of backends; **slab** locks protect slot metadata inside one size
-class. Different classes can run in parallel after routing. Separate `Pool`
-instances share no locks — isolation is free at the domain boundary.
+Concurrency follows the pool-vs-slab split: **`Pool` routing is lock-free**
+because all alignment-class Slab registries (`slabs16`, `slabs32`, `slabs64`)
+are installed eagerly in `Pool()` and remain immutable for the pool’s lifetime.
+Inside each thread-safe **`Slab`**, storage is partitioned across `K`
+cache-line-aligned **`Shard`s** (`primary_shard_` inline + lazily allocated
+secondary shards with `try_lock()` shard hopping under contention), each with
+its own `Lock` protecting its `blocks_`, `block_available_map_`,
+`trimmed_blocks_`, `address_index_`, `live_allocs_`, and cursor. Different size
+classes—and threads hitting different shards within the same size class—run in
+parallel with zero shared lock contention, and separate `Pool` instances share
+no locks at all.
 
 | Lock | Protects | Hold time intent |
 |------|----------|------------------|
-| Per-`Slab` `Lock` (`DefaultSlabLock` or `Pool(std::in_place_type<Lock>)`) | Freemap, availability, address map, Block growth | Brief — bit ops, map update, optional first-Block map |
+| Per-`Shard` `Lock` (`DefaultSlabLock` or `Pool(std::in_place_type<Lock>)`) | `blocks_`, `SlotFreemap`s, `block_available_map_`, `trimmed_blocks_`, `address_index_`, `live_allocs_`, cursor | Brief — bit ops, O(1) array index / O(log m) flat binary search; **never** holds OS `new[]` / `delete[]` |
+| `SlabProxy::live_lock_` | `SlabProxy::live_allocs_` | Brief integer increment/decrement around unlocked OS `new[]` / `delete[]` |
 
-Pool no longer holds registry locks: all alignment-class Slabs are installed in `Pool()`
-and the directory is immutable for the pool lifetime.
+**No OS heap calls under any shard lock:**
+- **Growth (`Slab::allocateSlow`):** `shard.lock` is released before reserving
+  global block budget (`tryReserveBlockBudget()` / `BlockBudgetGuard`) and
+  calling `Block::allocateRawBuffer()` (`::operator new[]`). The buffer is
+  staged in a `Block::RawBufferPtr` declared *before* re-acquiring
+  `shard.lock`; after re-locking, `Slab` double-checks
+  `tryAllocateInShardLocked` before publishing via `publishBlockBufferLocked`.
+  Any redundant or exception-aborted buffer is freed by `~RawBufferPtr()`
+  **after** `shard.lock` releases.
+- **Trim (`Slab::reclaimEmptyBlocks`):** empty backing buffers are detached and
+  collected into a local `to_free` vector under each `shard.lock` (one shard
+  locked at a time, high-to-low); the actual `Block::freeRawBuffer()`
+  (`::operator delete[]`) calls run **after** all shard locks are released.
 
 ### Compile-time lock policy selection
 
-`Slab<ElemSize, Alignment, Lock = DefaultSlabLock>` is parameterized over any
+`Slab<Alignment, Lock = DefaultSlabLock>` is parameterized over any
 `mlvlib::BasicLockable` (`mlvlib/lock_traits.hpp`). Because `Pool` stores slabs
 behind `std::unique_ptr<ISlab>`, `Pool` itself stays non-templated while still
 supporting both build-wide and per-pool lock selection:
@@ -840,14 +1300,16 @@ supporting both build-wide and per-pool lock selection:
 
 Key design points:
 
-- **Zero overhead for `NullLock`:** `slab_lock` is declared last with
-  `MLVLIB_NO_UNIQUE_ADDRESS`, so `mlvlib::NullLock` adds zero bytes to `Slab` in
-  `NDEBUG` builds and `std::scoped_lock<NullLock>` compiles away completely.
-- **Debug precondition checks:** internal helpers that require the slab lock
-  (`allocateNewBlock`, `destroyBlockAt`) call `mlvlib::assert_lock_held(slab_lock)`,
-  which verifies current-thread ownership in `!NDEBUG` builds for introspectable
-  locks (`SpinLock`, `NullLock`) and compiles to a no-op for `std::mutex` and in
-  `NDEBUG`.
+- **Zero overhead for `NullLock`:** `Shard::lock` uses `MLVLIB_NO_UNIQUE_ADDRESS`
+  and `kCanShard` is `false` for `NullLock`, so `EmptyShardDir` compiles out all
+  sharding (`K = 1`), `NullLock` adds zero bytes in `NDEBUG` builds, and
+  `std::scoped_lock<NullLock>` compiles away completely.
+- **Debug precondition checks:** internal helpers that require the shard lock
+  (`publishBlockBufferLocked`, `tryAllocateInShardLocked`,
+  `allocateSlotFromBlockLocked`, `findAvailableBlockLocked`) call
+  `mlvlib::assert_lock_held(shard.lock)`, which verifies current-thread
+  ownership in `!NDEBUG` builds for introspectable locks (`SpinLock`,
+  `NullLock`) and compiles to a no-op for `std::mutex` and in `NDEBUG`.
 - **Metadata without leaking the template:** `ISlab` and `Pool` expose
   `isThreadSafe()` and `lockPolicyName()` (driven by `mlvlib::lock_traits<Lock>`),
   allowing tests, benchmarks, and callers to guard concurrent paths explicitly.
@@ -858,13 +1320,20 @@ Key design points:
 
 ### Ordering intent
 
-- Common allocate / free (any alignment class): lock-free resolve → `Slab::slab_lock` (slot /
-  block growth)  
-- Avoid nesting unrelated slab locks across classes unless a future API requires
-  it (today’s hot path never does)  
+- **Common allocate / free (any alignment class):** lock-free `Pool::resolveSlab`
+  / `resolveSlabByIndex` → single `Shard::lock` (never nested across shards or
+  classes).
+- **Cold growth (`allocateSlow`):** `shard.lock` → unlock → budget reserve &
+  `new[]` → re-lock `shard.lock` → publish & take Slot → unlock → optional
+  redundant `delete[]`.
+- **Trim (`Pool::trim`):** acquires one `Shard::lock` at a time (high-to-low
+  across shards), never two concurrently, and calls `delete[]` after releasing
+  all shard locks.
+- **`SlabProxy` (oversized):** OS `new[]` / `delete[]` run unlocked; brief
+  `live_lock_` only for `live_allocs_` accounting.
 
-Exact sequences live in `pool.hpp` / `pool_lifetime.hpp` / `impl/slab.hpp` — treat those as source of
-truth if this summary drifts.
+Exact sequences live in `pool.hpp` / `pool_lifetime.hpp` / `impl/block.hpp` /
+`impl/slab.hpp` — treat those as source of truth if this summary drifts.
 
 ### Client-facing notes
 
@@ -979,21 +1448,22 @@ checks — do not mix debug and release TUs against the same `SpinLock` layout.
 
 ### Complexity
 
-| Operation | Amortized | Notes |
-|-----------|-----------|-------|
-| Alloc (size class) | O(1) | Next-fit cursor; cold scan O(slots / 64) via CTZ |
-| Free (size class) | O(log m) | Address map; m = Blocks in that Slab |
-| `selectClassIndex` | O(1) | Ladder of compares |
-| `SpinLock` uncontended | O(1) | Single atomic |
-| `SpinLock` contended | depends | Spin → sleep backoff → `wait` |
-| `SlabProxy` alloc/free | OS dependent | No slot freemap |
-| `trim` | O(classes × Blocks) | Quiet-path; resets next-fit cursors |
+| Operation | Hot / Amortized | Cold / Worst-case | Notes |
+|-----------|-----------------|-------------------|-------|
+| `Pool::resolveSlab` (`selectClassIndex`) | **O(1)** | **O(1)** | Lock-free 256-byte `constexpr` LUT (`detail::kClassIndexLut`) + immutable array index |
+| Alloc (size class, warm) | **O(1)** | **O(blocks/64 + slots/64)** | Per-Shard next-fit cursor fast path; CTZ word scans in `DynBitset` & `SlotFreemap` |
+| Alloc (size class, grow / refill) | **O(1)** amortized + OS `new[]` | **O(1)** amortized + OS `new[]` | `new[]` runs **outside** all shard locks; `trimmed_blocks_` refill or geometric `blocks_` append + O(1) `address_index_` append |
+| Free (`Pool`, `align ≥ 16` or compact-8 `slabs16`) | **O(1)** | **O(1)** | Direct `resolveSlabByIndex` + `(shard_id, local_idx)` + generation + exact slot address check; **zero address-index lookup, zero division** |
+| Free (direct unhinted `Slab` / fallback 8B) | **O(1)** (`m = 1`) | **O(shards × log m)** (`m > 1`) | Single-Block range check when `m = 1`; lazy-sorted flat `address_index_` binary search + `offset / ElemSize` otherwise |
+| `SpinLock` uncontended / `NullLock` | **O(1)** / **0** | Spin → backoff → `wait` | `NullLock` compiles away completely (and elides sharding) in `NDEBUG` |
+| `SlabProxy` alloc/free | OS dependent | OS dependent | Unlocked `new[]`/`delete[]` + brief `live_lock_` accounting; no slot freemap or retention |
+| `trim` (`reclaimEmptyBlocks`) | **O(classes × shards × blocks/64)** | **O(classes × shards × (blocks/64 + m))** | Word-level `find_prev_set` scans high-to-low across shards, batch `std::erase_if` on `address_index_`, pops trailing shells (with 4× hysteresis shrink), and frees `k` detached buffers **outside** all shard locks |
 
-“Amortized O(1)” alloc assumes the availability map keeps you on a non-full
-Block and that the next-fit cursor stays near free Slots (typical local
+“Hot O(1)” alloc assumes `block_available_map_` keeps you on a non-full `Block`
+and that the next-fit cursor lands on a free Slot (typical sequential / LIFO
 churn). A pathological pattern (one free bit far from the cursor every time)
-still walks words across the Block — freelist remains the follow-on if that
-shows up hot.
+still walks words via `std::countr_zero` — O(slots / 64) inside a Block and
+O(blocks / 64) across Blocks.
 
 ### Fragmentation
 
@@ -1002,20 +1472,81 @@ Waste has three buckets:
 
 1. Header bytes (`max(8, alignment)`)  
 2. Internal slack inside the chosen class Slot  
-3. Retained empty Blocks until `trim` (RSS, not per-object waste)  
+3. Retained empty `Block` backing buffers until `trim` (RSS), plus ~24–80 B per
+   trimmed `Block` shell in `blocks_` (reused O(1) on next growth)  
+
+### Hot/cold codegen & `SPALLOCATOR_*INLINE` macros
+
+`spallocator/impl/helper.hpp` defines three portable `#ifndef`-guarded
+compiler-hint macros used across `Block`, `Slab`, `Pool`, and `alloc_header.hpp`
+to control code layout, inlining budgets, and register pressure on the
+allocation and deallocation fast paths:
+
+| Macro | GCC / Clang | MSVC | Effect on **caller** | Effect on **callee** | Current call sites |
+|-------|-------------|------|----------------------|----------------------|--------------------|
+| **`SPALLOCATOR_COLD_NOINLINE`** | `[[gnu::cold, gnu::noinline]]` | `__declspec(noinline)` | Never inlined; branches leading to the call are treated as unlikely (`[[unlikely]]` inferred), keeping the hot path straight-line with minimal stack frame and zero EH landing-pad pollution | Optimized for size (`-Os`) and placed in `.text.unlikely` away from hot I-cache lines | `detail::throw*`, `Slab::allocateSlow`, `Slab::findAvailableBlockLocked`, `Slab::initSecondaryShards`, `Slab::publishSlabActive`, `Block::allocateSlotSlow`, `detail::restoreAllocHeaderOnFailure`, `SlabLifetimeHook::tryPinIfOrphanedHeapPool` |
+| **`SPALLOCATOR_NOINLINE`** | `[[gnu::noinline]]` | `__declspec(noinline)` | Never inlined; keeps the primary hot path compact, avoids callee-saved register spills, and allows tail-call dispatch | Compiled at **full `-O3`** in normal `.text` and free to inline its own callees | `Slab::deallocateUnhinted`, `Slab::allocateContended` |
+| **`SPALLOCATOR_ALWAYS_INLINE`** | `[[gnu::always_inline]] inline` | `__forceinline` | Forced inline into caller even when compiler cost heuristics hesitate around lock guards or template wrappers; keeps register-returned structs (`AllocateItemResult`) in registers | Inline linkage preserved for header-defined templates | `Slab::tryAllocateInShardLocked`, `Slab::allocateSlotFromBlockLocked` |
+
+**Why throws are outlined into non-template `detail::throw*` helpers:**
+In C++, writing `throw std::invalid_argument(std::format(...))` directly inside
+`Slab::allocateItem()` or `Slab::deallocateItem()` forces the compiler to keep
+`std::format` buffers, `std::string` destructors, and exception-handling unwind
+landing pads inside the hot function's frame — even though those branches are
+never taken in normal execution. That has three compounding costs:
+1. **Stack frame & spill tax:** extra callee-saved registers are pushed/popped in
+   the prologue/epilogue on *every* hot call, even when the fast path returns
+   without throwing.
+2. **Inlining-budget collapse:** the bloated IR pushes `allocateItem()` /
+   `deallocateItem()` over the compiler's inline threshold so tiny helpers like
+   `tryAllocateInShardLocked()` stop inlining.
+3. **Template code bloat:** `Slab<Alignment, Lock>` is still instantiated per
+   alignment × lock policy (far fewer times than the old per-`ElemSize` model).
+   Calling non-template `[[noreturn]] SPALLOCATOR_COLD_NOINLINE` helpers shares
+   one cold throw implementation across every `Slab` instantiation and reduces
+   each error check in the hot function to a single conditional branch to a cold
+   tail call.
+
+**Why `SPALLOCATOR_NOINLINE` is distinct from `SPALLOCATOR_COLD_NOINLINE`:**
+Unhinted frees (direct `Slab::deallocateItem(ptr)` / fallback 8B headers) and
+contended multi-thread shard hopping (`Slab::allocateContended`) are *not* error
+paths — under workloads that hit them, they run on every operation. Marking them
+`[[gnu::cold]]` would compile them at `-Os` in `.text.unlikely` and discourage
+inlining inside them. Using plain `SPALLOCATOR_NOINLINE` gets the best of both
+worlds:
+- The hinted path in `Slab::deallocateItem()` and the uncontended fast path in
+  `Slab::allocateItem()` stay compact with minimal callee-saved spills and
+  tail-call `deallocateUnhinted()` / `allocateContended()` when needed.
+- Those secondary paths themselves still compile at full `-O3` in `.text` and
+  inline their inner helpers (`findBlockForSlotLocked()`, `tryAllocateInShardLocked()`).
+
+**Data-cache counterpart (hot-first, cache-line-aligned `Shard` layout):**
+Just as the macros separate hot and cold *instructions* into different cache
+lines, each `Slab::Shard` is aligned to `mlvlib::hardware_destructive_interference_size`
+(when `kCanShard`; 128 B on Apple Silicon, typically 64 B elsewhere) to
+prevent false sharing between threads, placing hot per-op fields (`lock`,
+`blocks_`, next-fit cursor, `live_allocs_`) in the leading cache line and
+moving growth/trim/unhinted-lookup metadata (`block_available_map_`,
+`live_block_count_`, `address_index_`, `trimmed_blocks_`) behind them.
 
 ### Scalability levers
 
 | Lever | Effect |
 |-------|--------|
-| Per-slab locks | Different size classes proceed in parallel after routing |
-| Multiple pools | Isolate shards / tenants; reduce cross-talk and lock sharing |
+| Lock-free `Pool::resolveSlab` (256B LUT) + per-`Shard` locks with lazy sharding & `try_lock` hopping | Different size classes and concurrent threads within the same hot size class proceed in parallel with zero pool-wide lock |
+| Dispersed per-`Shard` `live_allocs_` + sticky `non_empty_slabs_` | Eliminates Pool-global atomic RMW contention on every alloc/free |
+| Out-of-lock `allocateSlow` / `reclaimEmptyBlocks` | OS heap / `mmap` / page-fault latency never holds any shard lock |
+| O(1) header-hinted free (`align ≥ 16` and compact-8 `slabs16`) + encoded `class_index` | Shorter shard-lock hold time and direct `resolveSlabByIndex` dispatch on free |
+| Lazy-sorted flat `address_index_` (unhinted fallback) | Contiguous 16 B/entry binary search replaces per-Block `std::map` nodes; faster unhinted bulk frees and cleaner glibc coalescing on `~Pool()` |
+| Hot/cold codegen split (`SPALLOCATOR_*INLINE`) & hot-first `Shard` layout | Keeps `allocateItem` / `deallocateItem` compact in I-cache with minimal register spills and hot metadata in the leading cache line without false sharing |
+| Multiple pools | Isolate tenants; reduce cross-talk and lock sharing |
+| Compile-time `Lock` policy (`NullLock` / `std::mutex` / `SpinLock`) | Eliminates atomic TAS cost and sharding overhead completely for single-thread domains |
 | Eager Slabs + selective first-Block | Lock-free resolve on all alignment classes; cold RSS only for configured warm classes |
-| `trim` | Reclaim RSS after spikes without changing the hot path |
+| `trim` | Synchronously reclaims empty `Block` buffers across shards after spikes without a background thread |
 | `SlabProxy` | Avoids forcing huge objects through size-class bookkeeping |
 
-Measure before replacing the address map or moving to a freelist — both are
-deliberate simplicity until profiles disagree.
+Measure before moving to an intrusive freelist — `SlotFreemap` + next-fit CTZ
+remains deliberate simplicity until profiles disagree.
 
 ### P4 re-baseline (measure-gated hot path)
 
@@ -1025,7 +1556,7 @@ and P2 (`22f7439` era). Prefer `make bench BUILD_TYPE=release` and
 
 **Release ratios (illustrative single run, default align, iters 300k):**
 
-| Scenario | `::new` | `Pool` | `Slab<16,16>` |
+| Scenario | `::new` | `Pool` | `Slab<16>` |
 |----------|---------|--------|---------------|
 | LIFO churn (16B pair) | 1.0× (24.5 ns) | ~3.0× | ~1.8× |
 | Multi-size mix | 1.0× | ~2.4× | n/a |
@@ -1041,7 +1572,7 @@ samples *inside* the slab methods — lock cost without contention.
 
 | Candidate | Decision |
 |-----------|----------|
-| `ISlab` de-virtualization | **Deferred** — no measurable vtable/thunk hotspot |
+| Collapse polymorphic `ISlab` targets on mixed-size traffic | **Done for size-class ladders** — each alignment class uses one `Slab<Alignment, Lock>` type (runtime `elem_size`). Dropping hot-path `ISlab` (non-virtual / trampoline calls) was tried and **abandoned** (monomorphic same-class lifo regress on Apple clang). |
 | Intrusive freelist | **Deferred** — scan/freemap not dominating post-`SlotFreemap` |
 | Denser free address map | **Deferred** — not a clear top-level hotspot; single-buffer free fast path remains |
 | Pluggable `SpinLock` vs `std::mutex` | **Deferred** — cost is uncontended TAS, not contention; mutex unlikely to help |
@@ -1071,7 +1602,7 @@ make bench BUILD_TYPE=release \
 Compares `::operator new`, `spallocator::Pool`, `spallocator::PoolMemoryResource`
 (`--backend=pool_pmr`; virtual dispatch over Pool),
 `std::pmr::unsynchronized_pool_resource`,
-`std::pmr::synchronized_pool_resource` (multi-thread), and bare `Slab<16,16>`
+`std::pmr::synchronized_pool_resource` (multi-thread), and bare `Slab<16>`
 (16B churn). Prints **ns/op** and **ratio vs `::new`** for warmed LIFO churn,
 randomized multi-size mix (uniform user sizes in `[16, 1024]`), alloc-then-free-all,
 and optional multi-thread multi-size churn (`--threads=N`). Size picks use
@@ -1157,7 +1688,7 @@ directly: `./obj/profile/bench_allocators --scenario=lifo --backend=slab16`.
 | Build | Role |
 |-------|------|
 | `BUILD_TYPE=addrsan` (default) | ASan + LSan + UBSan; header poison on free |
-| `BUILD_TYPE=threadsan` | TSan (+ UBSan); exercises locks / annotations |
+| `BUILD_TYPE=threadsan` | TSan only by default (UBSan opt-in via `ENABLE_UBSAN=yes`; pairing causes false `pipe`/`IsAccessibleMemoryRange` races under GCC); exercises locks / annotations |
 | `BUILD_TYPE=release` | `-O3 -DNDEBUG`; coverage on by default in CI |
 | `BUILD_TYPE=memsan` | Valid locally when host provides instrumented C++ runtime/gtest; **omitted from CI** |
 | `-DVDEBUG` | Verbose `debug_println` macros (args evaluated only when verbose; slab create/alloc/free, …) |
@@ -1184,11 +1715,12 @@ Solid for concurrent service use of the pool, slabs, smart-pointer helpers, and
 | Topic | Status |
 |-------|--------|
 | Pool destroy while clients hold pointers | **Addressed** — ControlBlock / Handle / BlockToken; orderly + arena + heap auto-retire |
-| Alloc bit scan | Next-fit + CTZ + `SlotFreemap` (production); freelist deferred (P4 re-baseline) |
-| Address map | O(log m); denser structures deferred (P4 re-baseline) |
+| Alloc bit scan | Next-fit + CTZ (`SlotFreemap` + `DynBitset::find_next_set`, production); freelist deferred |
+| Free routing / address index | **O(1)** indexed routing via header hints (`align ≥ 16` and compact-8 `slabs16` `align 4/8`); **O(1)** single-Block / **O(log m)** lazy-sorted flat `address_index_` binary search for direct unhinted `Slab` frees and fallback 8B headers |
+| Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~24–80 B for O(1) refill until the tail empties |
 | Fixed size-class ladders | Deliberate; exact-pack buffers within classes; non-ladder shaping is backlog R2 |
 | Lock type | **Done** — compile-time selectable (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains) via `--with-lock-policy=` / `LOCK_POLICY=` or `Pool(std::in_place_type<Lock>)` |
-| `ISlab` virtuals | Deferred de-virt (P4: no measurable thunk hotspot) |
+| `ISlab` virtuals | Kept as the registry façade; each ladder is one `Slab<Alignment, Lock>` type (shared vtable). Non-virtual hot-path calls abandoned. |
 | MSan in CI | Deferred pending host instrumented runtime |
 | Metrics API | `PoolStats` / `Pool::stats()` (HWMs always; alloc/free tallies opt-in via `SPALLOCATOR_POOL_COUNTERS`); richer per-class breakdown later |
 | C API | C++ only today; C99 wrapper is backlog R4 |
@@ -1219,7 +1751,7 @@ Roy / C++ Memory Management alignment pass on `PR-CMM-alignment`:
 - Per-class breakdown on top of `PoolStats` (counters/HWMs already shipped)  
 - Intrusive freelist — **deferred** (P4 re-baseline; revive if scan dominates)  
 - Denser free address lookup — **deferred** (P4 re-baseline; revive if map hot at large `m`)  
-- `ISlab` de-virt — **deferred** (P4 re-baseline)  
+- Further `ISlab` hot-path removal (non-virtual trampolines) — **declined**  
 - Thread-local caches; NUMA-aware buffers  
 - Lock-free fast paths / fewer per-op lock acquisitions if TAS tax remains primary  
 - Configurable SpinLock backoff parameters  
@@ -1240,7 +1772,7 @@ Also tracked on the
 | PMR `memory_resource` adapter | **Done** — `PoolMemoryResource` in `pool_pmr.hpp` (additive; virtual cost); keep `PoolAllocator` as the primary / non-virtual STL path |
 | Baseline ratio benches | **Shipped** — `make bench` (`bench/bench_allocators.cpp`); re-check after toolchain upgrades |
 | C99 wrapper | Opaque pool handle API for C callers |
-| Pluggable lock primitive | **Done** — `Slab<ElemSize, Alignment, Lock = DefaultSlabLock>` + `mlvlib::lock_traits` / `NullLock` + `Pool(std::in_place_type<Lock>)` + `--with-lock-policy=spinlock\|mutex\|null` |
+| Pluggable lock primitive | **Done** — `Slab<Alignment, Lock = DefaultSlabLock>` + `mlvlib::lock_traits` / `NullLock` + `Pool(std::in_place_type<Lock>)` + `--with-lock-policy=spinlock\|mutex\|null` |
 | Fail-closed allocate policy | Optional: refuse OS / `new` spill when over caps or domain exhausted (timing-critical / bounded domains); loud `bad_alloc` instead of silent fallback |
 | C++26 language contracts | **Deferred** — wait for toolchain contract syntax under default `-std=c++26` |
 | Destroying delete (typed) | **Non-goal** for generic `Pool` / `PoolDeleter`; future type-local path only |

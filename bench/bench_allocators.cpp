@@ -8,7 +8,7 @@
  * (where applicable) bare Slab. Reports ns/op and ratio vs ::new.
  *
  * Usage:
- *   bench_allocators [--align=8|16|32|64] [--iters=N] [--threads=N]
+ *   bench_allocators [--align=8|16|32|64|128] [--iters=N] [--threads=N]
  *                   [--scenario=...] [--backend=...] [--help]
  *
  * Locality chase (opt-in; not part of --scenario=all):
@@ -154,9 +154,9 @@ void print_pool_stats(std::string_view label, spallocator::Pool& pool)
 }
 
 template <mlvlib::BasicLockable Lock>
-void print_slab16_stats(std::string_view label, spallocator::Slab<16, 16, Lock>& slab)
+void print_slab16_stats(std::string_view label, spallocator::Slab<16, Lock>& slab)
 {
-    std::cout << "  [Slab<16,16," << slab.lockPolicyName() << ">] " << label << "\n"
+    std::cout << "  [Slab<16," << slab.lockPolicyName() << ">] " << label << "\n"
               << "    slab_count=" << slab.getBlockCount()
               << " retained_bytes=" << slab.getAllocatedMemory()
               << " availability_map_bytes=" << slab.getAvailabilityMapBytes()
@@ -744,11 +744,11 @@ Options parse_args(int argc, char** argv)
         opt.batch = 1;
     }
     if (opt.alignment != 8 && opt.alignment != 16 && opt.alignment != 32 &&
-        opt.alignment != 64)
+        opt.alignment != 64 && opt.alignment != 128)
     {
         std::cerr << "--align must be 8|16 (full suite; default "
                   << spallocator::kDefaultAlignment
-                  << ") or 32|64 (Pool vs ::new spot-check)\n";
+                  << ") or 32|64|128 (Pool vs ::new spot-check)\n";
         opt.help = true;
     }
     if (opt.stride < sizeof(void*) || (opt.stride % sizeof(void*)) != 0)
@@ -766,8 +766,8 @@ void print_help()
         "bench_allocators - compare allocation backends (on-demand; not a CI gate)\n"
         "\n"
         "Options:\n"
-        "  --align=8|16|32|64  Payload alignment (default kDefaultAlignment, typically 16).\n"
-        "                      8|16 run the full suite; 32|64 are Pool vs ::new spot-checks.\n"
+        "  --align=8|16|32|64|128  Payload alignment (default kDefaultAlignment, typically 16).\n"
+        "                          8|16 run the full suite; 32|64|128 are Pool vs ::new spot-checks.\n"
         "  --iters=N           Timed alloc/free pairs per scenario (default release 300000)\n"
         "  --threads=N         Worker threads for multi-thread multi-size churn (default 1)\n"
         "  --batch=N           Per-thread live batch for threaded scenario (default 1024)\n"
@@ -965,9 +965,9 @@ struct PoolPmrBackend
 // Bare size-class engine (16B slots). Only meaningful for size==16, align<=16.
 struct Slab16Backend
 {
-    static constexpr const char* name = "Slab<16,16>";
+    static constexpr const char* name = "Slab<16>";
 
-    spallocator::Slab<16, 16> slab;
+    spallocator::Slab<16> slab{16};
 
     void* allocate(std::size_t n, std::size_t /*align*/)
     {
@@ -1010,11 +1010,11 @@ struct Slab16LockBackend
 {
     static std::string label()
     {
-        return std::string("Slab<16,16,") +
+        return std::string("Slab<16,") +
                std::string(mlvlib::lock_traits<Lock>::name) + ">";
     }
 
-    spallocator::Slab<16, 16, Lock> slab;
+    spallocator::Slab<16, Lock> slab{16};
 
     void* allocate(std::size_t n, std::size_t /*align*/)
     {
@@ -1624,7 +1624,7 @@ void run_default_align_suite(Options const& opt)
 {
     constexpr std::size_t kSize = 16;
     // Cap bulk live-set size (pointer vector + retained slabs). Default packing
-    // is 512 slots/Block for Slab<16,16> (8 KiB target); Pool default-align 16B
+    // is 512 slots/Block for Slab<16> (8 KiB target); Pool default-align 16B
     // user → 32B class with 256 slots/Block. Require ≥8 Blocks of the denser
     // (512-slot) packing so free always exercises multi-Block address lookup.
     constexpr int kMinBulkForEightBlocks = 8 * 512; // 4096
@@ -1896,7 +1896,7 @@ void run_default_align_suite(Options const& opt)
         }
         else
         {
-            // Slab<16,16> holds 512 slots/buffer at default packing; count>>512
+            // Slab<16> holds 512 slots/buffer at default packing; count>>512
             // forces multi-buffer growth (and map-backed free when m>1).
             std::cout << "Alloc-then-free-all (size=16, count=" << bulk_count
                       << "; multi-buffer growth)\n";
@@ -2275,7 +2275,10 @@ int main(int argc, char** argv)
     if (opt.help)
     {
         print_help();
-        return (opt.alignment == 8 || opt.alignment == 32 || opt.alignment == 64) ? 0 : 2;
+        return (opt.alignment == 8 || opt.alignment == 32 || opt.alignment == 64 ||
+                opt.alignment == 128)
+                   ? 0
+                   : 2;
     }
 
     print_banner(opt);
@@ -2300,7 +2303,7 @@ int main(int argc, char** argv)
     {
         Options suite = opt;
         suite.scenarios = rest;
-        if (suite.alignment == 32 || suite.alignment == 64)
+        if (suite.alignment == 32 || suite.alignment == 64 || suite.alignment == 128)
         {
             run_high_align_spot(suite);
         }

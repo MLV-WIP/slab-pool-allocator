@@ -36,11 +36,14 @@
 #include <atomic>
 #include <cstdint>
 
+#include "impl/islab.hpp"
+
 // Pool lifetime meta-management: control block, lifetime tokens, and handles.
 // Separated from pool.hpp so the allocator facade stays focused on routing.
 //
-// Methods that require a complete Pool (PoolHandle::create, and deleting a
-// heap-owned Pool on last handle drop) are defined in pool.hpp after class Pool.
+// Methods that require a complete Pool (PoolHandle::create, live_allocation_count,
+// and deleting a heap-owned Pool on last handle drop) are defined in pool.hpp
+// after class Pool.
 
 
 namespace spallocator
@@ -51,9 +54,16 @@ namespace spallocator
 
     // Shared side state for Pool lifetime vs handles / deleters.
     // Heap-allocated; outlives Pool when block_refs remain (arena path).
+    //
+    // Live-allocation tracking is dispersed into each Slab / SlabProxy (stored
+    // per-Block / per-SlabProxy under its own lock). PoolControlBlock maintains
+    // only a sticky 64-bit non_empty_slabs_ bitmask (bits 0..47 = class 16/32/64,
+    // bits 48..62 = class 128, bit 63 = large_slab) latched once per slab on its
+    // first allocation — zero
+    // per-op Pool-global atomics and zero 0<->1 transition fences in steady state.
     class PoolControlBlock
     {
-    public: // methods
+    public: // lifetime & reference counting
         static PoolControlBlock* create(Pool* pool);
 
         void add_block_ref() noexcept;
@@ -64,23 +74,29 @@ namespace spallocator
         // Defined in pool.hpp (needs complete Pool).
         void release_handle_ref() noexcept;
 
-        void note_alloc() noexcept;
-        // Drops live_allocs; returns heap Pool to delete if handles also idle
-        // (caller must delete — may be `this` of an in-progress free).
-        Pool* note_free() noexcept;
-
+    public: // status & queries
         bool is_alive() const noexcept;
         bool is_heap_owned() const noexcept;
-        void set_heap_owned() noexcept;
         Pool* pool() const noexcept;
+
+        // Defined in pool.hpp (delegates to Pool::live_allocation_count when alive).
         std::uint64_t live_allocation_count() const noexcept;
+        std::uint64_t non_empty_slabs() const noexcept;
         std::uint64_t handle_ref_count() const noexcept;
         std::uint64_t block_ref_count() const noexcept;
+
+        // --- Internal Pool / Slab integration ---
+
+    public: // Pool / Slab glue
+        void set_heap_owned() noexcept;
+
+        // Bind a slab's disjoint bit in non_empty_slabs_ during Pool construction.
+        SlabLifetimeHook make_slab_hook(std::uint64_t bit) noexcept;
 
         // ~Pool / successful retire: publish dead, drop Pool*.
         void mark_dead() noexcept;
 
-    private: // methods
+    private: // construction & non-copyable
         PoolControlBlock() = default;
         ~PoolControlBlock() = default;
 
@@ -89,24 +105,23 @@ namespace spallocator
         PoolControlBlock(PoolControlBlock&&) = delete;
         PoolControlBlock& operator=(PoolControlBlock&&) = delete;
 
-        // If heap-owned, alive, and both counts zero: claim death and return Pool*.
-        Pool* try_retire() noexcept;
-
-    private: // data members
+    private: // data members (packed into a single 64-byte cache line)
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> handle_refs_{0};
-        std::atomic<std::uint64_t> live_allocs_{0};
+        std::atomic<std::uint64_t> non_empty_slabs_{0};
+        std::atomic<std::uint64_t> retire_epoch_{0};
         std::atomic<bool> alive_{false};
+        std::atomic<bool> retiring_{false};
         bool heap_owned_{false};
         Pool* pool_{nullptr};
     };
 
 
-    // Deleter/allocator pin (PoolLifetimeToken): block_refs only (does not keep empty heap pools
-    // alive). Outlives Pool on the arena path so !alive can be observed.
+    // Deleter/allocator pin (PoolLifetimeToken): block_refs only (does not keep empty
+    // heap pools alive). Outlives Pool on the arena path so !alive can be observed.
     class PoolLifetimeToken
     {
-    public: // methods
+    public: // construction & assignment
         PoolLifetimeToken() noexcept = default;
         PoolLifetimeToken(const PoolLifetimeToken& other) noexcept;
         PoolLifetimeToken(PoolLifetimeToken&& other) noexcept;
@@ -115,6 +130,7 @@ namespace spallocator
         PoolLifetimeToken& operator=(const PoolLifetimeToken& other) noexcept;
         PoolLifetimeToken& operator=(PoolLifetimeToken&& other) noexcept;
 
+    public: // accessors
         // nullptr if empty token or pool already marked dead.
         Pool* get() const noexcept;
         bool alive() const noexcept;
@@ -122,7 +138,9 @@ namespace spallocator
 
         PoolControlBlock* control() const noexcept { return block_; }
 
-    private: // methods
+        // --- Internal implementation ---
+
+    private: // helpers
         friend class Pool;
         friend class PoolHandle;
         explicit PoolLifetimeToken(PoolControlBlock* block) noexcept;
@@ -139,7 +157,11 @@ namespace spallocator
     // alive). From Pool::handle() or PoolHandle::create().
     class PoolHandle
     {
-    public: // methods
+    public: // factory & construction
+        // Heap domain: new Pool marked heap-owned; retired when handle_refs and
+        // live allocations are both zero. Defined in pool.hpp (needs complete Pool).
+        static PoolHandle create();
+
         PoolHandle() noexcept = default;
         PoolHandle(const PoolHandle& other) noexcept;
         PoolHandle(PoolHandle&& other) noexcept;
@@ -148,20 +170,19 @@ namespace spallocator
         PoolHandle& operator=(const PoolHandle& other) noexcept;
         PoolHandle& operator=(PoolHandle&& other) noexcept;
 
-        // Heap domain: new Pool marked heap-owned; retired when handle_refs and
-        // live_allocs are both zero. Defined in pool.hpp (needs complete Pool).
-        static PoolHandle create();
-
+    public: // accessors
         // nullptr if empty handle or pool already marked dead.
         Pool* get() const noexcept;
         explicit operator bool() const noexcept;
 
-        PoolControlBlock* control() const noexcept { return block_; }
-
         // Deleter/allocator pin (block_refs only; does not bump handle_refs).
         PoolLifetimeToken lifetime_token() const noexcept;
 
-    private: // methods
+        PoolControlBlock* control() const noexcept { return block_; }
+
+        // --- Internal implementation ---
+
+    private: // helpers
         friend class Pool;
         explicit PoolHandle(PoolControlBlock* block) noexcept;
 
@@ -174,7 +195,7 @@ namespace spallocator
 
 
     // ---------------------------------------------------------------------------
-    // PoolControlBlock
+    // PoolControlBlock — Lifetime & reference counting
     // ---------------------------------------------------------------------------
 
     inline PoolControlBlock* PoolControlBlock::create(Pool* pool)
@@ -187,12 +208,10 @@ namespace spallocator
         return block;
     }
 
-
     inline void PoolControlBlock::add_block_ref() noexcept
     {
         block_refs_.fetch_add(1, std::memory_order_relaxed);
     }
-
 
     inline void PoolControlBlock::release_block_ref() noexcept
     {
@@ -202,70 +221,65 @@ namespace spallocator
         }
     }
 
-
     inline void PoolControlBlock::add_handle_ref() noexcept
     {
         handle_refs_.fetch_add(1, std::memory_order_relaxed);
     }
 
 
-    inline void PoolControlBlock::note_alloc() noexcept
-    {
-        live_allocs_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-
-    inline Pool* PoolControlBlock::note_free() noexcept
-    {
-        if (live_allocs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-        {
-            return try_retire();
-        }
-        return nullptr;
-    }
-
+    // ---------------------------------------------------------------------------
+    // PoolControlBlock — Status & queries
+    // ---------------------------------------------------------------------------
 
     inline bool PoolControlBlock::is_alive() const noexcept
     {
         return alive_.load(std::memory_order_acquire);
     }
 
-
     inline bool PoolControlBlock::is_heap_owned() const noexcept
     {
         return heap_owned_;
     }
-
-
-    inline void PoolControlBlock::set_heap_owned() noexcept
-    {
-        heap_owned_ = true;
-    }
-
 
     inline Pool* PoolControlBlock::pool() const noexcept
     {
         return pool_;
     }
 
-
-    inline std::uint64_t PoolControlBlock::live_allocation_count() const noexcept
+    inline std::uint64_t PoolControlBlock::non_empty_slabs() const noexcept
     {
-        return live_allocs_.load(std::memory_order_acquire);
+        return non_empty_slabs_.load(std::memory_order_acquire);
     }
-
 
     inline std::uint64_t PoolControlBlock::handle_ref_count() const noexcept
     {
         return handle_refs_.load(std::memory_order_acquire);
     }
 
-
     inline std::uint64_t PoolControlBlock::block_ref_count() const noexcept
     {
         return block_refs_.load(std::memory_order_acquire);
     }
 
+
+    // ---------------------------------------------------------------------------
+    // PoolControlBlock — Pool / Slab glue
+    // ---------------------------------------------------------------------------
+
+    inline void PoolControlBlock::set_heap_owned() noexcept
+    {
+        heap_owned_ = true;
+    }
+
+    inline SlabLifetimeHook PoolControlBlock::make_slab_hook(std::uint64_t bit) noexcept
+    {
+        return SlabLifetimeHook{
+            .non_empty_mask = &non_empty_slabs_,
+            .handle_refs = &handle_refs_,
+            .heap_owned = &heap_owned_,
+            .bit = bit,
+        };
+    }
 
     inline void PoolControlBlock::mark_dead() noexcept
     {
@@ -274,53 +288,9 @@ namespace spallocator
     }
 
 
-    inline Pool* PoolControlBlock::try_retire() noexcept
-    {
-        if (!heap_owned_)
-        {
-            return nullptr;
-        }
-        if (handle_refs_.load(std::memory_order_acquire) != 0)
-        {
-            return nullptr;
-        }
-        if (live_allocs_.load(std::memory_order_acquire) != 0)
-        {
-            return nullptr;
-        }
-
-        bool expected = true;
-        if (!alive_.compare_exchange_strong(
-                expected, false,
-                std::memory_order_acq_rel, std::memory_order_acquire))
-        {
-            return nullptr;
-        }
-
-        // Lost a race with a new handle or alloc — undo and abort retire.
-        if (handle_refs_.load(std::memory_order_acquire) != 0 ||
-            live_allocs_.load(std::memory_order_acquire) != 0)
-        {
-            alive_.store(true, std::memory_order_release);
-            return nullptr;
-        }
-
-        Pool* doomed = pool_;
-        pool_ = nullptr;
-        return doomed;
-    }
-
-
     // ---------------------------------------------------------------------------
-    // PoolLifetimeToken
+    // PoolLifetimeToken — Public API
     // ---------------------------------------------------------------------------
-
-    inline PoolLifetimeToken::PoolLifetimeToken(PoolControlBlock* block) noexcept
-        : block_(block)
-    {
-        retain();
-    }
-
 
     inline PoolLifetimeToken::PoolLifetimeToken(const PoolLifetimeToken& other) noexcept
         : block_(other.block_)
@@ -328,19 +298,16 @@ namespace spallocator
         retain();
     }
 
-
     inline PoolLifetimeToken::PoolLifetimeToken(PoolLifetimeToken&& other) noexcept
         : block_(other.block_)
     {
         other.block_ = nullptr;
     }
 
-
     inline PoolLifetimeToken::~PoolLifetimeToken()
     {
         release();
     }
-
 
     inline PoolLifetimeToken& PoolLifetimeToken::operator=(const PoolLifetimeToken& other) noexcept
     {
@@ -353,7 +320,6 @@ namespace spallocator
         return *this;
     }
 
-
     inline PoolLifetimeToken& PoolLifetimeToken::operator=(PoolLifetimeToken&& other) noexcept
     {
         if (this != &other)
@@ -365,7 +331,6 @@ namespace spallocator
         return *this;
     }
 
-
     inline Pool* PoolLifetimeToken::get() const noexcept
     {
         if (!block_ || !block_->is_alive())
@@ -375,18 +340,26 @@ namespace spallocator
         return block_->pool();
     }
 
-
     inline bool PoolLifetimeToken::alive() const noexcept
     {
         return block_ && block_->is_alive();
     }
-
 
     inline PoolLifetimeToken::operator bool() const noexcept
     {
         return alive();
     }
 
+
+    // ---------------------------------------------------------------------------
+    // PoolLifetimeToken — Internal helpers
+    // ---------------------------------------------------------------------------
+
+    inline PoolLifetimeToken::PoolLifetimeToken(PoolControlBlock* block) noexcept
+        : block_(block)
+    {
+        retain();
+    }
 
     inline void PoolLifetimeToken::retain() noexcept
     {
@@ -395,7 +368,6 @@ namespace spallocator
             block_->add_block_ref();
         }
     }
-
 
     inline void PoolLifetimeToken::release() noexcept
     {
@@ -408,21 +380,8 @@ namespace spallocator
 
 
     // ---------------------------------------------------------------------------
-    // PoolHandle
+    // PoolHandle — Public API
     // ---------------------------------------------------------------------------
-
-    inline PoolLifetimeToken PoolHandle::lifetime_token() const noexcept
-    {
-        return PoolLifetimeToken(block_);
-    }
-
-
-    inline PoolHandle::PoolHandle(PoolControlBlock* block) noexcept
-        : block_(block)
-    {
-        retain();
-    }
-
 
     inline PoolHandle::PoolHandle(const PoolHandle& other) noexcept
         : block_(other.block_)
@@ -430,19 +389,16 @@ namespace spallocator
         retain();
     }
 
-
     inline PoolHandle::PoolHandle(PoolHandle&& other) noexcept
         : block_(other.block_)
     {
         other.block_ = nullptr;
     }
 
-
     inline PoolHandle::~PoolHandle()
     {
         release();
     }
-
 
     inline PoolHandle& PoolHandle::operator=(const PoolHandle& other) noexcept
     {
@@ -455,7 +411,6 @@ namespace spallocator
         return *this;
     }
 
-
     inline PoolHandle& PoolHandle::operator=(PoolHandle&& other) noexcept
     {
         if (this != &other)
@@ -467,7 +422,6 @@ namespace spallocator
         return *this;
     }
 
-
     inline Pool* PoolHandle::get() const noexcept
     {
         if (!block_ || !block_->is_alive())
@@ -477,12 +431,26 @@ namespace spallocator
         return block_->pool();
     }
 
-
     inline PoolHandle::operator bool() const noexcept
     {
         return get() != nullptr;
     }
 
+    inline PoolLifetimeToken PoolHandle::lifetime_token() const noexcept
+    {
+        return PoolLifetimeToken(block_);
+    }
+
+
+    // ---------------------------------------------------------------------------
+    // PoolHandle — Internal helpers
+    // ---------------------------------------------------------------------------
+
+    inline PoolHandle::PoolHandle(PoolControlBlock* block) noexcept
+        : block_(block)
+    {
+        retain();
+    }
 
     inline void PoolHandle::retain() noexcept
     {
@@ -492,7 +460,6 @@ namespace spallocator
             block_->add_handle_ref();
         }
     }
-
 
     inline void PoolHandle::release() noexcept
     {
@@ -505,6 +472,5 @@ namespace spallocator
     }
 
 } // namespace spallocator
-
 
 #endif // POOL_LIFETIME_HPP_

@@ -32,8 +32,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -279,7 +281,7 @@ TEST(SlabTest, NextFitPrefersCursorOverEarlierFree)
     // Slot indices are derived from selectBlockSize<>() so the scenario stays
     // valid across kSlabTargetBytes / multiplier configure knobs (old tests
     // hard-coded 200/50 for a 256-slot 4 KiB buffer).
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     static_assert(kSlots >= 16);
     constexpr std::size_t kCursor = kSlots / 2;
@@ -319,7 +321,7 @@ TEST(SlabTest, NextFitWrapsWithinBuffer)
     //
     // Fill the whole buffer, park the cursor near the end, free a low slot,
     // then prove the next alloc returns that low slot without adding a buffer.
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     static_assert(kSlots >= 16);
     constexpr std::size_t kHigh = kSlots - 6;
@@ -355,10 +357,11 @@ TEST(SlabTest, NextFitWrapsWithinBuffer)
 
 TEST(SlabTest, NextFitSurvivesReclaim)
 {
-    // Why: reclaimEmptyBlocks swap-with-last invalidates Block indices, so the
-    // next-fit cursor must be reset. After growing to two buffers, freeing all,
-    // and reclaiming one, alloc/free on the survivor must still work.
-    Slab<16, 16> slab;
+    // Why: reclaimEmptyBlocks detaches empty Blocks and pops trailing trimmed
+    // shells, so the next-fit cursor must remain valid. After growing to two
+    // Blocks, freeing all, and reclaiming one, alloc/free on the survivor must
+    // still work.
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
     std::vector<std::byte*> items;
     items.reserve(kSlots + 1);
@@ -388,7 +391,7 @@ TEST(SlabTest, AllocFreeChurnMicrobench)
 {
     // Warm a full buffer then LIFO churn; slot count follows selectBlockSize
     // so the warm-up still saturates exactly one buffer under any packing knobs.
-    Slab<16, 16> slab;
+    Slab<16> slab(16);
     constexpr std::size_t kSlots = selectBlockSize<16>() / 16;
 #if defined(NDEBUG)
     constexpr int kIters = 500000;
@@ -433,7 +436,7 @@ TEST(SlabTest, ReclaimEmptyBlocksReturnsBuffers)
     // Why: empty buffers are retained by default (monotonic growth); reclaim
     // must drop extras while keeping ≥ keep_min. Capacity is selectBlockSize
     // based so “fill one buffer + 1” still forces a second buffer after packing.
-    Slab<16, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(16, /*preallocate_first_block=*/true);
     constexpr std::size_t kSlotsPerSlab = selectBlockSize<16>() / 16;
     EXPECT_EQ(slab.getBlockCount(), 1u);
     const std::size_t baseline = slab.getAllocatedMemory();
@@ -623,11 +626,14 @@ int ArenaDtorProbe::destructions = 0;
 TEST(PoolTest, ArenaDestroySkipsTypedDestructorInDeleter)
 {
     ArenaDtorProbe::destructions = 0;
-    std::optional<unique_pool_ptr<ArenaDtorProbe>> ptr;
+    // Prefer a default-empty unique_pool_ptr over optional wrapping: GCC 16
+    // release builds otherwise false-positive -Werror=maybe-uninitialized on
+    // PoolLifetimeToken::block_ through optional's inactive payload.
+    unique_pool_ptr<ArenaDtorProbe> ptr;
     {
         Pool pool;
-        ptr.emplace(make_pool_unique<ArenaDtorProbe>(pool));
-        ASSERT_NE(ptr->get(), nullptr);
+        ptr = make_pool_unique<ArenaDtorProbe>(pool);
+        ASSERT_NE(ptr.get(), nullptr);
         EXPECT_EQ(pool.live_allocation_count(), 1u);
     } // ~Pool: arena mark_dead + free slabs; ~T not run by pool
     EXPECT_EQ(ArenaDtorProbe::destructions, 0);
@@ -722,8 +728,10 @@ TEST(PoolTest, StatsCountsAllocAndFreeFailures)
 
 TEST(PoolTest, LiveHwmTracksPeakWithoutCallingStatsMidFlight)
 {
-    // Why: live_hwm uses a cheap on-alloc relaxed max (not stats()-only), so a
-    // post-churn stats() still sees the peak after live drops to zero.
+    // Why: with kPoolCountersEnabled, live_hwm tracks exact on-alloc peaks
+    // from alloc_ok_ - free_ok_, so a post-churn stats() still sees the peak
+    // after live drops to zero (without counters, live_hwm is stats()-observed).
+    ASSERT_TRUE(kPoolCountersEnabled);
     Pool pool;
     auto* a = pool.allocate(16);
     auto* b = pool.allocate(32);
@@ -732,6 +740,265 @@ TEST(PoolTest, LiveHwmTracksPeakWithoutCallingStatsMidFlight)
     PoolStats s = pool.stats();
     EXPECT_EQ(s.live_allocations, 0u);
     EXPECT_EQ(s.live_hwm, 2u);
+}
+
+
+TEST(PoolTest, SingleThreadPhaseThenMultiThreadPreservesHwm)
+{
+    Pool pool;
+    if (!pool.isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-threaded HWM transition requires thread-safe Pool";
+    }
+
+    std::vector<std::byte*> ptrs;
+    ptrs.reserve(50);
+    for (int i = 0; i < 50; ++i)
+    {
+        ptrs.push_back(pool.allocate(24));
+    }
+    for (std::byte* p : ptrs)
+    {
+        pool.deallocate(p);
+    }
+
+    // Second thread allocates/frees; HWM from prior phase must be preserved.
+    std::thread t([&] {
+        std::byte* p = pool.allocate(24);
+        pool.deallocate(p);
+    });
+    t.join();
+
+    const PoolStats s = pool.stats();
+    EXPECT_EQ(s.live_allocations, 0u);
+    if constexpr (kPoolCountersEnabled)
+    {
+        EXPECT_GE(s.live_hwm, 50u);
+    }
+}
+
+
+TEST(PoolTest, LiveHwmBoundedUnderCrossThreadProducerConsumerHandoff)
+{
+    Pool pool;
+    if (!pool.isThreadSafe())
+    {
+        GTEST_SKIP() << "Cross-thread handoff requires thread-safe Pool";
+    }
+
+    constexpr std::size_t kTotal = 4000;
+    constexpr std::size_t kMaxDepth = 32;
+
+    std::mutex q_mtx;
+    std::condition_variable cv_not_full;
+    std::condition_variable cv_not_empty;
+    std::deque<std::byte*> q;
+    bool done = false;
+
+    std::thread producer([&] {
+        for (std::size_t i = 0; i < kTotal; ++i)
+        {
+            std::byte* p = pool.allocate(24, (i & 1) ? 8 : 16);
+            std::unique_lock<std::mutex> lk(q_mtx);
+            cv_not_full.wait(lk, [&] { return q.size() < kMaxDepth; });
+            q.push_back(p);
+            lk.unlock();
+            cv_not_empty.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mtx);
+            done = true;
+        }
+        cv_not_empty.notify_all();
+    });
+
+    std::thread consumer([&] {
+        for (;;)
+        {
+            std::unique_lock<std::mutex> lk(q_mtx);
+            cv_not_empty.wait(lk, [&] { return !q.empty() || done; });
+            if (q.empty() && done)
+            {
+                break;
+            }
+            std::byte* p = q.front();
+            q.pop_front();
+            lk.unlock();
+            cv_not_full.notify_one();
+            ASSERT_TRUE(pool.try_deallocate(p));
+        }
+    });
+
+    producer.join();
+    consumer.join();
+
+    const PoolStats s = pool.stats();
+    EXPECT_EQ(s.live_allocations, 0u);
+    if constexpr (kPoolCountersEnabled)
+    {
+        EXPECT_GE(s.live_hwm, 1u);
+    }
+    // Must reflect bounded live depth (~<= kMaxDepth + 1), never total_allocs (4000).
+    EXPECT_LE(s.live_hwm, 128u);
+}
+
+
+TEST(PoolTest, MultiThreadHeapPoolRetiresOnLastCrossThreadFree)
+{
+    PoolHandle h = PoolHandle::create();
+    ASSERT_NE(h.get(), nullptr);
+    if (!h.get()->isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-thread retirement requires thread-safe Pool";
+    }
+
+    PoolLifetimeToken token = h.lifetime_token();
+    Pool* raw_pool = h.get();
+    ASSERT_TRUE(token.alive());
+
+    constexpr std::size_t kProducers = 3;
+    constexpr std::size_t kConsumers = 3;
+    constexpr std::size_t kPerProducer = 1500;
+    constexpr std::size_t kHoldBeforeDrop = 200;
+
+    std::mutex q_mtx;
+    std::condition_variable cv;
+    std::deque<std::byte*> q;
+    std::atomic<std::size_t> producers_done{0};
+
+    // Pin a batch of live pointers that outlive the PoolHandle so retirement
+    // MUST happen on the final cross-thread free, never prematurely.
+    std::vector<std::byte*> held;
+    held.reserve(kHoldBeforeDrop);
+    for (std::size_t i = 0; i < kHoldBeforeDrop; ++i)
+    {
+        held.push_back(raw_pool->allocate(32, (i & 1) ? 8 : 16));
+    }
+
+    std::vector<std::thread> producers;
+    std::vector<std::thread> consumers;
+
+    for (std::size_t p = 0; p < kProducers; ++p)
+    {
+        producers.emplace_back([&, p] {
+            for (std::size_t i = 0; i < kPerProducer; ++i)
+            {
+                std::byte* ptr = raw_pool->allocate(16 + ((p + i) % 5) * 24,
+                                                    (i & 1) ? 8 : 16);
+                {
+                    std::lock_guard<std::mutex> lk(q_mtx);
+                    q.push_back(ptr);
+                }
+                cv.notify_one();
+            }
+            if (producers_done.fetch_add(1, std::memory_order_acq_rel) + 1 == kProducers)
+            {
+                cv.notify_all();
+            }
+        });
+    }
+
+    for (std::size_t c = 0; c < kConsumers; ++c)
+    {
+        consumers.emplace_back([&] {
+            for (;;)
+            {
+                std::byte* ptr = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(q_mtx);
+                    cv.wait(lk, [&] {
+                        return !q.empty() ||
+                               producers_done.load(std::memory_order_acquire) == kProducers;
+                    });
+                    if (q.empty())
+                    {
+                        break;
+                    }
+                    ptr = q.front();
+                    q.pop_front();
+                }
+                ASSERT_TRUE(raw_pool->try_deallocate(ptr));
+            }
+        });
+    }
+
+    for (auto& t : producers)
+    {
+        t.join();
+    }
+    // Drop the last PoolHandle while consumers are still draining AND `held`
+    // pointers are still live!
+    h = PoolHandle{};
+
+    for (auto& t : consumers)
+    {
+        t.join();
+    }
+
+    // Pool must STILL be alive because `held` allocations have not been freed.
+    EXPECT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), kHoldBeforeDrop);
+
+    // Free all held pointers across 4 distinct threads; the very last free
+    // must retire the heap-owned Pool cleanly (verified by ASan/LSan + TSan).
+    std::vector<std::thread> drainers;
+    constexpr std::size_t kDrainers = 4;
+    for (std::size_t d = 0; d < kDrainers; ++d)
+    {
+        drainers.emplace_back([&, d] {
+            for (std::size_t i = d; i < held.size(); i += kDrainers)
+            {
+                ASSERT_TRUE(raw_pool->try_deallocate(held[i]));
+            }
+        });
+    }
+    for (auto& t : drainers)
+    {
+        t.join();
+    }
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(token.control()->live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
+{
+    PoolHandle h = PoolHandle::create();
+    ASSERT_NE(h.get(), nullptr);
+    PoolLifetimeToken token = h.lifetime_token();
+    Pool* raw_pool = h.get();
+
+    // Mix across slabs16/32/64/128 and SlabProxy (large -> sticky bit 63).
+    std::byte* p16 = raw_pool->allocate(24, 8);
+    std::byte* p32 = raw_pool->allocate(64, 32);
+    std::byte* p64 = raw_pool->allocate(128, 64);
+    std::byte* p128 = raw_pool->allocate(128, 128);
+    std::byte* plarge1 = raw_pool->allocate(32_KB, 16);
+    std::byte* plarge2 = raw_pool->allocate(64_KB, 64);
+    ASSERT_EQ(raw_pool->live_allocation_count(), 6u);
+
+    // Drop the last PoolHandle while all tiers are non-empty.
+    h = PoolHandle{};
+    ASSERT_TRUE(token.alive());
+
+    ASSERT_TRUE(raw_pool->try_deallocate(p16));
+    ASSERT_TRUE(raw_pool->try_deallocate(p32));
+    ASSERT_TRUE(raw_pool->try_deallocate(p64));
+    ASSERT_TRUE(raw_pool->try_deallocate(p128));
+    ASSERT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), 2u);
+
+    ASSERT_TRUE(raw_pool->try_deallocate(plarge1));
+    ASSERT_TRUE(token.alive());
+    EXPECT_EQ(token.control()->live_allocation_count(), 1u);
+
+    // Final SlabProxy free drains live count and retires the heap Pool (bit 63 sticky).
+    ASSERT_TRUE(raw_pool->try_deallocate(plarge2));
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(token.control()->live_allocation_count(), 0u);
 }
 
 
@@ -827,7 +1094,7 @@ TEST(SlabTest, AvailabilityMapScalesWithLiveSlabs)
     // a second live slab so we also check the map grows with live count only.
     constexpr std::size_t kLegacyFixedBytes = 128_KB;
 
-    Slab<16, 16> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(16, /*preallocate_first_block=*/true);
     EXPECT_EQ(slab.getBlockCount(), 1u);
     EXPECT_GT(slab.getAvailabilityMapBytes(), 0u);
     EXPECT_LT(slab.getAvailabilityMapBytes(), kLegacyFixedBytes);
@@ -880,9 +1147,9 @@ TEST(SlabTest, SelectBlockSizeExactPackAndFloors)
     EXPECT_EQ(selectBlockSize<1_KB>(), kSlabTargetMultiplier * 1_KB);
     EXPECT_EQ(selectBlockSize<4096>(), kSlabTargetMultiplier * 4096u);
 
-    // Slab<> must publish the same size the freemap/bitset was compiled with.
-    Slab<48, 16> s48;
-    Slab<384, 16> s384;
+    // Slab must publish block bytes matching selectBlockSize for its elem_size.
+    Slab<16> s48(48);
+    Slab<16> s384(384);
     EXPECT_EQ(s48.getAllocSize(), selectBlockSize<48>());
     EXPECT_EQ(s384.getAllocSize(), selectBlockSize<384>());
     EXPECT_EQ(s48.getAllocSize() / 48u, kSlabTargetBytes / 48u);
@@ -897,7 +1164,7 @@ TEST(SlabTest, CreateSlabs)
     // an odd ElemSize that is not a KiB multiple (KB-multiple assert removed).
     // Pass preallocate_first_block=true so cold engines report one data block.
     {
-        Slab<64> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(64, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 64u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<64>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<64>());
@@ -905,14 +1172,14 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<128> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(128, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 128u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<128>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<128>());
     }
 
     {
-        Slab<1_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(1_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 1_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<1_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<1_KB>());
@@ -920,7 +1187,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<2_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(2_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 2_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<2_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<2_KB>());
@@ -928,7 +1195,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<16_KB> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(16_KB, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 16_KB);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<16_KB>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<16_KB>());
@@ -936,7 +1203,7 @@ TEST(SlabTest, CreateSlabs)
     }
 
     {
-        Slab<12336> slab(/*preallocate_first_block=*/true);
+        Slab<16> slab(12336, /*preallocate_first_block=*/true);
         EXPECT_EQ(slab.getElemSize(), 12336u);
         EXPECT_EQ(slab.getAllocSize(), selectBlockSize<12336>());
         EXPECT_EQ(slab.getAllocatedMemory(), selectBlockSize<12336>());
@@ -950,7 +1217,7 @@ TEST(SlabTest, ZeroBlockEngineGrowsOnFirstAlloc)
 {
     // Why: Pool leaves large / high-align engines empty until first use.
     // allocateItem must create the first data block without a prior warm map.
-    Slab<512, 16> slab(/*preallocate_first_block=*/false);
+    Slab<16> slab(512, /*preallocate_first_block=*/false);
     EXPECT_EQ(slab.getBlockCount(), 0u);
     EXPECT_EQ(slab.getAllocatedMemory(), 0u);
 
@@ -1004,7 +1271,7 @@ TEST(SlabTest, AllocateItems)
     // Why: growth must happen only after a buffer is full, and retained empty
     // buffers stay mapped until trim/reclaim (monotonic). Drive fills from
     // selectBlockSize so expectations track packing knobs.
-    Slab<128> slab(/*preallocate_first_block=*/true);
+    Slab<16> slab(128, /*preallocate_first_block=*/true);
 
     constexpr std::size_t kBuf = selectBlockSize<128>();
     constexpr std::size_t kSlots = kBuf / 128;
@@ -1052,7 +1319,7 @@ TEST(SlabTest, AllocateItems)
 
 TEST(SlabTest, DeallocateInvalidItem)
 {
-    Slab<256> slab;
+    Slab<16> slab(256);
 
     auto item1 = slab.allocateItem(200);
     EXPECT_NE(item1, nullptr);
@@ -1077,7 +1344,7 @@ TEST(SlabTest, DeallocateInvalidItem)
 // Size limits must throw in all build types (not only DEBUG via runtime_assert).
 TEST(SlabTest, AllocateOversizedThrows)
 {
-    Slab<128> slab;
+    Slab<16> slab(128);
     EXPECT_THROW(slab.allocateItem(129), std::invalid_argument);
     EXPECT_NO_THROW(slab.allocateItem(128));
 }
@@ -1098,7 +1365,7 @@ TEST(SlabProxyTest, SizeLimitsThrow)
 
 TEST(SlabTest, Alignment)
 {
-    Slab<64> slab;
+    Slab<16> slab(64);
 
     std::vector<std::byte*> items;
     for (int i = 0; i < 10; ++i)
@@ -1176,12 +1443,14 @@ TEST(PoolTest, Selector)
     EXPECT_EQ(nativeAlignmentClass(16), 16u);
     EXPECT_EQ(nativeAlignmentClass(32), 32u);
     EXPECT_EQ(nativeAlignmentClass(64), 64u);
+    EXPECT_EQ(nativeAlignmentClass(128), 128u);
     EXPECT_EQ(selectClassIndex(64, nativeAlignmentClass(8)), selectClassIndex(64, kSlabNativeAlignment));
     EXPECT_EQ(selectClassIndex(64, nativeAlignmentClass(4)), selectClassIndex(64, kSlabNativeAlignment));
 
     EXPECT_EQ(alignmentClassMaxElem(16), 4096u);
     EXPECT_EQ(alignmentClassMaxElem(32), 8192u);
     EXPECT_EQ(alignmentClassMaxElem(64), 16384u);
+    EXPECT_EQ(alignmentClassMaxElem(128), 24576u);
 
     // Explicit alignment-class-32 ladder (incl. denser top)
     EXPECT_EQ(selectClassIndex(32, 32), 0u);
@@ -1203,6 +1472,14 @@ TEST(PoolTest, Selector)
     EXPECT_EQ(selectClassIndex(4097, 64), 12u);
     EXPECT_EQ(selectClassIndex(16384, 64), 15u);
     EXPECT_EQ(selectClassIndex(16385, 64), std::numeric_limits<std::size_t>::max());
+
+    // Explicit alignment-class-128 ladder (15 rungs, max 24576)
+    EXPECT_EQ(selectClassIndex(128, 128), 0u);
+    EXPECT_EQ(selectClassIndex(192, 128), 1u);
+    EXPECT_EQ(selectClassIndex(1024, 128), 5u);
+    EXPECT_EQ(selectClassIndex(24576, 128), 14u);
+    EXPECT_EQ(selectClassIndex(24577, 128), std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(selectClassIndex(32768, 128), std::numeric_limits<std::size_t>::max());
 }
 
 
@@ -1273,7 +1550,8 @@ TEST(PoolTest, DeallocateRejectsMisalignedBase)
     pool.deallocate(real);
 
     *reinterpret_cast<std::uint32_t*>(fake_user - 4) = 32; // alloc_size
-    *reinterpret_cast<std::uint8_t*>(fake_user - 5) = 16;  // header_size
+    *reinterpret_cast<std::uint8_t*>(fake_user - 5) =
+        encodeHeaderSizeTag(16); // literal physical width
     *reinterpret_cast<std::uint8_t*>(fake_user - 6) = magic;
 
     EXPECT_FALSE(pool.try_deallocate(fake_user));
@@ -1281,17 +1559,53 @@ TEST(PoolTest, DeallocateRejectsMisalignedBase)
 }
 
 
-// Default align writes block_base + generation hints; free consumes them.
+// Default align writes (block_index, slot_index, class_index, block_generation) hints; free consumes them.
 TEST(PoolTest, HeaderRoutingHintsRoundTrip)
 {
     Pool pool;
     auto* p = pool.allocate(16);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), 16);
-    const auto hint_base = *reinterpret_cast<std::uintptr_t*>(p - 16);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), encodeHeaderSizeTag(16));
+    const auto hint_block = *reinterpret_cast<std::uint32_t*>(p - 16);
+    const auto hint_slot = *reinterpret_cast<std::uint16_t*>(p - 12);
+    const auto hint_class = *reinterpret_cast<std::uint16_t*>(p - 10);
     const auto hint_gen = *reinterpret_cast<std::uint16_t*>(p - 8);
-    EXPECT_NE(hint_base, 0u);
-    EXPECT_NE(hint_gen, 0);
+    EXPECT_NE(hint_block, kInvalidBlockIndex);
+    EXPECT_LT(hint_slot, 65535u);
+    // 16B payload + 16B header = 32B -> kLadder16[1].
+    EXPECT_EQ(hint_class, 1u);
+    EXPECT_NE(hint_gen, 0u);
+    EXPECT_NO_THROW(pool.deallocate(p));
+
+    // Large allocations (> 4096B for align 16) encode kHeaderLargeClassIndex.
+    auto* large_p = pool.allocate(8192);
+    ASSERT_NE(large_p, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint16_t*>(large_p - 10), kHeaderLargeClassIndex);
+    EXPECT_NO_THROW(pool.deallocate(large_p));
+}
+
+
+TEST(PoolTest, DeallocateRejectsForgedClassIndex)
+{
+    Pool pool;
+    auto* p = pool.allocate(16);
+    ASSERT_NE(p, nullptr);
+
+    const auto good_class = *reinterpret_cast<std::uint16_t*>(p - 10);
+    EXPECT_EQ(good_class, 1u);
+
+    // Out-of-range class_index is rejected at header decode without clearing magic.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = 99u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+
+    // Valid-range wrong class_index is rejected by the wrong slab and restores header.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = 0u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+
+    // Restoring the real class_index succeeds cleanly.
+    *reinterpret_cast<std::uint16_t*>(p - 10) = good_class;
     EXPECT_NO_THROW(pool.deallocate(p));
 }
 
@@ -1316,28 +1630,169 @@ TEST(PoolTest, DeallocateRejectsStaleBlockHint)
 }
 
 
-TEST(PoolTest, DeallocateRejectsForgedBlockBase)
+TEST(PoolTest, DeallocateRejectsForgedBlockIndex)
 {
     Pool pool;
     auto* p = pool.allocate(16);
     ASSERT_NE(p, nullptr);
 
-    const auto good_base = *reinterpret_cast<std::uintptr_t*>(p - 16);
-    *reinterpret_cast<std::uintptr_t*>(p - 16) = good_base ^ std::uintptr_t{0x40};
+    const auto good_block = *reinterpret_cast<std::uint32_t*>(p - 16);
+    *reinterpret_cast<std::uint32_t*>(p - 16) = good_block + 42u;
     EXPECT_FALSE(pool.try_deallocate(p));
 
-    *reinterpret_cast<std::uintptr_t*>(p - 16) = good_base;
+    *reinterpret_cast<std::uint32_t*>(p - 16) = good_block;
     EXPECT_NO_THROW(pool.deallocate(p));
 }
 
 
-TEST(PoolTest, Align8FreeWithoutRoutingHints)
+TEST(PoolTest, DeallocateRejectsForgedSlotIndex)
+{
+    Pool pool;
+    auto* p = pool.allocate(16);
+    ASSERT_NE(p, nullptr);
+
+    const auto good_slot = *reinterpret_cast<std::uint16_t*>(p - 12);
+    *reinterpret_cast<std::uint16_t*>(p - 12) =
+        static_cast<std::uint16_t>(good_slot + 1);
+    EXPECT_FALSE(pool.try_deallocate(p));
+
+    *reinterpret_cast<std::uint16_t*>(p - 12) = good_slot;
+    EXPECT_NO_THROW(pool.deallocate(p));
+}
+
+
+TEST(PoolTest, DeallocateRejectsInconsistentRoutingHint)
+{
+    Pool pool;
+    auto* p = pool.allocate(16);
+    ASSERT_NE(p, nullptr);
+
+    const auto good_block = *reinterpret_cast<std::uint32_t*>(p - 16);
+    const auto good_gen = *reinterpret_cast<std::uint16_t*>(p - 8);
+
+    // Non-zero gen with invalid block_index must fail closed.
+    *reinterpret_cast<std::uint32_t*>(p - 16) = kInvalidBlockIndex;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint32_t*>(p - 16) = good_block;
+
+    // Valid block_index with zero gen must fail closed.
+    *reinterpret_cast<std::uint16_t*>(p - 8) = 0;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint16_t*>(p - 8) = good_gen;
+
+    EXPECT_NO_THROW(pool.deallocate(p));
+}
+
+
+TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
+{
+    Pool pool;
+    // 8-byte request with align=8 has alloc_size=16 -> kLadder16[0] (zero footprint growth).
+    auto* tiny = pool.allocate(8, 8);
+    ASSERT_NE(tiny, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(tiny - 5),
+              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+    EXPECT_NE(*reinterpret_cast<std::uint16_t*>(tiny - 8), 0u);
+    EXPECT_NO_THROW(pool.deallocate(tiny));
+
+    // align=4 also uses compact 8-byte header in slabs16.
+    auto* a4 = pool.allocate(4, 4);
+    ASSERT_NE(a4, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(a4 - 5),
+              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+    EXPECT_NO_THROW(pool.deallocate(a4));
+
+    // Grow across multiple Blocks (16 + 8 = 24 -> kLadder16[1] = 32, 256 slots/Block),
+    // free via compact O(1) hints, trim empty Blocks, then refill and verify bumped gen.
+    std::vector<std::byte*> ptrs;
+    ptrs.reserve(600);
+    for (int i = 0; i < 600; ++i)
+    {
+        auto* p = pool.allocate(16, 8);
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                  static_cast<std::uint8_t>(kCompactHeader8Flag | 1u));
+        const auto packed = *reinterpret_cast<std::uint32_t*>(p - 4);
+        const auto blk_idx = packed >> kCompactHeader8SlotBits;
+        const auto slot_idx = packed & kCompactHeader8SlotMask;
+        EXPECT_LT(blk_idx, kCompactHeader8MaxBlocks);
+        EXPECT_LT(slot_idx, 256u);
+        EXPECT_NE(*reinterpret_cast<std::uint16_t*>(p - 8), 0u);
+        ptrs.push_back(p);
+    }
+    for (auto* p : ptrs)
+    {
+        EXPECT_NO_THROW(pool.deallocate(p));
+    }
+    EXPECT_GT(pool.trim(1), 0u);
+
+    // Refill after trim to verify compact header carries bumped generation cleanly.
+    ptrs.clear();
+    for (int i = 0; i < 600; ++i)
+    {
+        auto* p = pool.allocate(16, 8);
+        ASSERT_NE(p, nullptr);
+        ptrs.push_back(p);
+    }
+    for (auto* p : ptrs)
+    {
+        EXPECT_NO_THROW(pool.deallocate(p));
+    }
+
+    // Large align=8 (> kLadder16 max 4096) falls back cleanly to standard width 8.
+    auto* large = pool.allocate(8192, 8);
+    ASSERT_NE(large, nullptr);
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), encodeHeaderSizeTag(8));
+    EXPECT_NO_THROW(pool.deallocate(large));
+}
+
+
+TEST(PoolTest, Align8CompactDeallocateRejectsForgedHeader)
 {
     Pool pool;
     auto* p = pool.allocate(16, 8);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), 8);
-    EXPECT_NO_THROW(pool.deallocate(p));
+
+    const auto good_tag = *reinterpret_cast<std::uint8_t*>(p - 5);
+    const auto good_gen = *reinterpret_cast<std::uint16_t*>(p - 8);
+    const auto good_packed = *reinterpret_cast<std::uint32_t*>(p - 4);
+
+    // Stale generation must fail closed and restore header.
+    *reinterpret_cast<std::uint16_t*>(p - 8) =
+        static_cast<std::uint16_t>(good_gen + 1u);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 6), kAllocMagic);
+    EXPECT_EQ(*reinterpret_cast<std::uint16_t*>(p - 8),
+              static_cast<std::uint16_t>(good_gen + 1u));
+    *reinterpret_cast<std::uint16_t*>(p - 8) = good_gen;
+
+    // Zero generation must fail closed (inconsistent hint).
+    *reinterpret_cast<std::uint16_t*>(p - 8) = 0;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint16_t*>(p - 8) = good_gen;
+
+    // Forged block_index must fail closed.
+    *reinterpret_cast<std::uint32_t*>(p - 4) =
+        good_packed + (42u << kCompactHeader8SlotBits);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_EQ(*reinterpret_cast<std::uint32_t*>(p - 4),
+              good_packed + (42u << kCompactHeader8SlotBits));
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed;
+
+    // Forged slot_index must fail closed.
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed ^ 1u;
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint32_t*>(p - 4) = good_packed;
+
+    // Forged class_index pointing to a different slabs16 rung must fail closed.
+    *reinterpret_cast<std::uint8_t*>(p - 5) =
+        static_cast<std::uint8_t>(kCompactHeader8Flag | 0u);
+    EXPECT_FALSE(pool.try_deallocate(p));
+    *reinterpret_cast<std::uint8_t*>(p - 5) = good_tag;
+
+    // Valid free succeeds, and immediate double-free fails closed.
+    EXPECT_TRUE(pool.try_deallocate(p));
+    EXPECT_FALSE(pool.try_deallocate(p));
 }
 
 
@@ -1431,10 +1886,16 @@ TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
     ASSERT_NE(p, nullptr);
     resource.deallocate(p, 64, max_align);
 
-    std::size_t oversize = 128;
+    std::size_t oversize = 256;
     std::size_t not_pow2 = 12;
     EXPECT_THROW((void)resource.allocate(16, oversize), std::bad_alloc);
     EXPECT_THROW((void)resource.allocate(16, not_pow2), std::bad_alloc);
+
+    // Align 128 is in-range for Pool / PMR once kMaxAlignment rose.
+    void* p128 = resource.allocate(64, 128);
+    ASSERT_NE(p128, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p128) % 128, 0u);
+    resource.deallocate(p128, 64, 128);
 }
 
 
@@ -1600,7 +2061,7 @@ TEST(PoolTest, uniquePoolPtr)
 
 
 // Throws on the Nth successful live object when constructed == throw_at.
-// alignas(8): Pool::allocate requires alignment in [4, 64]; empty types are
+// alignas(8): Pool::allocate requires alignment in [4, 128]; empty types are
 // often alignof 1 and would hit the alignment check before the ctor path.
 struct alignas(8) ThrowOnNthConstruct
 {
@@ -1780,7 +2241,7 @@ TEST(PoolTest, Alignment)
         }
     }
 
-    EXPECT_THROW(pool.allocate(16, 128), std::invalid_argument);
+    EXPECT_THROW(pool.allocate(16, 256), std::invalid_argument);
     // Non-power-of-two must fail in all builds (not only debug asserts).
     EXPECT_THROW(pool.allocate(16, 12), std::invalid_argument);
     EXPECT_THROW(pool.allocate(16, 24), std::invalid_argument);
@@ -1799,6 +2260,10 @@ TEST(PoolTest, HighAlignmentFactories)
     {
         std::byte data[64];
     };
+    struct alignas(128) TwoLinePad
+    {
+        std::byte data[128];
+    };
 
     {
         auto p = make_pool_unique<AvxLike>(pool);
@@ -1815,6 +2280,14 @@ TEST(PoolTest, HighAlignmentFactories)
     {
         auto arr = make_pool_unique<CacheLine[]>(pool, 3);
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(arr.get()) % 64, 0u);
+    }
+    {
+        auto p = make_pool_unique<TwoLinePad>(pool);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p.get()) % 128, 0u);
+    }
+    {
+        auto p = make_pool_shared<TwoLinePad>(pool);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p.get()) % 128, 0u);
     }
 }
 
@@ -1845,7 +2318,7 @@ TEST(PoolTest, HighAlignmentSlabReuseAndProxy)
         pool.deallocate(p);
     }
 
-    // Footprint > 16384 on alignment class 64 → Proxy (still 64-byte aligned storage).
+    // Footprint > 16384 on alignment class 64 → Proxy (cache-line-or-64 aligned).
     auto* big = pool.allocate(16400, 64);
     EXPECT_NE(big, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(big) % 64, 0u);
@@ -1854,6 +2327,59 @@ TEST(PoolTest, HighAlignmentSlabReuseAndProxy)
     auto* mid = pool.allocate(2000, 32);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(mid) % 32, 0u);
     pool.deallocate(mid);
+}
+
+
+// Align-128 size-class round-trip, just-over-max → Proxy, and header_size=128 decode.
+TEST(PoolTest, Align128SlabReuseAndProxy)
+{
+    Pool pool;
+
+    EXPECT_EQ(kMaxAlignment, 128u);
+    EXPECT_EQ(kLadder128Count, 15u);
+    EXPECT_THROW(pool.allocate(64, 256), std::invalid_argument);
+
+    std::vector<std::byte*> first_round;
+    for (int i = 0; i < 32; ++i)
+    {
+        auto* p = pool.allocate(64, 128);
+        ASSERT_NE(p, nullptr);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 128, 0u);
+        // Literal 128 collides with compact-8 flag 0x80; store 0x90 sentinel.
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                  encodeHeaderSizeTag(128));
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), kStandardHeader128Tag);
+        first_round.push_back(p);
+    }
+    for (auto* p : first_round)
+    {
+        pool.deallocate(p);
+    }
+
+    for (int i = 0; i < 32; ++i)
+    {
+        auto* p = pool.allocate(64, 128);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 128, 0u);
+        pool.deallocate(p);
+    }
+
+    // Top in-class rung: footprint 24576 (user N = 24576 - 128).
+    auto* top = pool.allocate(24576 - 128, 128);
+    ASSERT_NE(top, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(top) % 128, 0u);
+    pool.deallocate(top);
+
+    // Just over class-128 max → SlabProxy; still 128-aligned user pointer.
+    auto* over = pool.allocate(24577 - 128, 128);
+    ASSERT_NE(over, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(over) % 128, 0u);
+    pool.deallocate(over);
+
+    // Large Proxy with request align 128 (well beyond ladder).
+    auto* huge = pool.allocate(32_KB, 128);
+    ASSERT_NE(huge, nullptr);
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(huge) % 128, 0u);
+    pool.deallocate(huge);
 }
 
 
@@ -1998,7 +2524,7 @@ TYPED_TEST(LockPolicyTest, MetadataAndSlabProxy)
     EXPECT_EQ(Traits::is_thread_safe, expected_thread_safe);
     EXPECT_EQ(Traits::name, expected_name);
 
-    Slab<64, 16, Lock> slab;
+    Slab<16, Lock> slab(64);
     EXPECT_EQ(slab.isThreadSafe(), expected_thread_safe);
     EXPECT_EQ(slab.lockPolicyName(), expected_name);
     EXPECT_EQ(slab.isThreadSafe(), Traits::is_thread_safe);
@@ -2016,16 +2542,18 @@ TYPED_TEST(LockPolicyTest, MetadataAndSlabProxy)
     EXPECT_EQ(pool.isThreadSafe(), Traits::is_thread_safe);
     EXPECT_EQ(pool.lockPolicyName(), Traits::name);
 
-    SlabProxy proxy;
-    EXPECT_TRUE(proxy.isThreadSafe());
-    EXPECT_EQ(proxy.lockPolicyName(), "system");
+    SlabProxy<Lock> proxy;
+    EXPECT_EQ(proxy.isThreadSafe(), expected_thread_safe);
+    EXPECT_EQ(proxy.lockPolicyName(), expected_name);
+    EXPECT_EQ(proxy.isThreadSafe(), Traits::is_thread_safe);
+    EXPECT_EQ(proxy.lockPolicyName(), Traits::name);
 }
 
 TYPED_TEST(LockPolicyTest, SlabLifecycleKnownBaseFreeAndReclaim)
 {
     using Lock = TypeParam;
 
-    Slab<64, 16, Lock> slab(/*preallocate_first_block=*/true);
+    Slab<16, Lock> slab(64, /*preallocate_first_block=*/true);
     ASSERT_EQ(slab.getBlockCount(), 1u);
 
     const std::size_t slots_per_block = slab.getAllocSize() / slab.getElemSize();
@@ -2037,20 +2565,23 @@ TYPED_TEST(LockPolicyTest, SlabLifecycleKnownBaseFreeAndReclaim)
     {
         AllocateItemResult res = slab.allocateItem(64);
         ASSERT_NE(res.ptr, nullptr);
-        ASSERT_NE(res.block_base, nullptr);
-        ASSERT_NE(res.block_generation, 0u);
-        EXPECT_TRUE(slab.findBlockForSlot(res.ptr).has_value());
+        ASSERT_TRUE(res.hasRoutingHint());
+        ASSERT_LT(res.slot_index, slots_per_block);
+        EXPECT_EQ(slab.findBlockForSlot(res.ptr), std::optional<std::size_t>{res.block_index});
         items.push_back(res);
     }
 
     EXPECT_GE(slab.getBlockCount(), 3u);
 
-    // Mix known-base hint frees and fallback frees.
+    // Mix indexed hint frees and O(log m) unhinted fallback frees.
     for (std::size_t i = 0; i < items.size(); ++i)
     {
         if ((i & 1u) == 0u)
         {
-            slab.deallocateItem(items[i].ptr, items[i].block_base, items[i].block_generation);
+            slab.deallocateItem(items[i].ptr,
+                                items[i].block_index,
+                                items[i].slot_index,
+                                items[i].block_generation);
         }
         else
         {
@@ -2058,9 +2589,13 @@ TYPED_TEST(LockPolicyTest, SlabLifecycleKnownBaseFreeAndReclaim)
         }
     }
 
+    const std::size_t capacity_before = slab.getBlockCapacity();
+    EXPECT_GE(capacity_before, 3u);
+    // deallocateItem never compacts trailing Block shells; trim() does.
     const std::size_t reclaimed = slab.reclaimEmptyBlocks(1);
     EXPECT_GE(reclaimed, 2u);
     EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
 }
 
 TYPED_TEST(LockPolicyTest, PoolTagCtorAllocFreeTrimAndSmartPtrs)
@@ -2175,21 +2710,964 @@ TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
     EXPECT_EQ(default_pool.lockPolicyName(),
               mlvlib::lock_traits<DefaultSlabLock>::name);
 
-    EXPECT_LT(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, std::mutex>));
+    EXPECT_LT(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, std::mutex>));
 
 #ifdef NDEBUG
-    static_assert(sizeof(Slab<64, 16, mlvlib::NullLock>) <
-                  sizeof(Slab<64, 16, mlvlib::SpinLock>),
+    static_assert(sizeof(Slab<16, mlvlib::NullLock>) <
+                  sizeof(Slab<16, mlvlib::SpinLock>),
                   "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release Slab");
-    static_assert(sizeof(Slab<64, 16, mlvlib::NullLock>) <
-                  sizeof(Slab<64, 16, std::mutex>));
-    EXPECT_LT(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    static_assert(sizeof(Slab<16, mlvlib::NullLock>) <
+                  sizeof(Slab<16, std::mutex>));
+    static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
+                  sizeof(SlabProxy<mlvlib::SpinLock>),
+                  "MLVLIB_NO_UNIQUE_ADDRESS should eliminate NullLock storage in release SlabProxy");
+    static_assert(sizeof(SlabProxy<mlvlib::NullLock>) <
+                  sizeof(SlabProxy<std::mutex>));
+    EXPECT_LT(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, mlvlib::SpinLock>));
+    EXPECT_LT(sizeof(SlabProxy<mlvlib::NullLock>),
+              sizeof(SlabProxy<mlvlib::SpinLock>));
 #else
-    EXPECT_LE(sizeof(Slab<64, 16, mlvlib::NullLock>),
-              sizeof(Slab<64, 16, mlvlib::SpinLock>));
+    EXPECT_LE(sizeof(Slab<16, mlvlib::NullLock>),
+              sizeof(Slab<16, mlvlib::SpinLock>));
+    EXPECT_LE(sizeof(SlabProxy<mlvlib::NullLock>),
+              sizeof(SlabProxy<mlvlib::SpinLock>));
 #endif
+}
+
+
+// ===========================================================================
+// Block class, DynBitset::find_next_set, stable-index refill & stale
+// hint rejection after trim/refill
+// ===========================================================================
+
+TEST(BlockTest, LifecycleNoexceptMoveAndDetachAttach)
+{
+    using Block64 = Block<16>;
+    constexpr std::size_t kBlock64Elem = 64;
+    constexpr std::size_t kBlock64Slots = selectBlockSize<64>() / 64;
+    constexpr std::size_t kBlock64Bytes = selectBlockSize<64>();
+    static_assert(std::is_nothrow_move_constructible_v<Block64>);
+    static_assert(std::is_nothrow_move_assignable_v<Block64>);
+    static_assert(!std::is_copy_constructible_v<Block64>);
+
+    Block64 empty;
+    EXPECT_FALSE(empty.isLive());
+    EXPECT_TRUE(empty.isEmpty());
+    EXPECT_FALSE(empty.hasFree());
+    // Default shell has no geometry yet (slots_per_block_ == 0); allocate fails closed.
+    EXPECT_EQ(empty.allocateSlot(0), 0u);
+    EXPECT_EQ(empty.slotsPerBlock(), 0u);
+
+    std::byte* buf = Block64::allocateRawBuffer(kBlock64Bytes);
+    Block64 blk(buf, 7, kBlock64Elem, static_cast<std::uint16_t>(kBlock64Slots));
+    EXPECT_TRUE(blk.isLive());
+    EXPECT_TRUE(blk.isEmpty());
+    EXPECT_TRUE(blk.hasFree());
+    EXPECT_EQ(blk.generation(), 7u);
+    EXPECT_EQ(blk.buffer(), buf);
+
+    const std::size_t s0 = blk.allocateSlot(0);
+    EXPECT_EQ(s0, 0u);
+    EXPECT_EQ(blk.liveCount(), 1u);
+    EXPECT_FALSE(blk.isEmpty());
+    EXPECT_TRUE(blk.testSlot(0));
+    EXPECT_TRUE(blk.containsAddress(blk.slotAddress(0)));
+
+    // Move preserves ownership and nulls source.
+    Block64 moved(std::move(blk));
+    EXPECT_FALSE(blk.isLive());
+    EXPECT_EQ(blk.buffer(), nullptr);
+    EXPECT_TRUE(moved.isLive());
+    EXPECT_EQ(moved.buffer(), buf);
+    EXPECT_EQ(moved.liveCount(), 1u);
+    EXPECT_TRUE(moved.testSlot(0));
+
+    moved.deallocateSlot(0);
+    EXPECT_TRUE(moved.isEmpty());
+    std::byte* detached = moved.detachBuffer();
+    EXPECT_EQ(detached, buf);
+    EXPECT_FALSE(moved.isLive());
+    Block<16>::freeRawBuffer(detached);
+}
+
+TEST(DynBitsetTest, FindNextSetAcrossWordBoundaries)
+{
+    DynBitset bits;
+    EXPECT_EQ(bits.find_next_set(0), 0u);
+
+    // 130 bits spans 3 uint64_t words (0..63, 64..127, 128..129).
+    for (std::size_t i = 0; i < 130; ++i)
+    {
+        bits.push_clear();
+    }
+    EXPECT_EQ(bits.size(), 130u);
+    EXPECT_EQ(bits.find_next_set(0), 130u);
+
+    bits.set(0);
+    bits.set(63);
+    bits.set(64);
+    bits.set(127);
+    bits.set(129);
+
+    EXPECT_EQ(bits.find_next_set(0), 0u);
+    EXPECT_EQ(bits.find_next_set(1), 63u);
+    EXPECT_EQ(bits.find_next_set(63), 63u);
+    EXPECT_EQ(bits.find_next_set(64), 64u);
+    EXPECT_EQ(bits.find_next_set(65), 127u);
+    EXPECT_EQ(bits.find_next_set(128), 129u);
+    EXPECT_EQ(bits.find_next_set(130), 130u);
+
+    bits.reset(63);
+    EXPECT_EQ(bits.find_next_set(1), 64u);
+}
+
+TEST(DynBitsetTest, FindPrevSetPopBackAndShrinkToFit)
+{
+    DynBitset bits;
+    EXPECT_EQ(bits.find_prev_set(0), 0u);
+    EXPECT_EQ(bits.find_prev_set(10), 0u);
+    bits.pop_back(); // safe on empty
+    EXPECT_EQ(bits.size(), 0u);
+
+    // 130 bits spans 3 uint64_t words (0..63, 64..127, 128..129).
+    for (std::size_t i = 0; i < 130; ++i)
+    {
+        bits.push_clear();
+    }
+    EXPECT_EQ(bits.find_prev_set(130), 130u);
+
+    bits.set(0);
+    bits.set(63);
+    bits.set(64);
+    bits.set(127);
+    bits.set(129);
+
+    EXPECT_EQ(bits.find_prev_set(200), 129u);
+    EXPECT_EQ(bits.find_prev_set(130), 129u);
+    EXPECT_EQ(bits.find_prev_set(129), 127u);
+    EXPECT_EQ(bits.find_prev_set(127), 64u);
+    EXPECT_EQ(bits.find_prev_set(64), 63u);
+    EXPECT_EQ(bits.find_prev_set(63), 0u);
+    EXPECT_EQ(bits.find_prev_set(1), 0u);
+    EXPECT_EQ(bits.find_prev_set(0), 130u);
+
+    // Popping clears the popped bit so re-pushing starts clean.
+    bits.pop_back(); // removes bit 129
+    EXPECT_EQ(bits.size(), 129u);
+    EXPECT_EQ(bits.find_prev_set(129), 127u);
+    bits.push_clear();
+    EXPECT_FALSE(bits.test(129));
+
+    // Pop down below word boundaries and shrink storage.
+    while (bits.size() > 64)
+    {
+        bits.pop_back();
+    }
+    bits.shrink_to_fit();
+    EXPECT_EQ(bits.size(), 64u);
+    EXPECT_EQ(bits.find_prev_set(64), 63u);
+    EXPECT_EQ(bits.find_next_set(0), 0u);
+    EXPECT_EQ(bits.find_next_set(1), 63u);
+}
+
+TEST(SlabStableIndexTest, TrimPreservesLiveBlockIndicesAndRefillsWithBumpedGeneration)
+{
+    Slab<16> slab(64, /*preallocate_first_block=*/true);
+    const std::size_t slots = slab.getAllocSize() / slab.getElemSize();
+
+    // Fill 3 Blocks: block 0, block 1, block 2.
+    std::vector<AllocateItemResult> b0, b1, b2;
+    for (std::size_t i = 0; i < slots; ++i) b0.push_back(slab.allocateItem(64));
+    for (std::size_t i = 0; i < slots; ++i) b1.push_back(slab.allocateItem(64));
+    for (std::size_t i = 0; i < slots; ++i) b2.push_back(slab.allocateItem(64));
+
+    ASSERT_EQ(slab.getBlockCount(), 3u);
+    ASSERT_EQ(slab.getBlockCapacity(), 3u);
+
+    const auto b0_idx = b0[0].block_index;
+    const auto b1_idx = b1[0].block_index;
+    const auto b2_idx = b2[0].block_index;
+    const auto b1_old_gen = b1[0].block_generation;
+    const auto b1_old_ptr = b1[0].ptr;
+    const auto b1_old_slot = b1[0].slot_index;
+
+    // Empty block 1 completely while keeping block 0 and block 2 live.
+    for (const auto& r : b1)
+    {
+        slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+    }
+
+    EXPECT_EQ(slab.reclaimEmptyBlocks(/*keep_min=*/1), 1u);
+    EXPECT_EQ(slab.getBlockCount(), 2u);
+    EXPECT_EQ(slab.getBlockCapacity(), 3u);
+    EXPECT_EQ(slab.getAllocatedMemory(), 2u * slab.getAllocSize());
+
+    // Stale hint into trimmed Block 1 must be rejected.
+    EXPECT_THROW(slab.deallocateItem(b1_old_ptr, b1_idx, b1_old_slot, b1_old_gen),
+                 std::invalid_argument);
+
+    // Block 0 and Block 2 indices did NOT move when Block 1 was trimmed!
+    EXPECT_EQ(slab.findBlockForSlot(b0[0].ptr), std::optional<std::size_t>{b0_idx});
+    EXPECT_EQ(slab.findBlockForSlot(b2[0].ptr), std::optional<std::size_t>{b2_idx});
+
+    // Allocate again: should O(1)-refill the trimmed Block 1 shell (no capacity growth)
+    // with a strictly new generation.
+    AllocateItemResult refilled = slab.allocateItem(64);
+    EXPECT_EQ(refilled.block_index, b1_idx);
+    EXPECT_NE(refilled.block_generation, b1_old_gen);
+    EXPECT_EQ(slab.getBlockCount(), 3u);
+    EXPECT_EQ(slab.getBlockCapacity(), 3u);
+
+    // Even after refill, the old generation hint targeting the same (block_index, slot_index)
+    // is rejected.
+    EXPECT_THROW(slab.deallocateItem(refilled.ptr, refilled.block_index,
+                                     refilled.slot_index, b1_old_gen),
+                 std::invalid_argument);
+
+    // Clean up all live allocations via their original stable hints.
+    slab.deallocateItem(refilled.ptr, refilled.block_index,
+                        refilled.slot_index, refilled.block_generation);
+    for (const auto& r : b0)
+    {
+        slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+    }
+    for (const auto& r : b2)
+    {
+        slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+    }
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), 2u);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    // High-to-low reclaim keeps Block 0 live and pops trailing trimmed shells (1 and 2).
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+}
+
+TEST(SlabStableIndexTest, TrimCompactsTrailingShellsNotDeallocate)
+{
+    Slab<16> slab(64, /*preallocate_first_block=*/true);
+    const std::size_t slots = slab.getAllocSize() / slab.getElemSize();
+
+    // Grow to 70 Blocks (above shrink hysteresis threshold of 64).
+    constexpr std::size_t kNumBlocks = 70;
+    std::vector<std::vector<AllocateItemResult>> allocs(kNumBlocks);
+    for (std::size_t b = 0; b < kNumBlocks; ++b)
+    {
+        allocs[b].reserve(slots);
+        for (std::size_t s = 0; s < slots; ++s)
+        {
+            allocs[b].push_back(slab.allocateItem(64));
+        }
+    }
+    ASSERT_EQ(slab.getBlockCount(), kNumBlocks);
+    ASSERT_EQ(slab.getBlockCapacity(), kNumBlocks);
+
+    // Remember a stale hint from the tail Block before freeing it.
+    const AllocateItemResult tail_sample = allocs.back()[0];
+
+    // Free EVERY slot across all 70 Blocks via deallocateItem — must NOT compact shells!
+    for (const auto& blk_allocs : allocs)
+    {
+        for (const auto& r : blk_allocs)
+        {
+            slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+        }
+    }
+    EXPECT_EQ(slab.getBlockCount(), kNumBlocks);
+    EXPECT_EQ(slab.getBlockCapacity(), kNumBlocks);
+
+    // Explicit trim (keep_min=1) detaches 69 trailing Blocks and compacts blocks_ down to 1.
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), kNumBlocks - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+
+    // Stale hint for popped tail Block index must fail closed (out of range).
+    EXPECT_THROW(slab.deallocateItem(tail_sample.ptr, tail_sample.block_index,
+                                     tail_sample.slot_index, tail_sample.block_generation),
+                 std::invalid_argument);
+
+    // Re-growing back up to 70 Blocks assigns strictly newer generations, so
+    // the old tail_sample hint is STILL rejected even once index 69 exists again.
+    std::vector<AllocateItemResult> regrown;
+    regrown.reserve(kNumBlocks * slots);
+    for (std::size_t i = 0; i < kNumBlocks * slots; ++i)
+    {
+        regrown.push_back(slab.allocateItem(64));
+    }
+    ASSERT_EQ(slab.getBlockCapacity(), kNumBlocks);
+    const AllocateItemResult& new_tail = regrown.back();
+    ASSERT_EQ(new_tail.block_index, tail_sample.block_index);
+    EXPECT_NE(new_tail.block_generation, tail_sample.block_generation);
+
+    EXPECT_THROW(slab.deallocateItem(new_tail.ptr, new_tail.block_index,
+                                     new_tail.slot_index, tail_sample.block_generation),
+                 std::invalid_argument);
+
+    // Keep one slot alive in the highest Block while freeing all others:
+    // trim() detaches interior empty Blocks without moving the tail Block's index,
+    // then compacts the entire tail once that final Block is freed and trimmed.
+    const AllocateItemResult pinned = regrown.back();
+    regrown.pop_back();
+    for (const auto& r : regrown)
+    {
+        slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+    }
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), kNumBlocks - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), kNumBlocks);
+    EXPECT_EQ(slab.findBlockForSlot(pinned.ptr),
+              std::optional<std::size_t>{pinned.block_index});
+
+    // Freeing the pinned slot does not compact until trim() is invoked again.
+    slab.deallocateItem(pinned.ptr, pinned.block_index,
+                        pinned.slot_index, pinned.block_generation);
+    EXPECT_EQ(slab.getBlockCapacity(), kNumBlocks);
+
+    // Once completely idle, trim() relocates the sole empty Block's buffer to
+    // index 0 with a bumped generation and compacts all 69 shells down to 1.
+    EXPECT_EQ(slab.reclaimEmptyBlocks(0), 0u);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+    EXPECT_THROW(slab.deallocateItem(pinned.ptr, pinned.block_index,
+                                     pinned.slot_index, pinned.block_generation),
+                 std::invalid_argument);
+
+    // Allocation after compaction lands at Block 0 and works cleanly.
+    AllocateItemResult after_idle = slab.allocateItem(64);
+    EXPECT_EQ(after_idle.block_index, 0u);
+    EXPECT_EQ(slab.findBlockForSlot(after_idle.ptr), std::optional<std::size_t>{0u});
+    slab.deallocateItem(after_idle.ptr, after_idle.block_index,
+                        after_idle.slot_index, after_idle.block_generation);
+}
+
+
+// Regression test for lazy-sorted flat address_index_:
+// Growing many Blocks after glibc LIFO frees frequently yields descending or
+// non-monotonic OS buffer addresses. Both const findBlockForSlot() (before any
+// locked sort) and unhinted deallocateItem() (which sorts lazily once) must
+// resolve every Block accurately across growth, trim, and refill cycles.
+TEST(SlabTest, AddressIndexLazySortAndRefill)
+{
+    constexpr std::size_t kElem = 64;
+    constexpr std::size_t kBlocks = 48;
+    constexpr std::size_t kSlots = selectBlockSize<kElem>() / kElem;
+
+    // Seed glibc's free list with many same-sized blocks so the second Slab
+    // is likely to receive buffers in non-ascending (LIFO) address order.
+    {
+        Slab<16, mlvlib::NullLock> primer(64);
+        std::vector<std::byte*> primer_ptrs;
+        primer_ptrs.reserve(kBlocks * kSlots);
+        for (std::size_t i = 0; i < kBlocks * kSlots; ++i)
+        {
+            primer_ptrs.push_back(primer.allocateItem(kElem).ptr);
+        }
+        for (std::byte* p : primer_ptrs)
+        {
+            primer.deallocateItem(p);
+        }
+    }
+
+    Slab<16, mlvlib::NullLock> slab(64);
+    std::vector<AllocateItemResult> items;
+    items.reserve(kBlocks * kSlots);
+    for (std::size_t i = 0; i < kBlocks * kSlots; ++i)
+    {
+        items.push_back(slab.allocateItem(kElem));
+    }
+    ASSERT_EQ(slab.getBlockCount(), kBlocks);
+
+    // Const findBlockForSlot() must work accurately BEFORE any unhinted free
+    // triggers lazy sorting of address_index_.
+    for (std::size_t b = 0; b < kBlocks; ++b)
+    {
+        const AllocateItemResult& first = items[b * kSlots];
+        const AllocateItemResult& last = items[b * kSlots + (kSlots - 1)];
+        EXPECT_EQ(slab.findBlockForSlot(first.ptr), std::optional<std::size_t>{first.block_index});
+        EXPECT_EQ(slab.findBlockForSlot(last.ptr), std::optional<std::size_t>{last.block_index});
+    }
+
+    // Free odd Blocks via unhinted deallocateItem (triggers lazy sort on first
+    // call, then O(log m) binary search), keeping even Blocks live.
+    for (std::size_t b = 1; b < kBlocks; b += 2)
+    {
+        for (std::size_t s = 0; s < kSlots; ++s)
+        {
+            slab.deallocateItem(items[b * kSlots + s].ptr);
+        }
+    }
+
+    // Trim odd empty Blocks, then refill them (appends new buffers into
+    // trimmed_blocks_ shells, potentially making address_index_ unsorted again).
+    const std::size_t trimmed = slab.reclaimEmptyBlocks(1);
+    EXPECT_EQ(trimmed, kBlocks / 2);
+
+    std::vector<AllocateItemResult> refilled;
+    refilled.reserve((kBlocks / 2) * kSlots);
+    for (std::size_t i = 0; i < (kBlocks / 2) * kSlots; ++i)
+    {
+        refilled.push_back(slab.allocateItem(kElem));
+    }
+    EXPECT_EQ(slab.getBlockCount(), kBlocks);
+
+    // Verify both surviving even Blocks and newly refilled odd Blocks via
+    // findBlockForSlot() and unhinted deallocateItem().
+    for (std::size_t b = 0; b < kBlocks; b += 2)
+    {
+        const AllocateItemResult& sample = items[b * kSlots];
+        EXPECT_EQ(slab.findBlockForSlot(sample.ptr), std::optional<std::size_t>{sample.block_index});
+        for (std::size_t s = 0; s < kSlots; ++s)
+        {
+            slab.deallocateItem(items[b * kSlots + s].ptr);
+        }
+    }
+    for (const AllocateItemResult& r : refilled)
+    {
+        EXPECT_EQ(slab.findBlockForSlot(r.ptr), std::optional<std::size_t>{r.block_index});
+        slab.deallocateItem(r.ptr);
+    }
+
+    // Unknown pointer still rejected cleanly after sorting + trimming.
+    alignas(16) std::byte bogus[64]{};
+    EXPECT_EQ(slab.findBlockForSlot(bogus), std::nullopt);
+    EXPECT_THROW(slab.deallocateItem(bogus), std::invalid_argument);
+}
+
+
+// ===========================================================================
+// Track B: Multi-thread randomized-order churn, concurrent trim, and
+// full->available orphaned heap-Pool retirement stress tests
+// ===========================================================================
+
+namespace
+{
+    template<mlvlib::BasicLockable Lock>
+    void runRandomizedSizeAndOrderChurn()
+    {
+        Pool pool(std::in_place_type<Lock>);
+        constexpr std::size_t kThreads = 4;
+        constexpr std::size_t kWorkingSet = 384; // spans multiple Blocks per class
+        constexpr std::size_t kStepsPerThread = 2500;
+        static constexpr std::size_t kAlignments[] = {8, 16, 32, 64};
+
+        struct LiveAlloc
+        {
+            std::byte* ptr{nullptr};
+            std::size_t size{0};
+            std::uint8_t tag{0};
+        };
+
+        std::vector<std::vector<LiveAlloc>> leftovers(kThreads);
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+
+        for (std::size_t t = 0; t < kThreads; ++t)
+        {
+            workers.emplace_back([&pool, &leftovers, t]() {
+                std::mt19937 gen(static_cast<std::uint32_t>(0xB2511u + t * 7919u));
+                std::uniform_int_distribution<std::size_t> align_dist(0, 3);
+                std::uniform_int_distribution<std::size_t> size_bucket(0, 99);
+
+                auto next_size = [&](std::size_t align) -> std::size_t {
+                    const std::size_t r = size_bucket(gen);
+                    if (r < 50) return 8 + (gen() % 56);          // 8..63 B (hot small classes)
+                    if (r < 85) return 64 + (gen() % 448);        // 64..511 B
+                    if (r < 97) return 512 + (gen() % 3072);      // 512..3583 B
+                    return (align <= 16) ? 6000u : 18000u;        // occasional SlabProxy large
+                };
+
+                std::vector<LiveAlloc> live;
+                live.reserve(kWorkingSet);
+
+                for (std::size_t step = 0; step < kStepsPerThread; ++step)
+                {
+                    if (live.size() >= kWorkingSet || (!live.empty() && (gen() & 1u) == 0 && live.size() > kWorkingSet / 2))
+                    {
+                        // Random-index eviction: frees scatter out of allocation order
+                        // across Blocks and size classes.
+                        const std::size_t idx = gen() % live.size();
+                        const LiveAlloc& victim = live[idx];
+                        ASSERT_EQ(static_cast<std::uint8_t>(victim.ptr[0]), victim.tag);
+                        ASSERT_EQ(static_cast<std::uint8_t>(victim.ptr[victim.size - 1]), victim.tag);
+                        pool.deallocate(victim.ptr);
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+
+                    const std::size_t align = kAlignments[align_dist(gen)];
+                    const std::size_t sz = next_size(align);
+                    std::byte* p = pool.allocate(sz, align);
+                    ASSERT_NE(p, nullptr);
+                    ASSERT_EQ(reinterpret_cast<std::uintptr_t>(p) % align, 0u);
+                    const std::uint8_t tag = static_cast<std::uint8_t>((t * 53u + step) & 0xFFu);
+                    p[0] = static_cast<std::byte>(tag);
+                    p[sz - 1] = static_cast<std::byte>(tag);
+                    live.push_back(LiveAlloc{p, sz, tag});
+                }
+
+                leftovers[t] = std::move(live);
+            });
+        }
+
+        for (auto& w : workers)
+        {
+            w.join();
+        }
+
+        // Cross-thread shuffled handoff: merge all surviving allocations, shuffle,
+        // and let kThreads consumers verify sentinels and free across Blocks.
+        std::vector<LiveAlloc> all_leftovers;
+        for (auto& vec : leftovers)
+        {
+            all_leftovers.insert(all_leftovers.end(), vec.begin(), vec.end());
+        }
+        std::mt19937 shuf_gen(0xC0FFEE42u);
+        std::shuffle(all_leftovers.begin(), all_leftovers.end(), shuf_gen);
+
+        std::vector<std::thread> consumers;
+        consumers.reserve(kThreads);
+        const std::size_t total = all_leftovers.size();
+        for (std::size_t t = 0; t < kThreads; ++t)
+        {
+            const std::size_t begin = (total * t) / kThreads;
+            const std::size_t end = (total * (t + 1)) / kThreads;
+            consumers.emplace_back([&pool, &all_leftovers, begin, end]() {
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    const LiveAlloc& a = all_leftovers[i];
+                    ASSERT_EQ(static_cast<std::uint8_t>(a.ptr[0]), a.tag);
+                    ASSERT_EQ(static_cast<std::uint8_t>(a.ptr[a.size - 1]), a.tag);
+                    pool.deallocate(a.ptr);
+                }
+            });
+        }
+        for (auto& c : consumers)
+        {
+            c.join();
+        }
+
+        EXPECT_EQ(pool.live_allocation_count(), 0u);
+    }
+
+    template<mlvlib::BasicLockable Lock>
+    void runRandomizedChurnWithTrimStorm()
+    {
+        Pool pool(std::in_place_type<Lock>);
+        constexpr std::size_t kWorkers = 4;
+        constexpr std::size_t kRounds = 40;
+        constexpr std::size_t kBurst = 192; // forces multi-Block growth & complete drains
+
+        std::atomic<bool> stop_trim{false};
+        std::thread trimmer([&pool, &stop_trim]() {
+            while (!stop_trim.load(std::memory_order_relaxed))
+            {
+                (void)pool.trim(1);
+                std::this_thread::yield();
+            }
+        });
+
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (std::size_t t = 0; t < kWorkers; ++t)
+        {
+            workers.emplace_back([&pool, t]() {
+                std::mt19937 gen(static_cast<std::uint32_t>(0x7713u + t * 3571u));
+                constexpr std::size_t kSizes[] = {16, 24, 48, 96, 200};
+                std::vector<std::pair<std::byte*, std::uint8_t>> live;
+                live.reserve(kBurst);
+
+                for (std::size_t r = 0; r < kRounds; ++r)
+                {
+                    for (std::size_t i = 0; i < kBurst; ++i)
+                    {
+                        const std::size_t sz = kSizes[gen() % 5];
+                        const std::size_t align = ((i & 3u) == 0) ? 8u : 16u;
+                        std::byte* p = pool.allocate(sz, align);
+                        ASSERT_NE(p, nullptr);
+                        const std::uint8_t tag = static_cast<std::uint8_t>((t + r + i) & 0xFFu);
+                        p[0] = static_cast<std::byte>(tag);
+                        live.emplace_back(p, tag);
+                    }
+                    // Free in randomized order so Blocks drain unevenly while trim() runs.
+                    std::shuffle(live.begin(), live.end(), gen);
+                    for (const auto& [p, tag] : live)
+                    {
+                        ASSERT_EQ(static_cast<std::uint8_t>(p[0]), tag);
+                        pool.deallocate(p);
+                    }
+                    live.clear();
+                }
+            });
+        }
+
+        for (auto& w : workers)
+        {
+            w.join();
+        }
+        stop_trim.store(true, std::memory_order_relaxed);
+        trimmer.join();
+
+        EXPECT_EQ(pool.live_allocation_count(), 0u);
+        (void)pool.trim(1);
+    }
+} // namespace
+
+TEST(PoolTest, MultiThreadRandomizedSizeAndOrderChurn)
+{
+    runRandomizedSizeAndOrderChurn<mlvlib::SpinLock>();
+    runRandomizedSizeAndOrderChurn<std::mutex>();
+}
+
+TEST(PoolTest, MultiThreadRandomizedChurnWithConcurrentTrimStorm)
+{
+    runRandomizedChurnWithTrimStorm<mlvlib::SpinLock>();
+    runRandomizedChurnWithTrimStorm<std::mutex>();
+}
+
+TEST(PoolTest, MultiThreadHeapPoolRetiresAfterFullToAvailableEdge)
+{
+    // Fill several full Blocks in a heap-owned PoolHandle, drop the handle so
+    // the Pool is orphaned, and free all slots concurrently from 4 threads so
+    // full->available (was_full) and last-slot (was_last) edges race directly.
+    PoolHandle handle = PoolHandle::create();
+    ASSERT_NE(handle.get(), nullptr);
+    if (!handle.get()->isThreadSafe())
+    {
+        GTEST_SKIP() << "Multi-thread retirement requires thread-safe Pool";
+    }
+
+    PoolLifetimeToken token = handle.lifetime_token();
+    Pool* raw_pool = handle.get();
+    ASSERT_TRUE(token.alive());
+
+    constexpr std::size_t kThreads = 4;
+    constexpr std::size_t kItems = 4096; // >= 16 full Blocks for 32-byte class
+
+    std::vector<std::byte*> items;
+    items.reserve(kItems);
+    for (std::size_t i = 0; i < kItems; ++i)
+    {
+        std::byte* p = raw_pool->allocate(16, 16);
+        ASSERT_NE(p, nullptr);
+        items.push_back(p);
+    }
+
+    // Orphan the Pool: only live allocations keep it alive.
+    handle = PoolHandle{};
+    ASSERT_TRUE(token.alive());
+
+    std::mt19937 gen(0xFA11ED01u);
+    std::shuffle(items.begin(), items.end(), gen);
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        const std::size_t begin = (kItems * t) / kThreads;
+        const std::size_t end = (kItems * (t + 1)) / kThreads;
+        threads.emplace_back([raw_pool, &items, &go, begin, end]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                raw_pool->deallocate(items[i]);
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_FALSE(token.alive());
+}
+
+
+TEST(SlabTest, ShardedMultiThreadTrimDrainsSecondaryShardsToOneBlock)
+{
+    Slab<16, std::mutex> slab(64, /*preallocate_first_block=*/true);
+    ASSERT_EQ(slab.getBlockCount(), 1u);
+    ASSERT_EQ(slab.getBlockCapacity(), 1u);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItemsPerThread = 64;
+    std::vector<std::vector<AllocateItemResult>> per_thread(kThreads);
+    std::atomic<std::size_t> ready{0};
+    std::atomic<bool> release{false};
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            auto& out = per_thread[t];
+            out.reserve(kItemsPerThread);
+            for (std::size_t i = 0; i < kItemsPerThread; ++i)
+            {
+                out.push_back(slab.allocateItem(64));
+                ASSERT_NE(out.back().ptr, nullptr);
+            }
+            ready.fetch_add(1, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    while (ready.load(std::memory_order_acquire) < kThreads)
+    {
+        std::this_thread::yield();
+    }
+
+    // With K=8 shards (or any K>=2), 6 concurrent threads allocate across
+    // distinct shards, and findBlockForSlot must return the exact encoded index.
+    if (slab.getShardCount() >= kThreads)
+    {
+        EXPECT_GE(slab.getBlockCount(), kThreads);
+    }
+    EXPECT_EQ(slab.liveAllocationCount(), kThreads * kItemsPerThread);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        const auto& sample = per_thread[t][0];
+        EXPECT_EQ(slab.findBlockForSlot(sample.ptr),
+                  std::optional<std::size_t>{sample.block_index});
+    }
+
+    release.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    // Free half via hinted cross-thread path on main thread, half via unhinted path.
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        for (std::size_t i = 0; i < kItemsPerThread; ++i)
+        {
+            const auto& r = per_thread[t][i];
+            if ((i & 1u) == 0)
+            {
+                slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+            }
+            else
+            {
+                slab.deallocateItem(r.ptr);
+            }
+        }
+    }
+
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t blocks_before_trim = slab.getBlockCount();
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), blocks_before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+}
+
+
+TEST(PoolTest, ShardedAlign8CompactHintsAcrossMultipleThreads)
+{
+    Pool pool(std::in_place_type<std::mutex>);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItemsPerThread = 400; // forces multi-Block growth per shard
+    std::vector<std::byte*> all_ptrs(kThreads * kItemsPerThread, nullptr);
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> producers;
+    producers.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        producers.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            const std::size_t base = t * kItemsPerThread;
+            for (std::size_t i = 0; i < kItemsPerThread; ++i)
+            {
+                std::byte* p = pool.allocate(16, 8);
+                ASSERT_NE(p, nullptr);
+                // Every shard's encoded block_index must fit in the compact-8 header.
+                EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
+                          static_cast<std::uint8_t>(kCompactHeader8Flag | 1u));
+                all_ptrs[base + i] = p;
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : producers)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(pool.live_allocation_count(), kThreads * kItemsPerThread);
+
+    // Shuffle and free across a fresh set of threads so every free crosses shards.
+    std::mt19937 gen(0x5A1D0008u);
+    std::shuffle(all_ptrs.begin(), all_ptrs.end(), gen);
+
+    go.store(false, std::memory_order_relaxed);
+    std::vector<std::thread> consumers;
+    consumers.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        consumers.emplace_back([&, t]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            const std::size_t begin = t * kItemsPerThread;
+            const std::size_t end = begin + kItemsPerThread;
+            for (std::size_t i = begin; i < end; ++i)
+            {
+                EXPECT_NO_THROW(pool.deallocate(all_ptrs[i]));
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : consumers)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+    EXPECT_GT(pool.trim(1), 0u);
+}
+
+
+TEST(SlabTest, DynamicShardCountAutoAndOverrides)
+{
+    Slab<16, std::mutex> auto_slab(64, /*preallocate_first_block=*/true);
+    const std::size_t auto_k = auto_slab.getShardCount();
+    EXPECT_GE(auto_k, 1u);
+    EXPECT_LE(auto_k, 64u);
+    EXPECT_EQ(auto_k & (auto_k - 1), 0u);
+
+    // NullLock compiles out sharding regardless of constructor override.
+    Slab<16, mlvlib::NullLock> null_slab(64, /*preallocate_first_block=*/false, /*shard_count=*/16);
+    EXPECT_EQ(null_slab.getShardCount(), 1u);
+
+    // Explicit per-Slab shard count overrides normalize to power-of-2 in [1, 64].
+    Slab<16, std::mutex> s1(64, false, 1);
+    Slab<16, std::mutex> s3(64, false, 3);
+    Slab<16, std::mutex> s64(64, false, 64);
+    Slab<16, std::mutex> s_over(64, false, 256);
+    EXPECT_EQ(s1.getShardCount(), 1u);
+    EXPECT_EQ(s3.getShardCount(), 4u);
+    EXPECT_EQ(s64.getShardCount(), 64u);
+    EXPECT_EQ(s_over.getShardCount(), 64u);
+
+    // Hint pointing to an uninitialized secondary shard must throw cleanly.
+    auto item = auto_slab.allocateItem(64);
+    ASSERT_NE(item.ptr, nullptr);
+    if (auto_k > 1)
+    {
+        EXPECT_THROW(auto_slab.deallocateItem(item.ptr, /*block_index=*/1u, item.slot_index, item.block_generation),
+                     std::invalid_argument);
+    }
+    EXPECT_NO_THROW(auto_slab.deallocateItem(item.ptr, item.block_index, item.slot_index, item.block_generation));
+    EXPECT_EQ(auto_slab.liveAllocationCount(), 0u);
+}
+
+
+TEST(SlabTest, OversubscribedShardHoppingUnderHighContention)
+{
+    // Force K=4 shards with 16 concurrent threads (4x oversubscribed) to exercise
+    // try_lock() shard hopping, adaptive hint updates, and cross-shard frees.
+    Slab<16, std::mutex> slab(64, /*preallocate_first_block=*/true, /*shard_count=*/4);
+    ASSERT_EQ(slab.getShardCount(), 4u);
+
+    constexpr std::size_t kThreads = 16;
+    constexpr std::size_t kRounds = 200;
+    constexpr std::size_t kBatch = 16;
+
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&]() {
+            while (!go.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            std::array<AllocateItemResult, kBatch> live{};
+            for (std::size_t r = 0; r < kRounds; ++r)
+            {
+                for (std::size_t i = 0; i < kBatch; ++i)
+                {
+                    live[i] = slab.allocateItem(64);
+                    ASSERT_NE(live[i].ptr, nullptr);
+                }
+                for (std::size_t i = 0; i < kBatch; ++i)
+                {
+                    slab.deallocateItem(live[i].ptr, live[i].block_index, live[i].slot_index, live[i].block_generation);
+                }
+            }
+        });
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t before_trim = slab.getBlockCount();
+    EXPECT_GE(before_trim, 1u);
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
+    EXPECT_EQ(slab.getBlockCapacity(), 1u);
+}
+
+
+TEST(SlabTest, BasicLockableWithoutTryLockCompilesAndWorks)
+{
+    struct MinimalBasicLock
+    {
+        std::mutex m;
+        void lock() { m.lock(); }
+        void unlock() { m.unlock(); }
+    };
+    static_assert(mlvlib::BasicLockable<MinimalBasicLock>);
+    static_assert(!mlvlib::lock_traits<MinimalBasicLock>::supports_try_lock);
+
+    Slab<16, MinimalBasicLock> slab(64, /*preallocate_first_block=*/true, /*shard_count=*/4);
+    ASSERT_EQ(slab.getShardCount(), 4u);
+
+    constexpr std::size_t kThreads = 6;
+    constexpr std::size_t kItems = 64;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&]() {
+            std::vector<AllocateItemResult> items;
+            items.reserve(kItems);
+            for (std::size_t i = 0; i < kItems; ++i)
+            {
+                items.push_back(slab.allocateItem(64));
+                ASSERT_NE(items.back().ptr, nullptr);
+            }
+            for (const auto& r : items)
+            {
+                slab.deallocateItem(r.ptr, r.block_index, r.slot_index, r.block_generation);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    EXPECT_EQ(slab.liveAllocationCount(), 0u);
+    const std::size_t before_trim = slab.getBlockCount();
+    EXPECT_EQ(slab.reclaimEmptyBlocks(1), before_trim - 1);
+    EXPECT_EQ(slab.getBlockCount(), 1u);
 }
 
 
