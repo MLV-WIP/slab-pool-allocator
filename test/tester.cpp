@@ -2393,10 +2393,10 @@ TEST(PoolTest, MultiThreadTest)
                      << ") is not thread-safe";
     }
 
-    std::size_t const num_cores = std::thread::hardware_concurrency();
-    println("Detected {} hardware threads", num_cores);
-    ASSERT_GT(num_cores, 0u);
-    const std::size_t num_threads = num_cores * 8 / 10;
+    const std::size_t num_threads = spa_mt_torture::configuredTestThreads();
+    println("Using {} test threads (override via --threads=N or SPALLOCATOR_TEST_THREADS)",
+            num_threads);
+    ASSERT_GT(num_threads, 0u);
 
     Pool pool;
 
@@ -2664,7 +2664,8 @@ TYPED_TEST(LockPolicyTest, ThreadedChurnWhenThreadSafe)
     }
 
     Pool pool(std::in_place_type<Lock>);
-    constexpr std::size_t kThreads = 4;
+    const std::size_t kThreads = spa_mt_torture::configuredTestThreads();
+    ASSERT_GT(kThreads, 0u);
     constexpr int kPairsPerThread = 2000;
 
     std::vector<std::thread> threads;
@@ -3147,7 +3148,8 @@ namespace
     void runRandomizedSizeAndOrderChurn()
     {
         Pool pool(std::in_place_type<Lock>);
-        constexpr std::size_t kThreads = 4;
+        const std::size_t kThreads = spa_mt_torture::configuredTestThreads();
+        ASSERT_GT(kThreads, 0u);
         constexpr std::size_t kWorkingSet = 384; // spans multiple Blocks per class
         constexpr std::size_t kStepsPerThread = 2500;
         static constexpr std::size_t kAlignments[] = {8, 16, 32, 64};
@@ -3255,7 +3257,8 @@ namespace
     void runRandomizedChurnWithTrimStorm()
     {
         Pool pool(std::in_place_type<Lock>);
-        constexpr std::size_t kWorkers = 4;
+        const std::size_t kWorkers = spa_mt_torture::configuredTestThreads();
+        ASSERT_GT(kWorkers, 0u);
         constexpr std::size_t kRounds = 40;
         constexpr std::size_t kBurst = 192; // forces multi-Block growth & complete drains
 
@@ -3363,7 +3366,8 @@ TEST(PoolTest, MultiThreadHeapPoolRetiresAfterFullToAvailableEdge)
     Pool* raw_pool = handle.get();
     ASSERT_TRUE(token.alive());
 
-    constexpr std::size_t kThreads = 4;
+    const std::size_t kThreads = spa_mt_torture::configuredTestThreads();
+    ASSERT_GT(kThreads, 0u);
     constexpr std::size_t kItems = 4096; // >= 16 full Blocks for 32-byte class
 
     std::vector<std::byte*> items;
@@ -3697,7 +3701,8 @@ TEST(SlabTest, BasicLockableWithoutTryLockCompilesAndWorks)
 // ===========================================================================
 // Multi-threaded torture suites (Block / Slab / Pool)
 // Shared helpers: test/mt_torture_helpers.hpp
-// Knobs: SPALLOCATOR_TORTURE_ROUNDS, SPALLOCATOR_TORTURE_STAGGER_US
+// Knobs: SPALLOCATOR_TORTURE_ROUNDS, SPALLOCATOR_TORTURE_STAGGER_US;
+// workers via configuredTestThreads() (--threads=N / SPALLOCATOR_TEST_THREADS).
 // TrimStorm above remains the focused concurrent-trim regression canary.
 // ===========================================================================
 
@@ -3723,7 +3728,8 @@ namespace
         std::vector<LiveSlot> shared_live;
         shared_live.reserve(slots);
 
-        const std::size_t workers = 4;
+        const std::size_t workers = configuredTestThreads();
+        ASSERT_GT(workers, 0u);
         const std::size_t rounds = tortureRounds(24);
         const std::size_t burst =
             std::min<std::size_t>(std::max<std::size_t>(slots / 2, 8u),
@@ -3935,7 +3941,8 @@ namespace
                                    shard_count);
         ASSERT_GE(slab.getBlockCount(), 1u);
 
-        const std::size_t workers = 4;
+        const std::size_t workers = configuredTestThreads();
+        ASSERT_GT(workers, 0u);
         const std::size_t rounds = tortureRounds(20);
         const std::size_t burst = 96;
 
@@ -4129,7 +4136,8 @@ namespace
 
         Pool pool(std::in_place_type<Lock>);
         constexpr std::size_t kAlignments[] = {8, 16, 32, 64, 128};
-        const std::size_t workers = 4;
+        const std::size_t workers = configuredTestThreads();
+        ASSERT_GT(workers, 0u);
         const std::size_t rounds = tortureRounds(24);
         const std::size_t burst = 128;
 
@@ -4399,6 +4407,9 @@ void pre_test()
 int main(int argc, char** argv)
 {
     pre_test();
+
+    // Bench-style --threads=N (also SPALLOCATOR_TEST_THREADS); strip before gtest.
+    spa_mt_torture::applyTestThreadArgs(argc, argv);
 
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

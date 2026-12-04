@@ -1,9 +1,16 @@
 /*
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Shared helpers for multi-threaded Block / Slab / Pool torture tests.
- * CI defaults stay small; raise SPALLOCATOR_TORTURE_ROUNDS (and optional
- * SPALLOCATOR_TORTURE_STAGGER_US) for longer local soaks.
+ * Shared helpers for multi-threaded Block / Slab / Pool torture tests and
+ * suite-wide MT worker sizing.
+ *
+ * Thread count (same idea as bench `--threads=N`):
+ *   CLI:  ./tester --threads=N …
+ *   env:  SPALLOCATOR_TEST_THREADS=N
+ *   default: hardware_concurrency() * 8 / 10
+ * CLI wins over env when both are set; values < 1 are ignored.
+ *
+ * Soak knobs: SPALLOCATOR_TORTURE_ROUNDS, SPALLOCATOR_TORTURE_STAGGER_US.
  */
 
 #pragma once
@@ -49,6 +56,70 @@ inline std::size_t tortureRounds(std::size_t ci_default) noexcept
 inline std::size_t tortureStaggerUs() noexcept
 {
     return envSizeT("SPALLOCATOR_TORTURE_STAGGER_US", 0);
+}
+
+namespace detail
+{
+    // 0 means "no CLI override".
+    inline std::atomic<std::size_t>& cliTestThreads() noexcept
+    {
+        static std::atomic<std::size_t> value{0};
+        return value;
+    }
+} // namespace detail
+
+inline std::size_t defaultTestThreads() noexcept
+{
+    return std::thread::hardware_concurrency() * 8 / 10;
+}
+
+// Suite-wide MT worker count: CLI --threads=N, else SPALLOCATOR_TEST_THREADS,
+// else hardware_concurrency() * 8 / 10 (historical MultiThreadTest default).
+inline std::size_t configuredTestThreads() noexcept
+{
+    const std::size_t cli = detail::cliTestThreads().load(std::memory_order_relaxed);
+    if (cli >= 1)
+    {
+        return cli;
+    }
+    const std::size_t from_env = envSizeT("SPALLOCATOR_TEST_THREADS", 0);
+    if (from_env >= 1)
+    {
+        return from_env;
+    }
+    return defaultTestThreads();
+}
+
+// Strip `--threads=N` from argv (bench-style) before InitGoogleTest.
+inline void applyTestThreadArgs(int& argc, char** argv) noexcept
+{
+    if (argv == nullptr || argc < 1)
+    {
+        return;
+    }
+    int out = 1;
+    for (int i = 1; i < argc; ++i)
+    {
+        const char* raw = argv[i];
+        const std::string_view a = raw != nullptr ? std::string_view{raw} : std::string_view{};
+        constexpr std::string_view kPrefix = "--threads=";
+        if (a.size() > kPrefix.size() && a.compare(0, kPrefix.size(), kPrefix) == 0)
+        {
+            char* end = nullptr;
+            const unsigned long long parsed =
+                std::strtoull(a.data() + kPrefix.size(), &end, 10);
+            if (end != a.data() + kPrefix.size() &&
+                (end == nullptr || *end == '\0') && parsed >= 1ull)
+            {
+                detail::cliTestThreads().store(static_cast<std::size_t>(parsed),
+                                               std::memory_order_relaxed);
+            }
+            continue; // drop even if parse failed so gtest never sees it
+        }
+        argv[out++] = argv[i];
+    }
+    argv[out] = nullptr;
+    argc = out;
 }
 
 inline std::uint32_t threadSeed(std::size_t thread_index, std::uint32_t base) noexcept
