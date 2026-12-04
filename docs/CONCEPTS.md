@@ -329,7 +329,7 @@ recovers the slot base, and asks the owning slab backend to free that base (or
 
 Default allocations (`align = 16`, or `32` / `64` / `128`) already require at
 least a 16-byte header so the returned user pointer stays aligned. The core
-metadata (`alloc_size`, packed tag, `magic`) only needs 6 bytes, leaving 10 bytes
+metadata (`alloc_size`, header tag, `magic`) only needs 6 bytes, leaving 10 bytes
 of alignment padding that would otherwise sit unused.
 
 This library packs **routing hints** into those padding bytes: the owning
@@ -339,9 +339,11 @@ Block addresses and dividing by `ElemSize`, the `Slab` indexes directly into
 `blocks_[block_index]` and verifies `generation` and
 `item == blk.slotAddress(slot_index)` in **O(1)**.
 
-Requests with `align ≤ 8` use a compact 8-byte header with no room for hints
-and intentionally fall back to the address-lookup path rather than doubling the
-header size to 16 bytes.
+Requests with `align ≤ 8` keep an 8-byte **compact** header that still carries
+routing hints (flagged class index + packed block/slot); only oversized or
+extreme cases fall back to an unhinted 8-byte layout. Align-128 uses physical
+header width 128 with tag sentinel `0x90` (literal `0x80` is reserved for
+compact-8) — see IMPLEMENTATION.
 
 ### What to remember as a user
 
@@ -351,7 +353,7 @@ header size to 16 bytes.
 - Header width grows with alignment (`max(8, alignment)`), which is why
   high-align requests change footprint and sometimes alignment class.  
 
-Byte-level layout: [IMPLEMENTATION.md — Memory layout](IMPLEMENTATION.md#memory-layout).
+Byte-level layout (including the align-128 `0x90` tag): [IMPLEMENTATION.md — Memory layout](IMPLEMENTATION.md#memory-layout).
 
 **Teaching angle:** metadata placement is a recurring systems theme — allocator
 headers, network packet headers, and database row headers all trade a few hidden
