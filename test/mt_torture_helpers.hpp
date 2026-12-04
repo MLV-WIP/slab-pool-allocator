@@ -68,13 +68,16 @@ namespace detail
     }
 } // namespace detail
 
+// Historical MultiThreadTest used hw*8/10; clamp so 0-/1-core hosts still get ≥1
+// (integer division otherwise yields 0 and ASSERT_GT fails the suite).
 inline std::size_t defaultTestThreads() noexcept
 {
-    return std::thread::hardware_concurrency() * 8 / 10;
+    const std::size_t scaled = std::thread::hardware_concurrency() * 8 / 10;
+    return scaled >= 1 ? scaled : 1;
 }
 
 // Suite-wide MT worker count: CLI --threads=N, else SPALLOCATOR_TEST_THREADS,
-// else hardware_concurrency() * 8 / 10 (historical MultiThreadTest default).
+// else defaultTestThreads() (hw*8/10, minimum 1).
 inline std::size_t configuredTestThreads() noexcept
 {
     const std::size_t cli = detail::cliTestThreads().load(std::memory_order_relaxed);
