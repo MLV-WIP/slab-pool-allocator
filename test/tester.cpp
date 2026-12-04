@@ -35,7 +35,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <random>
@@ -4395,6 +4397,387 @@ TEST(PoolTest, MultiThreadTorturePatterns)
 
     runPoolMtTorture<mlvlib::SpinLock>();
     runPoolMtTorture<std::mutex>();
+}
+
+
+// ===========================================================================
+// Black-box API / class-interface boundary tests
+//
+// Only public Pool / factory / PoolAllocator / PMR surface. No header poking,
+// freemap inspection, block/slot/generation hints, or other impl details.
+// Complements white-box header/hint suites and the MT tortures above.
+// ===========================================================================
+
+namespace
+{
+    bool isPowerOfTwo(std::size_t n) noexcept
+    {
+        return n >= 1 && (n & (n - 1)) == 0;
+    }
+
+    void expectAligned(const void* p, std::size_t alignment)
+    {
+        ASSERT_NE(p, nullptr);
+        ASSERT_TRUE(isPowerOfTwo(alignment));
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % alignment, 0u);
+    }
+} // namespace
+
+
+TEST(PoolApiBoundaryTest, AllocateHonorsAlignmentAndWritableSize)
+{
+    Pool pool;
+    static constexpr std::size_t kSizes[] = {1, 7, 16, 64, 100, 4096, 16384};
+    static constexpr std::size_t kAligns[] = {4, 8, 16, 32, 64, 128};
+
+    std::vector<std::byte*> live;
+    live.reserve(std::size(kSizes) * std::size(kAligns));
+
+    for (std::size_t size : kSizes)
+    {
+        for (std::size_t align : kAligns)
+        {
+            std::byte* p = pool.allocate(size, align);
+            expectAligned(p, align);
+            // Observable contract: caller may write the full requested size.
+            std::memset(p, 0xA5, size);
+            EXPECT_EQ(static_cast<std::uint8_t>(p[0]), 0xA5);
+            EXPECT_EQ(static_cast<std::uint8_t>(p[size - 1]), 0xA5);
+            live.push_back(p);
+        }
+    }
+
+    EXPECT_EQ(pool.live_allocation_count(), live.size());
+    for (std::byte* p : live)
+    {
+        pool.deallocate(p);
+    }
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolApiBoundaryTest, AllocateRejectsInvalidAlignmentAndOversize)
+{
+    Pool pool;
+
+    EXPECT_THROW(pool.allocate(16, 0), std::invalid_argument);
+    EXPECT_THROW(pool.allocate(16, 3), std::invalid_argument);   // not power of two
+    EXPECT_THROW(pool.allocate(16, 6), std::invalid_argument);
+    EXPECT_THROW(pool.allocate(16, 256), std::invalid_argument); // > kMaxAlignment
+    EXPECT_THROW(pool.allocate(kMaxAllocationBytes + 1), std::out_of_range);
+
+    // Failures must not leak into the live counter.
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolApiBoundaryTest, TryDeallocateNullForeignAndDoubleFree)
+{
+    Pool pool;
+
+    EXPECT_TRUE(pool.try_deallocate(nullptr));
+    EXPECT_NO_THROW(pool.deallocate(nullptr));
+
+    std::byte stack[128]{};
+    EXPECT_FALSE(pool.try_deallocate(stack + 16));
+    EXPECT_THROW(pool.deallocate(stack + 16), std::invalid_argument);
+
+    std::byte* p = pool.allocate(64);
+    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(pool.try_deallocate(p));
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+
+    EXPECT_FALSE(pool.try_deallocate(p));
+    EXPECT_THROW(pool.deallocate(p), std::invalid_argument);
+}
+
+
+TEST(PoolApiBoundaryTest, CrossPoolFreeFailsClosed)
+{
+    Pool a;
+    Pool b;
+
+    std::byte* p = a.allocate(128, 32);
+    expectAligned(p, 32);
+    std::memset(p, 0x3C, 128);
+
+    EXPECT_FALSE(b.try_deallocate(p));
+    EXPECT_THROW(b.deallocate(p), std::invalid_argument);
+
+    // Still owned by A — writable and freeable there.
+    EXPECT_EQ(static_cast<std::uint8_t>(p[0]), 0x3C);
+    EXPECT_TRUE(a.try_deallocate(p));
+    EXPECT_EQ(a.live_allocation_count(), 0u);
+    EXPECT_EQ(b.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolApiBoundaryTest, TrimDoesNotDisturbLiveAllocs)
+{
+    Pool pool;
+
+    std::vector<std::byte*> live;
+    for (int i = 0; i < 256; ++i)
+    {
+        std::byte* p = pool.allocate(96, 16);
+        expectAligned(p, 16);
+        p[0] = static_cast<std::byte>(i & 0xFF);
+        live.push_back(p);
+    }
+    const auto live_n = pool.live_allocation_count();
+    const std::size_t retained_before = pool.getAllocatedMemory();
+    ASSERT_GT(retained_before, 0u);
+
+    // Quiet-point trim with live traffic outstanding must not free user pointers.
+    (void)pool.trim(1);
+    EXPECT_EQ(pool.live_allocation_count(), live_n);
+    for (std::size_t i = 0; i < live.size(); ++i)
+    {
+        EXPECT_EQ(static_cast<std::uint8_t>(live[i][0]), static_cast<std::uint8_t>(i & 0xFF));
+    }
+
+    for (std::byte* p : live)
+    {
+        pool.deallocate(p);
+    }
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+
+    (void)pool.trim(1);
+    EXPECT_LE(pool.getAllocatedMemory(), retained_before);
+}
+
+
+TEST(PoolApiBoundaryTest, LargePathRoundTripViaPublicAllocate)
+{
+    // Size well above size-class ladders — still just Pool::allocate/deallocate.
+    Pool pool;
+    constexpr std::size_t kLarge = 32_KB;
+    std::byte* p = pool.allocate(kLarge, 64);
+    expectAligned(p, 64);
+    std::memset(p, 0x5A, kLarge);
+    EXPECT_EQ(static_cast<std::uint8_t>(p[0]), 0x5A);
+    EXPECT_EQ(static_cast<std::uint8_t>(p[kLarge - 1]), 0x5A);
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+    pool.deallocate(p);
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolApiBoundaryTest, SelectClassIndexMonotonicAtFixedAlign)
+{
+    // Public free function: larger footprints never select an earlier rung.
+    for (std::size_t align : {std::size_t{16}, std::size_t{32}, std::size_t{64},
+                              std::size_t{128}})
+    {
+        std::size_t prev = 0;
+        bool saw_npos = false;
+        for (std::size_t size = 1; size <= 40_KB; size = size < 256 ? size + 1
+                                                                   : size + 64)
+        {
+            const std::size_t idx = selectClassIndex(size, align);
+            if (idx == std::numeric_limits<std::size_t>::max())
+            {
+                saw_npos = true;
+                continue;
+            }
+            EXPECT_FALSE(saw_npos) << "npos then valid for size=" << size;
+            EXPECT_GE(idx, prev);
+            prev = idx;
+        }
+    }
+}
+
+
+TEST(PoolApiBoundaryTest, PoolAllocatorVectorRoundTrip)
+{
+    Pool pool;
+    {
+        std::vector<int, PoolAllocator<int>> v(PoolAllocator<int>{pool});
+        for (int i = 0; i < 1000; ++i)
+        {
+            v.push_back(i);
+        }
+        EXPECT_EQ(v.size(), 1000u);
+        EXPECT_EQ(v.front(), 0);
+        EXPECT_EQ(v.back(), 999);
+        EXPECT_GT(pool.live_allocation_count(), 0u);
+    }
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolApiBoundaryTest, MultiThreadPublicApiChurn)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    Pool pool;
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+    constexpr int kOps = 1500;
+
+    FailState fail;
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0xA11CEu));
+                std::uniform_int_distribution<std::size_t> size_dist(1, 2048);
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(t + 1);
+
+                std::vector<LiveTagged> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps; ++i)
+                {
+                    if (!fail.ok())
+                    {
+                        break;
+                    }
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = pool.allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("allocate returned null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveTagged{p, size, tag});
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveTagged item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("sentinel mismatch before free");
+                            break;
+                        }
+                        if (!pool.try_deallocate(item.ptr))
+                        {
+                            fail.record("try_deallocate failed for live pointer");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+                }
+                for (const LiveTagged& item : live)
+                {
+                    if (!pool.try_deallocate(item.ptr))
+                    {
+                        fail.record("drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+    (void)pool.trim(1);
+}
+
+
+TEST(PoolApiBoundaryTest, ConcurrentTrimWhileAllocating)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    Pool pool;
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+
+    FailState fail;
+    std::atomic<bool> stop{false};
+    std::thread trimmer([&]() {
+        while (!stop.load(std::memory_order_relaxed) && fail.ok())
+        {
+            (void)pool.trim(1);
+            std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0xB0A7u));
+                const auto tag = static_cast<std::uint8_t>(0x40 + t);
+                for (int round = 0; round < 40 && fail.ok(); ++round)
+                {
+                    std::vector<LiveTagged> batch;
+                    batch.reserve(64);
+                    for (int i = 0; i < 64; ++i)
+                    {
+                        const std::size_t size = 48 + (gen() % 200);
+                        std::byte* p = pool.allocate(size, 16);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % 16u) != 0u)
+                        {
+                            fail.record("allocate null/misaligned under trim");
+                            return;
+                        }
+                        paintSentinel(p, size, tag);
+                        batch.push_back(LiveTagged{p, size, tag});
+                    }
+                    shuffleInPlace(batch, gen);
+                    for (const LiveTagged& item : batch)
+                    {
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("sentinel mismatch under concurrent trim");
+                            return;
+                        }
+                        pool.deallocate(item.ptr);
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    trimmer.join();
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
 }
 
 

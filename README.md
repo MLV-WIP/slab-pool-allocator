@@ -240,7 +240,7 @@ Multi-threaded **torture** cases (`BlockTest.MultiThreadTorture*`, `SlabTest.Mul
 # or: SPALLOCATOR_TEST_THREADS=8 ./obj/threadsan/tester …
 ```
 
-Default when unset: `hardware_concurrency() * 8 / 10`. Scenario-fixed shard tests (e.g. 6-thread trim drain, 16-thread oversubscribed hop) keep their hardcodes. CI uses small torture round defaults; for longer local soaks:
+Default when unset: `hardware_concurrency() * 8 / 10`. Scenario-fixed shard tests (e.g. 6-thread trim drain, 16-thread oversubscribed hop) keep their hardcodes. `PoolApiBoundaryTest.*` exercises public Pool / factory / allocator contracts without peeking at headers or freemaps. CI uses small torture round defaults; for longer local soaks:
 
 ```bash
 SPALLOCATOR_TORTURE_ROUNDS=200 SPALLOCATOR_TORTURE_STAGGER_US=50 \
