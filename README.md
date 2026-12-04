@@ -233,13 +233,27 @@ The repo-root [`IMPLEMENTATION.md`](IMPLEMENTATION.md) redirects here. Source he
 
 The suite in `test/tester.cpp` covers slab growth/trim, size-class routing, header validation (including interior frees), thread safety, compile-time lock policies (`SpinLock`, `std::mutex`, `NullLock`), smart-pointer exception safety, `PoolAllocator` / STL integration, and `PoolMemoryResource` / `std::pmr`. SpinLock, NullLock, lock_traits, and LifetimeObserver tests live in mlvlib.
 
+Multi-threaded **torture** cases (`BlockTest.MultiThreadTorture*`, `SlabTest.MultiThreadTorture*` — size-class only, no `SlabProxy` — and `PoolTest.MultiThreadTorture*`) sit alongside the focused `PoolTest.MultiThreadRandomizedChurnWithConcurrentTrimStorm` regression. Suite-wide MT worker count (tortures, `MultiThreadTest`, TrimStorm churn, lock-policy threaded churn, heap-retirement drain) is configurable like bench:
+
+```bash
+./obj/threadsan/tester --threads=8 --gtest_filter='*Torture*'
+# or: SPALLOCATOR_TEST_THREADS=8 ./obj/threadsan/tester …
+```
+
+Default when unset: `hardware_concurrency() * 8 / 10`. Scenario-fixed shard tests (e.g. 6-thread trim drain, 16-thread oversubscribed hop) keep their hardcodes. `PoolApiBoundaryTest.*` exercises public Pool / factory / allocator contracts without peeking at headers or freemaps. CI uses small torture round defaults; for longer local soaks:
+
+```bash
+SPALLOCATOR_TORTURE_ROUNDS=200 SPALLOCATOR_TORTURE_STAGGER_US=50 \
+  ./obj/threadsan/tester --gtest_filter='*Torture*:*TrimStorm*'
+```
+
 ```bash
 make test
 # equivalent:
 make && ./obj/addrsan/tester
 ```
 
-CI (`.github/workflows/c-cpp.yml`) runs the full suite for **release** (`-O3 -DNDEBUG`, plus coverage), **addrsan**, and **threadsan** (covering both `SpinLock` and `std::mutex`), plus a **null-st** single-threaded `NullLock` matrix (`addrsan` and `release`), on both clang and gcc. Locally:
+CI (`.github/workflows/c-cpp.yml`) runs the full suite for **release** (`-O3 -DNDEBUG`, plus coverage), **addrsan**, and **threadsan** (covering both `SpinLock` and `std::mutex`), plus a **null-st** single-threaded `NullLock` matrix (`addrsan` and `release`; MT tortures skip there), on both clang and gcc. Locally:
 
 ```bash
 ./configure --build-type=release --enable-tests && make test

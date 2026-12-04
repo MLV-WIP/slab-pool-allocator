@@ -1784,6 +1784,8 @@ Also tracked on the
 | Artifact | Proves |
 |----------|--------|
 | `test/tester.cpp` | Slab growth/trim/`DynBitset` scaling, pool routing/alignment/header validation, multi-thread pool use, smart-pointer exception safety, PoolHandle/BlockToken lifetime, SpinLock contention, LifetimeObserver (including concurrent `isAlive`) |
+| `test/mt_torture_helpers.hpp` + `*Torture*` / TrimStorm gtests | Block / Slab (size-class only) / Pool MT stress under release/addrsan/threadsan; suite MT workers via `configuredTestThreads()` (`--threads=N` or `SPALLOCATOR_TEST_THREADS`, default `hardware_concurrency() * 8 / 10`); `SPALLOCATOR_TORTURE_ROUNDS` / `SPALLOCATOR_TORTURE_STAGGER_US` for local soak; TrimStorm stays the focused concurrent-trim canary |
+| `PoolApiBoundaryTest.*` | Black-box public Pool / `selectClassIndex` / `PoolAllocator` contracts (alignment, reject paths, cross-pool free, trim vs live, large path, MT churn) — no header/freemap inspection |
 | `demos/demo_spalloc_shared_ptr.cpp` | Pool as domain + `make_pool_shared` + `PoolAllocator` with STL containers |
 | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, in-demo tracing decorator |
 | mlvlib `demos/demo_lifetime_observer.cpp` | Single-strand vs mutex-guarded cross-thread observer patterns |
