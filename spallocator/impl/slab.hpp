@@ -106,6 +106,17 @@ namespace spallocator
             throw std::invalid_argument(msg);
         }
 
+        // Format inside the cold helper so std::format / exception IR stays out of
+        // hot allocateItem/deallocateItem (same intent as throwSizeExceedsElemSize).
+        // Prefer this over inline throw std::invalid_argument(std::format(...)).
+        template<class... Args>
+        [[noreturn]] SPALLOCATOR_COLD_NOINLINE inline void throwInvalidArgument(
+            std::format_string<Args...> fmt, Args&&... args)
+        {
+            throw std::invalid_argument(
+                std::format(fmt, std::forward<Args>(args)...));
+        }
+
         // Per-thread preferred shard hint. Initialized from a monotonic counter
         // so the main thread starts on shard 0 and the first K threads start on
         // disjoint shards with zero collisions. Updated adaptively when try_lock()
@@ -712,10 +723,10 @@ namespace spallocator
                         "Invalid item pointer; Block not live: "
                         "block_index={}, hint_gen={}",
                         block_index, block_generation);
-                    throw std::invalid_argument(std::format(
+                    detail::throwInvalidArgument(
                         "Invalid item pointer; block not live (trimmed shell) "
                         "block_index={} hint_gen={}",
-                        block_index, block_generation));
+                        block_index, block_generation);
                 }
                 if (blk.generation() != block_generation) [[unlikely]]
                 {
@@ -723,11 +734,11 @@ namespace spallocator
                         "Invalid item pointer; generation mismatch: "
                         "block_index={}, live={}, blk_gen={}, hint_gen={}",
                         block_index, blk.isLive(), blk.generation(), block_generation);
-                    throw std::invalid_argument(std::format(
+                    detail::throwInvalidArgument(
                         "Invalid item pointer; block generation mismatch "
                         "block_index={} blk_gen={} hint_gen={} live_count={}",
                         block_index, blk.generation(), block_generation,
-                        blk.liveCount()));
+                        blk.liveCount());
                 }
 
                 if (slot_index >= slots_per_block_ || item != blk.slotAddress(slot_index)) [[unlikely]]
