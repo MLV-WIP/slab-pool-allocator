@@ -40,6 +40,7 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -3257,9 +3258,16 @@ namespace
         constexpr std::size_t kRounds = 40;
         constexpr std::size_t kBurst = 192; // forces multi-Block growth & complete drains
 
+        // Capture the first dealloc failure on a worker thread instead of letting
+        // std::terminate hide the slab-layer message (generation mismatch, etc.).
+        std::mutex fail_mu;
+        std::string fail_msg;
+        std::atomic<bool> failed{false};
+
         std::atomic<bool> stop_trim{false};
-        std::thread trimmer([&pool, &stop_trim]() {
-            while (!stop_trim.load(std::memory_order_relaxed))
+        std::thread trimmer([&pool, &stop_trim, &failed]() {
+            while (!stop_trim.load(std::memory_order_relaxed) &&
+                   !failed.load(std::memory_order_relaxed))
             {
                 (void)pool.trim(1);
                 std::this_thread::yield();
@@ -3270,13 +3278,13 @@ namespace
         workers.reserve(kWorkers);
         for (std::size_t t = 0; t < kWorkers; ++t)
         {
-            workers.emplace_back([&pool, t]() {
+            workers.emplace_back([&pool, &fail_mu, &fail_msg, &failed, t]() {
                 std::mt19937 gen(static_cast<std::uint32_t>(0x7713u + t * 3571u));
                 constexpr std::size_t kSizes[] = {16, 24, 48, 96, 200};
                 std::vector<std::pair<std::byte*, std::uint8_t>> live;
                 live.reserve(kBurst);
 
-                for (std::size_t r = 0; r < kRounds; ++r)
+                for (std::size_t r = 0; r < kRounds && !failed.load(std::memory_order_relaxed); ++r)
                 {
                     for (std::size_t i = 0; i < kBurst; ++i)
                     {
@@ -3293,7 +3301,20 @@ namespace
                     for (const auto& [p, tag] : live)
                     {
                         ASSERT_EQ(static_cast<std::uint8_t>(p[0]), tag);
-                        pool.deallocate(p);
+                        try
+                        {
+                            pool.deallocate(p);
+                        }
+                        catch (const std::exception& ex)
+                        {
+                            failed.store(true, std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> g(fail_mu);
+                            if (fail_msg.empty())
+                            {
+                                fail_msg = ex.what();
+                            }
+                            return;
+                        }
                     }
                     live.clear();
                 }
@@ -3307,6 +3328,7 @@ namespace
         stop_trim.store(true, std::memory_order_relaxed);
         trimmer.join();
 
+        EXPECT_TRUE(fail_msg.empty()) << fail_msg;
         EXPECT_EQ(pool.live_allocation_count(), 0u);
         (void)pool.trim(1);
     }

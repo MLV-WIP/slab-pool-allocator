@@ -216,6 +216,9 @@ namespace spallocator
         // live_count_ packed before freemap_ for O(1) isEmpty/isFull in the
         // alignment gap ahead of freemap_'s uint64_t array (perf placement).
         std::byte* buffer_{nullptr};
+
+        // 0 is a sentinel: no live Block generation (dead/default/moved-from shell).
+        // Live gens are minted by Slab::nextBlockGenerationLocked (skips 0).
         std::uint16_t generation_{0};
         std::uint16_t live_count_{0};
         std::uint16_t slots_per_block_{0};
@@ -462,6 +465,7 @@ namespace spallocator
     {
         std::byte* doomed = buffer_;
         buffer_ = nullptr;
+        generation_ = 0; // sentinel: shell is not live (matches moved-from)
         live_count_ = 0;
         freemap_.clear();
         return doomed;
