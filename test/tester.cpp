@@ -970,7 +970,7 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
     PoolLifetimeToken token = h.lifetime_token();
     Pool* raw_pool = h.get();
 
-    // Mix across slabs16/32/64/128 and SlabProxy (large -> bit 63 under Option B).
+    // Mix across slabs16/32/64/128 and SlabProxy (large -> sticky bit 63).
     std::byte* p16 = raw_pool->allocate(24, 8);
     std::byte* p32 = raw_pool->allocate(64, 32);
     std::byte* p64 = raw_pool->allocate(128, 64);
@@ -1473,7 +1473,7 @@ TEST(PoolTest, Selector)
     EXPECT_EQ(selectClassIndex(16384, 64), 15u);
     EXPECT_EQ(selectClassIndex(16385, 64), std::numeric_limits<std::size_t>::max());
 
-    // Explicit alignment-class-128 ladder (Option B: 15 rungs, max 24576)
+    // Explicit alignment-class-128 ladder (15 rungs, max 24576)
     EXPECT_EQ(selectClassIndex(128, 128), 0u);
     EXPECT_EQ(selectClassIndex(192, 128), 1u);
     EXPECT_EQ(selectClassIndex(1024, 128), 5u);
@@ -2318,7 +2318,7 @@ TEST(PoolTest, HighAlignmentSlabReuseAndProxy)
         pool.deallocate(p);
     }
 
-    // Footprint > 16384 on alignment class 64 → Proxy (max(HDIS, 64) aligned).
+    // Footprint > 16384 on alignment class 64 → Proxy (cache-line-or-64 aligned).
     auto* big = pool.allocate(16400, 64);
     EXPECT_NE(big, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(big) % 64, 0u);
@@ -2368,7 +2368,7 @@ TEST(PoolTest, Align128SlabReuseAndProxy)
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(top) % 128, 0u);
     pool.deallocate(top);
 
-    // Just over truncated max → SlabProxy; still 128-aligned user pointer.
+    // Just over class-128 max → SlabProxy; still 128-aligned user pointer.
     auto* over = pool.allocate(24577 - 128, 128);
     ASSERT_NE(over, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(over) % 128, 0u);

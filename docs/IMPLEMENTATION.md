@@ -70,8 +70,8 @@ you need the “why pools / why slabs” story without code structure.
                     └───────────────────┬─────────────────────┘
                  ┌──────────────────────┼──────────────────────┐
                  ▼                      ▼                      ▼
-           Slab<16,Lock>          Slab<32|64,Lock>         SlabProxy
-           (slabs16)              (slabs32 / slabs64)      (>class max → ::new[])
+           Slab<16,Lock>          Slab<32|64|128,Lock>     SlabProxy
+           (slabs16)              (slabs32/64/128)         (>class max → ::new[])
                  │                      │
                  ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
                  └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
@@ -135,29 +135,53 @@ Case 1b — Fallback unhinted 8-byte header (header_size = 8, SlabProxy large al
   │                                                            │
   ▼                                                            ▼
 ┌──────────┬─────────┬──────────────┬─────────────────┬──────────────────┐
-│ pad (2B) │ magic   │ header_size  │ alloc_size      │ payload (N B)    │
-│ (0)      │ (1 B)   │ (1 B, = 8)   │ (uint32 / 4 B)  │                  │
+│ pad (2B) │ magic   │ packed tag   │ alloc_size      │ payload (N B)    │
+│ (0)      │ (1 B)   │ (1 B)        │ (uint32 / 4 B)  │                  │
 └──────────┴─────────┴──────────────┴─────────────────┴──────────────────┘
   −8…−7      −6        −5             −4…−1
 
-Case 2 — Standard header_size ≥ 16 (default align 16, or 32/64; naturally-aligned routing hints):
+Case 2 — Standard header_size ≥ 16 (default align 16, or 32/64/128; naturally-aligned routing hints):
 
   slot base                                                                          user pointer
   │                                                                                  │
   ▼                                                                                  ▼
 ┌───────┬─────────────┬────────────┬────────────┬───────────┬───────┬─────────┬────────────┬──────────────┐
-│ pad*  │ block_index │ slot_index │ class_idx  │ block_gen │ magic │ hdr_sz  │ alloc_size │ payload (NB) │
+│ pad*  │ block_index │ slot_index │ class_idx  │ block_gen │ magic │ tag     │ alloc_size │ payload (NB) │
 │       │ (uint32/4B) │ (uint16/2B)│ (u16/2B)   │ (u16/2B)  │ (1 B) │ (1 B)   │ (u32/4 B)  │              │
 └───────┴─────────────┴────────────┴────────────┴───────────┴───────┴─────────┴────────────┴──────────────┘
           −16…−13       −12…−11      −10…−9       −8…−7       −6      −5        −4…−1
   (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64, 112 B for align 128)
 ```
 
+#### Packed tag byte (`user_ptr − 5`)
+
+```
+ bit:  7        6  5  4      3  2  1  0
+     ┌───────┬────────────┬─────────────────┐
+     │compact│ align id   │ class_index     │
+     │  0/1  │  (0..5)    │ (compact only)  │
+     └───────┴────────────┴─────────────────┘
+```
+
+| Bits | Field | Values |
+|------|-------|--------|
+| 7 | compact | `1` = compact-8 layout; `0` = standard/full |
+| 6..4 | alignment id | `0`=4, `1`=8, `2`=16, `3`=32, `4`=64, `5`=128 |
+| 3..0 | class_index | Compact only (`slabs16` rung); **0** on standard tags |
+
+| Kind | Example tags | Physical width | Alignment class |
+|------|--------------|----------------:|----------------:|
+| Compact (align id must be 0) | `0x80..0x8F` | 8 | 16 |
+| Standard align 4 / 8 | `0x00` / `0x10` | 8 | 16 |
+| Standard align 16 / 32 / 64 / 128 | `0x20` / `0x30` / `0x40` / `0x50` | = align | = align |
+
+Physical width is always derived: compact or request align ≤8 → 8; otherwise width = request align. Free recovers slot base as `user_ptr − width`.
+
 | Offset from user ptr | Type | Present when | Meaning |
 |----------------------|------|--------------|---------|
 | `−4 … −1` | `uint32_t` | Compact-8 (`0x80..0x8F`) | Bit-packed `(block_index << 12) | slot_index` (20-bit `block_index`, 12-bit `slot_index`); O(1) routed free without widening the 8-byte header |
 | `−4 … −1` | `uint32_t` | Fallback 8B or `header_size ≥ 16` | Footprint `alloc_size = N + header_size` (validated on free; selects backend on fallback 8B) |
-| `−5` | `uint8_t` | All | Packed tag: bit7 = compact; bits6..4 = AlignId (`4/8/16/32/64/128`); bits3..0 = class_index when compact (else 0). Physical width is derived (`compact`/`align≤8` → 8; else = align). Compact with AlignId 0 is `0x80..0x8F`. |
+| `−5` | `uint8_t` | All | Packed tag (see diagram/tables above) |
 | `−6` | `uint8_t` | All | `kAllocMagic`; validated then cleared on free |
 | `−8 … −7` | `uint16_t` | Compact-8 or `header_size ≥ 16` | `block_generation` (non-zero for live `Slab` Blocks; `0` for `SlabProxy`) |
 | `−10 … −9` | `uint16_t` | `header_size ≥ 16` | `class_index` (`0 … 15` for size-class ladder, or `kHeaderLargeClassIndex = 0xFFFF` for `SlabProxy`; direct O(1) slab dispatch on free without re-running `selectClassIndex`) |
@@ -189,7 +213,7 @@ puts all “pointer looks like a pool allocation” policy in one place.
 Before trusting the header (fail closed; read only the fixed bytes immediately
 behind the user pointer — do not scan neighboring memory to invent ownership):
 
-1. Tag byte (`−5`) is a packed enum: compact (`0x80..0x8F` → width 8, class_index = low nibble, alignment class 16) or standard AlignId (`0x00/10/20/30/40/50` → align 4/8/16/32/64/128; width = `max(8, align)`)  
+1. Tag byte (`−5`) decodes as the packed layout above (invalid bit patterns fail closed)  
 2. Magic equals `kAllocMagic`  
 3. For standard headers: footprint in a plausible range (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`) and `class_index` valid (`< kClassCount` or `kHeaderLargeClassIndex` when `header_size ≥ 16`)  
 4. Recovered slot base (`user_ptr − header_size`) is aligned to `header_size` (and alignment class)  
@@ -271,7 +295,7 @@ Alignment is both a **user contract** (`allocate`’s second argument /
 | Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64; 128 → 128 |
 | Storage | `Slab<Alignment, Lock>` per alignment ladder (runtime elem_size per rung) |
 | High-align ladders | 32/64/128 engines installed eagerly; Blocks may map on first use (128 stays cold — no first-block prealloc) |
-| Over alignment-class max | `SlabProxy` with `align_val_t{max(HDIS, request)}` |
+| Over alignment-class max | `SlabProxy` with `align_val_t{max(cache_line, request)}` (`mlvlib::hardware_destructive_interference_size`) |
 | Factories | `static_assert(alignof(T) ≤ kMaxAlignment)` (`128`) |
 
 Non-power-of-two values in range (for example 12) are rejected even in release:
@@ -533,14 +557,15 @@ alignment class 16):
 
 - `resolveSlab` returns `&large_slab` (lock-free, **O(1)**).
 - `SlabProxy::allocateItem(alloc_size, alignment)` allocates directly via
-  aligned `operator new[]` (`align_val_t{max(HDIS, request)}`) **outside** any
-  lock, then briefly takes `live_lock_` to increment `live_allocs_` (and latch
-  its sticky bit in `non_empty_slabs_` on first touch), returning
+  aligned `operator new[]`
+  (`align_val_t{max(cache_line, request)}`) **outside** any lock, then briefly
+  takes `live_lock_` to increment `live_allocs_` (and latch its sticky bit in
+  `non_empty_slabs_` on first touch), returning
   `{ptr, kInvalidBlockIndex, 0, 0}`.
 - `Pool::allocate` writes the front header (with `kHeaderLargeClassIndex` and
-  sentinel hints on `header_size ≥ 16`, or fallback 8B header on `align 4/8`)
-  and returns `ptr + header_size`. Free recovers Proxy align from
-  `header_size` via the same `max(HDIS, header_size)` pairing.
+  unused routing hints on `header_size ≥ 16`, or fallback 8B header on
+  `align 4/8`) and returns `ptr + header_size`. Free recovers Proxy align from
+  physical header width via the same `max(cache_line, width)` pairing.
 
 ---
 

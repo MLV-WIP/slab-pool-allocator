@@ -98,8 +98,9 @@ namespace spallocator
 
         // `alignment` is the caller's request alignment. Size-class Slab ignores
         // it (Block buffers already match template Alignment). SlabProxy uses
-        // max(HDIS, alignment) for operator new[]/delete[] pairing; 0 means
-        // "use HDIS only" (direct Proxy callers / tests without a request align).
+        // max(cache_line, alignment) for operator new[]/delete[] pairing; 0 means
+        // "use cache-line size only" (direct Proxy callers / tests without a
+        // request align).
         virtual AllocateItemResult allocateItem(std::size_t size,
                                                 std::size_t alignment = 0) = 0;
 
