@@ -1424,8 +1424,18 @@ namespace spallocator
             scan = idx;
 
             block_type& blk = shard.blocks_[idx];
-            if (!blk.isLive() || !blk.isEmpty())
+            // Fail closed on live_count/freemap desync: reclaiming a Block whose
+            // freemap still has occupied bits would free a buffer that live
+            // user pointers may still reference (concurrent trim vs free).
+            if (!blk.isLive() || !blk.isEmpty() || !blk.freemap().none())
             {
+                if (blk.isLive() && blk.isEmpty() && !blk.freemap().none()) [[unlikely]]
+                {
+                    debug_println(
+                        "reclaimShardLocked: skip desynced empty Block "
+                        "(live_count==0 but freemap not none) local_idx={}",
+                        idx);
+                }
                 continue;
             }
 

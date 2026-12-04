@@ -40,6 +40,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -235,6 +236,11 @@ namespace spallocator
         void note_free_fail() noexcept;
         void observe_live_hwm(std::uint64_t live) noexcept;
         void observe_retained_hwm(std::uint64_t retained_bytes) noexcept;
+
+        // Non-null free path shared by deallocate() / try_deallocate(). Throws
+        // slab-layer std::invalid_argument on fail-closed rejects so deallocate()
+        // can surface the specific reason (generation mismatch, already free, …).
+        void deallocateLive(std::byte* item);
 
     private: // data members (read-mostly immutable registry first, mutable atomics last)
         PoolControlBlock* control_{nullptr};
@@ -565,10 +571,20 @@ namespace spallocator
 
     inline void Pool::deallocate(std::byte* item)
     {
-        if (!try_deallocate(item))
+        if (item == nullptr)
         {
+            return;
+        }
+        try
+        {
+            deallocateLive(item);
+        }
+        catch (const std::exception& ex)
+        {
+            // Preserve slab-layer detail (generation mismatch / already free /
+            // block_index OOB) so concurrent-trim races are diagnosable in CI.
             throw std::invalid_argument(
-                "Pool::deallocate failed (invalid pointer, corrupt header, or double free)");
+                std::string("Pool::deallocate failed: ") + ex.what());
         }
     }
 
@@ -578,79 +594,9 @@ namespace spallocator
         {
             return true;
         }
-
         try
         {
-            const detail::DecodedAllocHeader hdr = detail::decodeAndInvalidateAllocHeader(
-                item, kLadder16Count, kSlabNativeAlignment, kMaxAlignment);
-            if (!hdr.valid) [[unlikely]]
-            {
-                note_free_fail();
-                return false;
-            }
-
-            const std::size_t alignment_class =
-                (hdr.header_size <= kSlabNativeAlignment)
-                    ? kSlabNativeAlignment
-                    : static_cast<std::size_t>(hdr.header_size);
-            // Class 128 has 15 rungs; 16/32/64 have 16. Bound by the live ladder
-            // so a forged class_index=15 + header_size=128 cannot OOB slabs128.
-            const std::size_t ladder_count =
-                (alignment_class == 128) ? kLadder128Count :
-                (alignment_class == 64)  ? kLadder64Count :
-                (alignment_class == 32)  ? kLadder32Count :
-                                          kLadder16Count;
-            ISlab* slab = nullptr;
-            if (hdr.class_index < ladder_count) [[likely]]
-            {
-                slab = resolveSlabByIndex(hdr.class_index, alignment_class);
-            }
-            else if (hdr.class_index == kHeaderLargeClassIndex)
-            {
-                slab = large_slab.get();
-            }
-            else
-            {
-                slab = resolveSlab(hdr.alloc_size, alignment_class);
-            }
-
-            debug_println(
-                "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
-                hdr.alloc_size, static_cast<void*>(hdr.original_ptr), alignment_class,
-                (slab == large_slab.get()) ? "large_slab" : "size_class");
-
-            // Cache control_ and record free_ok_ BEFORE slab->deallocateItem():
-            // once deallocateItem unlocks the slab, another thread may retire and
-            // delete `this` immediately. Accessing `this` before deallocateItem
-            // establishes a strict happens-before edge with any concurrent deletion
-            // and guarantees zero accesses to `this` after deallocateItem returns.
-            // Pack routing hints into SavedAllocHeader so only 1 callee-saved value
-            // needs to survive across slab->deallocateItem() in non-ASan builds.
-            const detail::SavedAllocHeader saved_header =
-                detail::SavedAllocHeader::from(hdr);
-            PoolControlBlock* const ctrl = control_;
-            note_free_ok();
-            bool pinned_for_retire = false;
-            try
-            {
-                // Pass physical header width for SlabProxy delete[] pairing
-                // (max(cache_line, width)); size-class Slab ignores it.
-                pinned_for_retire = slab->deallocateItem(hdr.original_ptr,
-                                                         hdr.block_index,
-                                                         hdr.slot_index,
-                                                         hdr.block_generation,
-                                                         hdr.header_size);
-            }
-            catch (...)
-            {
-                undo_free_ok();
-                detail::restoreAllocHeaderOnFailure(item, saved_header);
-                throw;
-            }
-            if (pinned_for_retire) [[unlikely]]
-            {
-                ctrl->release_handle_ref();
-            }
+            deallocateLive(item);
             return true;
         }
         catch (...)
@@ -659,8 +605,83 @@ namespace spallocator
             debug_println(
                 "Pool::try_deallocate: slab deallocate failed for ptr={}",
                 static_cast<void*>(item));
-            note_free_fail();
             return false;
+        }
+    }
+
+    inline void Pool::deallocateLive(std::byte* item)
+    {
+        const detail::DecodedAllocHeader hdr = detail::decodeAndInvalidateAllocHeader(
+            item, kLadder16Count, kSlabNativeAlignment, kMaxAlignment);
+        if (!hdr.valid) [[unlikely]]
+        {
+            note_free_fail();
+            throw std::invalid_argument(
+                "invalid pointer, corrupt header, or double free");
+        }
+
+        const std::size_t alignment_class =
+            (hdr.header_size <= kSlabNativeAlignment)
+                ? kSlabNativeAlignment
+                : static_cast<std::size_t>(hdr.header_size);
+        // Class 128 has 15 rungs; 16/32/64 have 16. Bound by the live ladder
+        // so a forged class_index=15 + header_size=128 cannot OOB slabs128.
+        const std::size_t ladder_count =
+            (alignment_class == 128) ? kLadder128Count :
+            (alignment_class == 64)  ? kLadder64Count :
+            (alignment_class == 32)  ? kLadder32Count :
+                                      kLadder16Count;
+        ISlab* slab = nullptr;
+        if (hdr.class_index < ladder_count) [[likely]]
+        {
+            slab = resolveSlabByIndex(hdr.class_index, alignment_class);
+        }
+        else if (hdr.class_index == kHeaderLargeClassIndex)
+        {
+            slab = large_slab.get();
+        }
+        else
+        {
+            slab = resolveSlab(hdr.alloc_size, alignment_class);
+        }
+
+        debug_println(
+            "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
+            hdr.alloc_size, static_cast<void*>(hdr.original_ptr), alignment_class,
+            (slab == large_slab.get()) ? "large_slab" : "size_class");
+
+        // Cache control_ and record free_ok_ BEFORE slab->deallocateItem():
+        // once deallocateItem unlocks the slab, another thread may retire and
+        // delete `this` immediately. Accessing `this` before deallocateItem
+        // establishes a strict happens-before edge with any concurrent deletion
+        // and guarantees zero accesses to `this` after deallocateItem returns.
+        // Pack routing hints into SavedAllocHeader so only 1 callee-saved value
+        // needs to survive across slab->deallocateItem() in non-ASan builds.
+        const detail::SavedAllocHeader saved_header =
+            detail::SavedAllocHeader::from(hdr);
+        PoolControlBlock* const ctrl = control_;
+        note_free_ok();
+        bool pinned_for_retire = false;
+        try
+        {
+            // Pass physical header width for SlabProxy delete[] pairing
+            // (max(cache_line, width)); size-class Slab ignores it.
+            pinned_for_retire = slab->deallocateItem(hdr.original_ptr,
+                                                     hdr.block_index,
+                                                     hdr.slot_index,
+                                                     hdr.block_generation,
+                                                     hdr.header_size);
+        }
+        catch (...)
+        {
+            undo_free_ok();
+            detail::restoreAllocHeaderOnFailure(item, saved_header);
+            note_free_fail();
+            throw;
+        }
+        if (pinned_for_retire) [[unlikely]]
+        {
+            ctrl->release_handle_ref();
         }
     }
 
