@@ -1126,7 +1126,15 @@ namespace spallocator
             block_type& blk = shard.blocks_[shard.alloc_cursor_block_];
             if (blk.hasFree()) [[likely]]
             {
-                return allocateSlotFromBlockLocked(shard, shard_id, shard.alloc_cursor_block_, blk);
+                // Empty result means freemap/live_count desync (available bit
+                // cleared inside allocateSlotFromBlockLocked) — fall through to
+                // another available Block instead of forcing growth.
+                if (AllocateItemResult res = allocateSlotFromBlockLocked(
+                        shard, shard_id, shard.alloc_cursor_block_, blk);
+                    res.ptr != nullptr) [[likely]]
+                {
+                    return res;
+                }
             }
         }
 
@@ -1149,9 +1157,18 @@ namespace spallocator
         const std::size_t item_index = blk.allocateSlot(shard.alloc_cursor_slot_);
 
         // hasFree() is live_count-based; if freemap is desynced full, allocateSlot
-        // returns slots_per_block_. Fail closed instead of minting an OOB result.
+        // returns slots_per_block_. Fail closed instead of minting an OOB result:
+        // drop this Block from the available map and nudge the cursor so a later
+        // findAvailableBlockLocked (or growth) does not spin on the same shell.
         if (item_index >= slots_per_block_) [[unlikely]]
         {
+            shard.block_available_map_.reset(local_idx);
+            if (shard.alloc_cursor_block_ == local_idx)
+            {
+                shard.alloc_cursor_slot_ = 0;
+                shard.alloc_cursor_block_ =
+                    (local_idx + 1 < shard.blocks_.size()) ? (local_idx + 1) : 0;
+            }
             return {};
         }
         shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
