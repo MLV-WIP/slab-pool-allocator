@@ -27,7 +27,7 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-    uses: MLV-WIP/release-tooling/.github/workflows/semantic-release.yml@v1.3.0
+    uses: MLV-WIP/release-tooling/.github/workflows/semantic-release.yml@v1.1.1
     with:
       verified-sha: ${{ github.event.workflow_run.head_sha }}
       # Project-specific: update in-tree version macros, then commit them.
@@ -36,5 +36,5 @@ jobs:
       git-assets: spallocator/version.hpp
       # Environment on this repo: RELEASE_APP_CLIENT_ID + RELEASE_APP_PRIVATE_KEY
       github-app-environment: mlv-release-bot-env
-      tooling-ref: v1.3.0
+      tooling-ref: v1.1.1
     secrets: inherit
