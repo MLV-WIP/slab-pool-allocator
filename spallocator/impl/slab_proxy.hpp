@@ -51,8 +51,9 @@ namespace spallocator
 {
 
     // Oversize / beyond-alignment-class-max path. One multi-align Proxy:
-    // operator new[]/delete[] use max(HDIS, requested_alignment) so Linux
-    // request ≤64 stays 64-aligned while request 128 gets 128. HDIS is
+    // operator new[]/delete[] use max(cache_line, requested_alignment) so a
+    // request ≤64 on typical Linux x86_64 stays 64-aligned while request 128
+    // gets 128. Cache-line size is
     // mlvlib::hardware_destructive_interference_size (64 on typical Linux
     // x86_64; 128 on Apple Silicon).
     inline constexpr std::size_t kProxyNativeAlignment =

@@ -159,7 +159,9 @@ Alignment class 128: 128 … 24576 (15 rungs; cold — not preallocated)
 ```
 
 If the footprint exceeds the maximum class on that alignment class, the pool uses
-`SlabProxy` (`new[]` / `delete[]` with `align_val_t{max(HDIS, request)}`).
+`SlabProxy` (`new[]` / `delete[]` with
+`align_val_t{max(cache_line, request)}`, where cache-line size is
+`mlvlib::hardware_destructive_interference_size`).
 
 Helpers you may see in headers (usually not called directly from apps):
 
@@ -563,7 +565,7 @@ public:
 
 | Method | Description |
 |--------|-------------|
-| `allocateItem(size, alignment=0)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. `alignment` is the caller request; size-class `Slab` ignores it, `SlabProxy` uses `max(HDIS, alignment)`. |
+| `allocateItem(size, alignment=0)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. `alignment` is the caller request; size-class `Slab` ignores it, `SlabProxy` uses `max(cache_line, alignment)`. |
 | `deallocateItem(..., alignment=0)` | Free an **Item** (a **slot base** for `Slab`). With header routing hints, uses an exact indexed free; otherwise searches by address. `alignment` recovers Proxy `delete[]` pairing from the header. |
 | `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). |
 | `getAllocatedMemory()` | Bytes retained by this backend’s **Blocks** (default `0`). |
@@ -594,7 +596,8 @@ policies partition **Blocks** across `K` cache-line-aligned **Shards**;
 | `reclaimEmptyBlocks(keep_min)` | Detach empty **Block** buffers; retain ≥ `keep_min` live Blocks. |
 | `findBlockForSlot(slot_base)` | Optional encoded `block_index` for an exact **slot base**. |
 
-`Pool` installs `Slab<16|32|64, Lock>` for every rung of the corresponding ladder.
+`Pool` installs `Slab<16|32|64|128, Lock>` for every rung of the corresponding
+ladder (class 128 has 15 rungs; the others have 16).
 
 Empty Blocks remain mapped after free until reclaim/`Pool::trim` — intentional
 monotonic growth for alloc/free latency.
@@ -606,13 +609,15 @@ template<mlvlib::BasicLockable Lock = DefaultSlabLock>
 class SlabProxy : public ISlab;
 ```
 
-Large / overflow path: each `allocateItem` is a distinct aligned `new[]`;
-`deallocateItem` always `delete[]`s that pointer. No freemap, no retention
-across frees. Returns a **slot base** equivalent (allocation base); the Pool
-still attaches its usual allocation header and returns the **user pointer**.
-Uses `Lock` (with `MLVLIB_NO_UNIQUE_ADDRESS`) to guard only its per-proxy live
-counter and `0 <-> 1` pool lifetime-mask transitions (never held across
-`new[]`/`delete[]`). `isThreadSafe()` and `lockPolicyName()` report
+Large / overflow path: each `allocateItem(size, alignment)` is a distinct
+`new[]` aligned to `max(cache_line, alignment)` (cache-line size =
+`mlvlib::hardware_destructive_interference_size`); `deallocateItem` recovers
+the same align from the Pool header and `delete[]`s that pointer. No freemap,
+no retention across frees. Returns a **slot base** equivalent (allocation
+base); the Pool still attaches its usual allocation header and returns the
+**user pointer**. Uses `Lock` (with `MLVLIB_NO_UNIQUE_ADDRESS`) to guard only
+its per-proxy live counter and `0 <-> 1` pool lifetime-mask transitions (never
+held across `new[]`/`delete[]`). `isThreadSafe()` and `lockPolicyName()` report
 `mlvlib::lock_traits<Lock>::is_thread_safe` and `mlvlib::lock_traits<Lock>::name`.
 
 ### `DynBitset`

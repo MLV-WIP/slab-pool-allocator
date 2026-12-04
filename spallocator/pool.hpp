@@ -63,7 +63,8 @@ namespace spallocator
     // - Alignment classes 16 / 32 / 64 / 128 use Slab<Alignment, Lock> (runtime
     //   elem_size; one concrete type / vtable per Alignment×Lock ladder)
     // - Beyond that alignment class's max footprint -> SlabProxy
-    //   (align_val_t{max(HDIS, request)}; HDIS = hardware_destructive_interference_size)
+    //   (align_val_t{max(cache_line, request)}; cache_line =
+    //   mlvlib::hardware_destructive_interference_size)
     // - Returned memory is exclusively owned until matching deallocate;
     //   do not free non-pool pointers or mutate the hidden header
     inline constexpr std::size_t kMinAlignment = 4;
@@ -87,8 +88,8 @@ namespace spallocator
         32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192};
     inline constexpr std::size_t kLadder64[] = {
         64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384};
-    // Option B: 15-rung class-128 ladder (8×kLadder16[0..14]); drop 32768 so
-    // non_empty_slabs_ fits 16+16+16+15+1 = 64 bits with large_slab at bit 63.
+    // Class-128 ladder is 15 rungs (8×kLadder16[0..14]; no 32768) so the
+    // non_empty_slabs_ mask fits 16+16+16+15+1 = 64 bits with large_slab at bit 63.
     inline constexpr std::size_t kLadder128[] = {
         128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576};
 
@@ -330,7 +331,7 @@ namespace spallocator
         // (for shift in {4, 5, 6, 7}, corresponding to alignment classes 16, 32, 64, 128)
         // directly to the ladder index. For classes 16/32/64 the full 16-rung geometry
         // applies (indices 0..15). Class 128 uses the same LUT but caps at rung 14
-        // via max_size = 24576 before the lookup (Option B).
+        // via max_size = 24576 before the lookup.
         inline constexpr std::array<std::uint8_t, 256> kClassIndexLut = []() constexpr {
             std::array<std::uint8_t, 256> lut{};
             for (std::size_t u = 0; u < 256; ++u)
@@ -356,7 +357,7 @@ namespace spallocator
     {
         // Ladders 16/32/64 share the same 16-rung geometric progression scaled by
         // base = alignment_class (shift in {4, 5, 6}), up to 256 * base.
-        // Class 128 uses shift 7 with a truncated 15-rung max (24576 = 8×kLadder16[14]).
+        // Class 128 uses shift 7 with a 15-rung max (24576 = 8×kLadder16[14]).
         const unsigned shift =
             (alignment_class <= kSlabNativeAlignment) ? 4u :
             (alignment_class == 32) ? 5u :
@@ -376,7 +377,7 @@ namespace spallocator
     static_assert(kLadder16Count == 16 && kLadder32Count == 16 && kLadder64Count == 16,
                   "Alignment classes 16/32/64 must have 16 rungs for header class_index encoding");
     static_assert(kLadder128Count == 15,
-                  "Option B: class-128 ladder is truncated to 15 rungs (uint64 lifetime mask)");
+                  "Class-128 ladder has 15 rungs so non_empty_slabs_ fits in uint64");
 
     static_assert([]() constexpr {
         auto linear = [](const std::size_t* ladder, std::size_t count, std::size_t s) {
@@ -421,7 +422,7 @@ namespace spallocator
                 }
             }
         }
-        // Just over truncated max must spill to Proxy (npos).
+        // Just over class-128 max must spill to Proxy (npos).
         if (selectClassIndex(kLadder128[kLadder128Count - 1] + 1, 128) != kSlabIndexNpos)
         {
             return false;
@@ -544,8 +545,9 @@ namespace spallocator
         AllocateItemResult item;
         try
         {
-            // Pass request alignment so SlabProxy can honor max(HDIS, request);
-            // size-class Slab ignores it (Block already matches template Alignment).
+            // Pass request alignment so SlabProxy can honor
+            // max(cache_line, request); size-class Slab ignores it (Block
+            // already matches template Alignment).
             item = slab->allocateItem(alloc_size, alignment);
         }
         catch (...)
@@ -631,8 +633,8 @@ namespace spallocator
             bool pinned_for_retire = false;
             try
             {
-                // Pass header_size as the request-align proxy for SlabProxy
-                // (max(HDIS, header_size)); size-class Slab ignores it.
+                // Pass physical header width for SlabProxy delete[] pairing
+                // (max(cache_line, width)); size-class Slab ignores it.
                 pinned_for_retire = slab->deallocateItem(hdr.original_ptr,
                                                          hdr.block_index,
                                                          hdr.slot_index,
@@ -820,7 +822,7 @@ namespace spallocator
         // 48..62 = slabs128 (15), 63 = large_slab.
         static_assert(
             kLadder16Count + kLadder32Count + kLadder64Count + kLadder128Count + 1 == 64,
-            "PoolControlBlock::non_empty_slabs_ uses all 64 bits (Option B)");
+            "PoolControlBlock::non_empty_slabs_ uses all 64 bits");
         std::size_t bit_index = 0;
         for (auto& slab : slabs16)
         {

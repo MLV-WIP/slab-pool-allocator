@@ -193,7 +193,7 @@ namespace spallocator
     static_assert(decodeHeaderTag(0x50u).physical_width == 128u);
     static_assert(decodeHeaderTag(0x50u).alignment_class == 128u);
     static_assert(decodeHeaderTag(0x80u).is_compact);
-    static_assert(!decodeHeaderTag(0x90u).valid); // old 128 sentinel must fail closed
+    static_assert(!decodeHeaderTag(0x90u).valid); // compact with AlignId!=0 is invalid
 
 
     namespace detail

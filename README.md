@@ -180,7 +180,7 @@ int main() {
 
 ### Size Classes
 
-Per-alignment ladders (`Slab<ElemSize, Alignment>`). Align 4/8 use the 16-byte alignment class.
+Per-alignment ladders (`Slab<Alignment, Lock>` with runtime `elem_size`). Align 4/8 use the 16-byte alignment class.
 
 ```
 Alignment class 16: 16 … 4096 (16 rungs; engines eager, Blocks may map on demand)
@@ -189,7 +189,9 @@ Alignment class 64: 64 … 16384
 Alignment class 128: 128 … 24576 (15 rungs; cold)
 ```
 
-Beyond an alignment-class max → `SlabProxy` (`new[]` with `align_val_t{max(HDIS, request)}`).
+Beyond an alignment-class max → `SlabProxy` (`new[]` with
+`align_val_t{max(cache_line, request)}`, where cache-line size is
+`mlvlib::hardware_destructive_interference_size`).
 
 Intermediate sizes (48, 96, 192, 384, 768) reduce internal fragmentation. Slabs are selected by **total footprint** (requested size + allocation header), not the user size alone — see [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
