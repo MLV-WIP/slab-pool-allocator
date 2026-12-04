@@ -1551,7 +1551,7 @@ TEST(PoolTest, DeallocateRejectsMisalignedBase)
 
     *reinterpret_cast<std::uint32_t*>(fake_user - 4) = 32; // alloc_size
     *reinterpret_cast<std::uint8_t*>(fake_user - 5) =
-        encodeStandardHeaderTag(16); // packed AlignId for align 16
+        encodeHeaderSizeTag(16); // literal physical width
     *reinterpret_cast<std::uint8_t*>(fake_user - 6) = magic;
 
     EXPECT_FALSE(pool.try_deallocate(fake_user));
@@ -1565,7 +1565,7 @@ TEST(PoolTest, HeaderRoutingHintsRoundTrip)
     Pool pool;
     auto* p = pool.allocate(16);
     ASSERT_NE(p, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), encodeStandardHeaderTag(16));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), encodeHeaderSizeTag(16));
     const auto hint_block = *reinterpret_cast<std::uint32_t*>(p - 16);
     const auto hint_slot = *reinterpret_cast<std::uint16_t*>(p - 12);
     const auto hint_class = *reinterpret_cast<std::uint16_t*>(p - 10);
@@ -1742,7 +1742,7 @@ TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
     // Large align=8 (> kLadder16 max 4096) falls back cleanly to standard width 8.
     auto* large = pool.allocate(8192, 8);
     ASSERT_NE(large, nullptr);
-    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), encodeStandardHeaderTag(8));
+    EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(large - 5), encodeHeaderSizeTag(8));
     EXPECT_NO_THROW(pool.deallocate(large));
 }
 
@@ -2345,9 +2345,10 @@ TEST(PoolTest, Align128SlabReuseAndProxy)
         auto* p = pool.allocate(64, 128);
         ASSERT_NE(p, nullptr);
         EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p) % 128, 0u);
-        // Packed tag: AlignId for 128 (0x50); physical width derived as 128.
+        // Literal 128 collides with compact-8 flag 0x80; store 0x90 sentinel.
         EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5),
-                  encodeStandardHeaderTag(128));
+                  encodeHeaderSizeTag(128));
+        EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(p - 5), kStandardHeader128Tag);
         first_round.push_back(p);
     }
     for (auto* p : first_round)

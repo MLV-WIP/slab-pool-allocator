@@ -135,8 +135,8 @@ Case 1b — Fallback unhinted 8-byte header (header_size = 8, SlabProxy large al
   │                                                            │
   ▼                                                            ▼
 ┌──────────┬─────────┬──────────────┬─────────────────┬──────────────────┐
-│ pad (2B) │ magic   │ packed tag   │ alloc_size      │ payload (N B)    │
-│ (0)      │ (1 B)   │ (1 B)        │ (uint32 / 4 B)  │                  │
+│ pad (2B) │ magic   │ header_size  │ alloc_size      │ payload (N B)    │
+│ (0)      │ (1 B)   │ (1 B, = 8)   │ (uint32 / 4 B)  │                  │
 └──────────┴─────────┴──────────────┴─────────────────┴──────────────────┘
   −8…−7      −6        −5             −4…−1
 
@@ -153,35 +153,40 @@ Case 2 — Standard header_size ≥ 16 (default align 16, or 32/64/128; naturall
   (*pad is 0 B for align 16, 16 B for align 32, 48 B for align 64, 112 B for align 128)
 ```
 
-#### Packed tag byte (`user_ptr − 5`)
+#### Header tag byte (`user_ptr − 5`)
 
-```
- bit:  7        6  5  4      3  2  1  0
-     ┌───────┬────────────┬─────────────────┐
-     │compact│ align id   │ class_index     │
-     │  0/1  │  (0..5)    │ (compact only)  │
-     └───────┴────────────┴─────────────────┘
-```
+**Locked choice:** keep the long-standing **unpacked** physical-width tag
+(`8` / `16` / `32` / `64` as the literal byte) and extend it for align-128 with
+sentinel **`0x90`** (`kStandardHeader128Tag`). Write via `encodeHeaderSizeTag`;
+free via `decodeHeaderSizeTag` / `isValidStandardHeaderSizeTag`
+(`spallocator/impl/alloc_header.hpp`).
 
-| Bits | Field | Values |
-|------|-------|--------|
-| 7 | compact | `1` = compact-8 layout; `0` = standard/full |
-| 6..4 | alignment id | `0`=4, `1`=8, `2`=16, `3`=32, `4`=64, `5`=128 |
-| 3..0 | class_index | Compact only (`slabs16` rung); **0** on standard tags |
+**Why not store literal `128`?** Physical width for align-128 is 128 bytes, but
+byte value `128 == 0x80`, which is already `kCompactHeader8Flag` (the compact-8
+band is `0x80..0x8F`). A literal width tag would be indistinguishable from
+compact-8. The sentinel sits just above that band and maps back to width 128 on
+decode; `hdr.header_size` and Proxy free still see physical **128**.
 
-| Kind | Example tags | Physical width | Alignment class |
-|------|--------------|----------------:|----------------:|
-| Compact (align id must be 0) | `0x80..0x8F` | 8 | 16 |
-| Standard align 4 / 8 | `0x00` / `0x10` | 8 | 16 |
-| Standard align 16 / 32 / 64 / 128 | `0x20` / `0x30` / `0x40` / `0x50` | = align | = align |
+**Why not a denser packed tag?** A packed layout/alignment-id encoding was
+tried on the align-128 spike and abandoned: it complicated the free hot path
+for little gain once measured against this L1-shaped scheme. Unpacked + one
+sentinel stays closest to the existing 8/16/32/64 decode and is the locked
+product encoding.
 
-Physical width is always derived: compact or request align ≤8 → 8; otherwise width = request align. Free recovers slot base as `user_ptr − width`.
+| Kind | Tag byte | Physical width | Alignment class |
+|------|----------|----------------:|----------------:|
+| Compact-8 | `0x80..0x8F` (`0x80 \| class_index`) | 8 | 16 |
+| Standard | literal `8` / `16` / `32` / `64` | = tag | `max(16, tag)` for 8/16; else = tag |
+| Standard align-128 | `0x90` (`kStandardHeader128Tag`) | **128** | 128 |
+
+Invalid tags fail closed. Compact-8 is detected as `(tag & 0xF0) == 0x80` before
+standard-width membership.
 
 | Offset from user ptr | Type | Present when | Meaning |
 |----------------------|------|--------------|---------|
 | `−4 … −1` | `uint32_t` | Compact-8 (`0x80..0x8F`) | Bit-packed `(block_index << 12) | slot_index` (20-bit `block_index`, 12-bit `slot_index`); O(1) routed free without widening the 8-byte header |
 | `−4 … −1` | `uint32_t` | Fallback 8B or `header_size ≥ 16` | Footprint `alloc_size = N + header_size` (validated on free; selects backend on fallback 8B) |
-| `−5` | `uint8_t` | All | Packed tag (see diagram/tables above) |
+| `−5` | `uint8_t` | All | Header tag (compact band, literal width, or `0x90`→128; see table above) |
 | `−6` | `uint8_t` | All | `kAllocMagic`; validated then cleared on free |
 | `−8 … −7` | `uint16_t` | Compact-8 or `header_size ≥ 16` | `block_generation` (non-zero for live `Slab` Blocks; `0` for `SlabProxy`) |
 | `−10 … −9` | `uint16_t` | `header_size ≥ 16` | `class_index` (`0 … 15` for size-class ladder, or `kHeaderLargeClassIndex = 0xFFFF` for `SlabProxy`; direct O(1) slab dispatch on free without re-running `selectClassIndex`) |
@@ -213,13 +218,19 @@ puts all “pointer looks like a pool allocation” policy in one place.
 Before trusting the header (fail closed; read only the fixed bytes immediately
 behind the user pointer — do not scan neighboring memory to invent ownership):
 
-1. Tag byte (`−5`) decodes as the packed layout above (invalid bit patterns fail closed)  
+1. Tag byte (`−5`) is compact-8 (`0x80..0x8F`) or a valid standard width tag
+   (`8` / `16` / `32` / `64`, or `0x90` → physical 128); anything else fails closed  
 2. Magic equals `kAllocMagic`  
-3. For standard headers: footprint in a plausible range (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`) and `class_index` valid (`< kClassCount` or `kHeaderLargeClassIndex` when `header_size ≥ 16`)  
-4. Recovered slot base (`user_ptr − header_size`) is aligned to `header_size` (and alignment class)  
+3. For standard headers: footprint in a plausible range
+   (`header_size ≤ alloc_size ≤ kMaxAllocationBytes + max align`) and
+   `class_index` valid (`<` ladder count for that alignment class, or
+   `kHeaderLargeClassIndex` when `header_size ≥ 16`)  
+4. Recovered slot base (`user_ptr − header_size`) is aligned to the alignment
+   class (`16` for width 8/16; else the physical width, including 128)  
 5. For compact-8 and standard `header_size ≥ 16` headers, `Pool` reads
    `(block_index, slot_index, block_generation, class_index)`, dispatches
-   directly via `resolveSlabByIndex(class_index, alignment_class)`, and passes
+   directly via `resolveSlabByIndex(class_index, alignment_class)` into
+   `slabs16` / `slabs32` / `slabs64` / `slabs128` (or `large_slab`), and passes
    the hints to `ISlab::deallocateItem(...)` for an **O(1) indexed** freemap
    path (decoding `(shard_id, local_idx)` from `block_index`, checking
    generation and O(1) geometry `item == blk.slotAddress(slot_index)`). Stale,
@@ -581,8 +592,9 @@ alignment class 16):
      - Decodes either a **compact-8** header (`tag ∈ [0x80, 0x8F]` → `header_size = 8`,
        `class_index = tag & 0x0F`, `block_index = packed >> 12`,
        `slot_index = packed & 0xFFF`, `block_generation`) or a **standard**
-       header (`header_size ∈ {8, 16, 32, 64, 128}`, `alloc_size`, and for `≥ 16`
-       `class_index`, `block_index`, `slot_index`, `block_generation`).
+       header (tag literal `8`/`16`/`32`/`64` or `0x90`→128 → physical
+       `header_size`; `alloc_size`; and for `≥ 16` `class_index`, `block_index`,
+       `slot_index`, `block_generation`).
      - Validates `magic == kAllocMagic`, range/alignment invariants, saves the
        original header into `detail::SavedAllocHeader`, invalidates the header
        in place (`magic = 0`, hints cleared, ASan-poisoned) to catch concurrent
@@ -591,7 +603,7 @@ alignment class 16):
        from `PoolDeleter`).
 2. **`Pool::resolveSlabByIndex` — lock-free O(1) dispatch (unlocked, O(1)):**
    - For compact-8 and standard `header_size ≥ 16` headers, indexes directly
-     into `slabs16` / `slabs32` / `slabs64` (or `large_slab` when
+     into `slabs16` / `slabs32` / `slabs64` / `slabs128` (or `large_slab` when
      `class_index == kHeaderLargeClassIndex`) without re-running
      `selectClassIndex`. (Only fallback 8B headers route by `(alloc_size, 16)`.)
    - Calls virtual `slab->deallocateItem(original_ptr, hdr.block_index, hdr.slot_index, hdr.block_generation, hdr.header_size)`.

@@ -558,7 +558,7 @@ namespace spallocator
 
         std::byte* const user_ptr = detail::writeAllocHeader(
             item.ptr, header_size, alloc_size,
-            class_index != kSlabIndexNpos, class_index, item, alignment);
+            class_index != kSlabIndexNpos, class_index, item);
         note_alloc_ok();
         return user_ptr;
     }
