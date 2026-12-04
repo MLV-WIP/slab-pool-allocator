@@ -48,6 +48,7 @@
 
 #include <memory_resource>
 
+#include "mt_torture_helpers.hpp"
 #include "spallocator/impl/helper.hpp"
 #include "spallocator/impl/islab.hpp"
 #include "spallocator/impl/slab.hpp"
@@ -3690,6 +3691,702 @@ TEST(SlabTest, BasicLockableWithoutTryLockCompilesAndWorks)
     const std::size_t before_trim = slab.getBlockCount();
     EXPECT_EQ(slab.reclaimEmptyBlocks(1), before_trim - 1);
     EXPECT_EQ(slab.getBlockCount(), 1u);
+}
+
+
+// ===========================================================================
+// Multi-threaded torture suites (Block / Slab / Pool)
+// Shared helpers: test/mt_torture_helpers.hpp
+// Knobs: SPALLOCATOR_TORTURE_ROUNDS, SPALLOCATOR_TORTURE_STAGGER_US
+// TrimStorm above remains the focused concurrent-trim regression canary.
+// ===========================================================================
+
+namespace
+{
+    template<std::size_t Alignment, typename ExternalLock>
+    void runBlockMtTorture(std::size_t elem_size)
+    {
+        using namespace spa_mt_torture;
+        using Blk = Block<Alignment>;
+
+        ASSERT_EQ(elem_size % Alignment, 0u);
+        const std::size_t block_bytes = selectBlockSizeRuntime(elem_size);
+        ASSERT_EQ(block_bytes % elem_size, 0u);
+        const auto slots =
+            static_cast<std::uint16_t>(block_bytes / elem_size);
+        ASSERT_GT(slots, 1u);
+
+        std::byte* buf = Blk::allocateRawBuffer(block_bytes);
+        ASSERT_NE(buf, nullptr);
+        Blk blk(buf, /*generation=*/1, elem_size, slots);
+        ExternalLock lock;
+        std::vector<LiveSlot> shared_live;
+        shared_live.reserve(slots);
+
+        const std::size_t workers = 4;
+        const std::size_t rounds = tortureRounds(24);
+        const std::size_t burst =
+            std::min<std::size_t>(std::max<std::size_t>(slots / 2, 8u),
+                                  static_cast<std::size_t>(64));
+
+        FailState fail;
+        std::uint16_t reclaim_gen = 1;
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+
+        for (std::size_t t = 0; t < workers; ++t)
+        {
+            threads.emplace_back([&, t]() {
+                std::mt19937 gen(threadSeed(t, 0xB10C0001u));
+
+                auto try_alloc = [&](std::size_t cursor) -> bool {
+                    std::lock_guard<ExternalLock> g(lock);
+                    if (!fail.ok() || !blk.isLive() || !blk.hasFree())
+                    {
+                        return false;
+                    }
+                    const std::size_t slot = blk.allocateSlot(cursor % slots);
+                    if (slot >= slots)
+                    {
+                        return false;
+                    }
+                    if (!blk.testSlot(slot))
+                    {
+                        fail.record("Block allocateSlot returned unoccupied index");
+                        return false;
+                    }
+                    std::byte* p = blk.slotAddress(slot);
+                    const std::uint8_t tag =
+                        static_cast<std::uint8_t>(
+                            (t * 31u + slot + shared_live.size()) & 0xFFu);
+                    paintSentinel(p, elem_size, tag);
+                    shared_live.push_back(LiveSlot{slot, tag});
+                    return true;
+                };
+
+                auto try_free_at = [&](std::size_t idx) {
+                    std::lock_guard<ExternalLock> g(lock);
+                    if (!fail.ok() || shared_live.empty() || idx >= shared_live.size())
+                    {
+                        return;
+                    }
+                    const LiveSlot victim = shared_live[idx];
+                    shared_live[idx] = shared_live.back();
+                    shared_live.pop_back();
+                    std::byte* p = blk.slotAddress(victim.slot);
+                    if (!checkSentinel(p, elem_size, victim.tag))
+                    {
+                        fail.record("Block torture sentinel mismatch on free");
+                        return;
+                    }
+                    if (!blk.testSlot(victim.slot))
+                    {
+                        fail.record("Block free of already-clear slot");
+                        return;
+                    }
+                    blk.deallocateSlot(victim.slot);
+                    if (blk.testSlot(victim.slot))
+                    {
+                        fail.record("Block freemap still set after deallocateSlot");
+                    }
+                };
+
+                auto try_reclaim = [&]() {
+                    std::lock_guard<ExternalLock> g(lock);
+                    if (!fail.ok() || !shared_live.empty() || !blk.isEmpty())
+                    {
+                        return; // other workers still hold slots
+                    }
+                    std::byte* detached = blk.detachBuffer();
+                    if (detached != buf || blk.isLive())
+                    {
+                        fail.record("Block detachBuffer failed");
+                        return;
+                    }
+                    reclaim_gen = static_cast<std::uint16_t>(reclaim_gen + 1u);
+                    if (reclaim_gen == 0)
+                    {
+                        reclaim_gen = 1;
+                    }
+                    blk.attachBuffer(detached, reclaim_gen);
+                    if (!blk.isLive() || !blk.isEmpty() ||
+                        blk.generation() != reclaim_gen)
+                    {
+                        fail.record("Block attachBuffer after reclaim failed");
+                    }
+                };
+
+                for (std::size_t r = 0; r < rounds && fail.ok(); ++r)
+                {
+                    const std::uint32_t mode = gen() % 4u;
+
+                    if (mode == 0)
+                    {
+                        // P-random: bias toward a mid/high live set.
+                        const std::size_t steps = burst * 2;
+                        for (std::size_t s = 0; s < steps && fail.ok(); ++s)
+                        {
+                            std::size_t live_n = 0;
+                            {
+                                std::lock_guard<ExternalLock> g(lock);
+                                live_n = shared_live.size();
+                            }
+                            const bool can_alloc = live_n < slots;
+                            const bool can_free = live_n > 0;
+                            bool do_alloc = can_alloc;
+                            if (can_alloc && can_free)
+                            {
+                                if (live_n < burst / 2)
+                                {
+                                    do_alloc = true;
+                                }
+                                else if (live_n > (burst * 3) / 2)
+                                {
+                                    do_alloc = (gen() & 3u) == 0u;
+                                }
+                                else
+                                {
+                                    do_alloc = (gen() & 1u) != 0u;
+                                }
+                            }
+                            if (do_alloc)
+                            {
+                                (void)try_alloc(gen() % slots);
+                            }
+                            else if (can_free)
+                            {
+                                try_free_at(gen() % live_n);
+                            }
+                        }
+                    }
+                    else if (mode == 1 || mode == 2)
+                    {
+                        // P-burst-drain (+ P-stagger on mode 2).
+                        for (std::size_t i = 0; i < burst && fail.ok(); ++i)
+                        {
+                            if (!try_alloc(gen() % slots))
+                            {
+                                break;
+                            }
+                        }
+                        // Free with random index picks (cross-thread live set).
+                        for (std::size_t i = 0; i < burst && fail.ok(); ++i)
+                        {
+                            std::size_t live_n = 0;
+                            {
+                                std::lock_guard<ExternalLock> g(lock);
+                                live_n = shared_live.size();
+                            }
+                            if (live_n == 0)
+                            {
+                                break;
+                            }
+                            try_free_at(gen() % live_n);
+                            if (mode == 2)
+                            {
+                                staggerPause(gen);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // Opportunistic reclaim simulation when the Block is empty.
+                        try_reclaim();
+                        staggerPause(gen);
+                    }
+                }
+            });
+        }
+
+        for (auto& th : threads)
+        {
+            th.join();
+        }
+
+        EXPECT_TRUE(fail.msg.empty()) << fail.msg;
+        {
+            std::lock_guard<ExternalLock> g(lock);
+            while (!shared_live.empty())
+            {
+                const LiveSlot victim = shared_live.back();
+                shared_live.pop_back();
+                ASSERT_TRUE(checkSentinel(blk.slotAddress(victim.slot), elem_size,
+                                          victim.tag));
+                blk.deallocateSlot(victim.slot);
+            }
+            EXPECT_TRUE(blk.isEmpty());
+            EXPECT_EQ(blk.liveCount(), 0u);
+            std::byte* detached = blk.detachBuffer();
+            Blk::freeRawBuffer(detached);
+        }
+    }
+
+    template<std::size_t Alignment, typename Lock>
+    void runSlabMtTorture(std::size_t elem_size, std::size_t shard_count = 0)
+    {
+        using namespace spa_mt_torture;
+        if constexpr (!mlvlib::lock_traits<Lock>::is_thread_safe)
+        {
+            GTEST_SKIP() << "Lock policy '" << mlvlib::lock_traits<Lock>::name
+                         << "' is not thread-safe; skipping Slab MT torture";
+        }
+
+        Slab<Alignment, Lock> slab(elem_size, /*preallocate_first_block=*/true,
+                                   shard_count);
+        ASSERT_GE(slab.getBlockCount(), 1u);
+
+        const std::size_t workers = 4;
+        const std::size_t rounds = tortureRounds(20);
+        const std::size_t burst = 96;
+
+        FailState fail;
+        std::atomic<bool> stop_trim{false};
+        std::thread trimmer([&]() {
+            while (!stop_trim.load(std::memory_order_relaxed) && fail.ok())
+            {
+                try
+                {
+                    (void)slab.reclaimEmptyBlocks(1);
+                }
+                catch (const std::exception& ex)
+                {
+                    fail.record(ex);
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (std::size_t t = 0; t < workers; ++t)
+        {
+            threads.emplace_back([&, t]() {
+                std::mt19937 gen(threadSeed(t, 0x51AB0001u));
+                std::vector<AllocateItemResult> live;
+                live.reserve(burst);
+                std::vector<std::uint8_t> tags;
+                tags.reserve(burst);
+
+                for (std::size_t r = 0; r < rounds && fail.ok(); ++r)
+                {
+                    const std::uint32_t mode = gen() % 3u;
+                    if (mode == 0)
+                    {
+                        // P-random mid/high live set.
+                        for (std::size_t s = 0; s < burst * 2 && fail.ok(); ++s)
+                        {
+                            const bool can_alloc = live.size() < burst;
+                            const bool can_free = !live.empty();
+                            bool do_alloc = can_alloc;
+                            if (can_alloc && can_free)
+                            {
+                                do_alloc = live.size() < burst / 2 ? true
+                                                                  : ((gen() & 1u) != 0u);
+                            }
+                            if (do_alloc)
+                            {
+                                AllocateItemResult item = slab.allocateItem(elem_size);
+                                ASSERT_NE(item.ptr, nullptr);
+                                const std::uint8_t tag =
+                                    static_cast<std::uint8_t>((t + r + s) & 0xFFu);
+                                paintSentinel(item.ptr, elem_size, tag);
+                                live.push_back(item);
+                                tags.push_back(tag);
+                            }
+                            else if (can_free)
+                            {
+                                const std::size_t idx = gen() % live.size();
+                                const AllocateItemResult victim = live[idx];
+                                const std::uint8_t tag = tags[idx];
+                                live[idx] = live.back();
+                                tags[idx] = tags.back();
+                                live.pop_back();
+                                tags.pop_back();
+                                if (!checkSentinel(victim.ptr, elem_size, tag))
+                                {
+                                    fail.record("Slab torture sentinel mismatch");
+                                    return;
+                                }
+                                try
+                                {
+                                    if ((gen() & 3u) == 0u)
+                                    {
+                                        slab.deallocateItem(victim.ptr);
+                                    }
+                                    else
+                                    {
+                                        slab.deallocateItem(victim.ptr,
+                                                            victim.block_index,
+                                                            victim.slot_index,
+                                                            victim.block_generation);
+                                    }
+                                }
+                                catch (const std::exception& ex)
+                                {
+                                    fail.record(ex);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // P-burst-drain (+ stagger when mode == 2).
+                        while (live.size() < burst && fail.ok())
+                        {
+                            AllocateItemResult item = slab.allocateItem(elem_size);
+                            ASSERT_NE(item.ptr, nullptr);
+                            const std::uint8_t tag =
+                                static_cast<std::uint8_t>((t + r + live.size()) & 0xFFu);
+                            paintSentinel(item.ptr, elem_size, tag);
+                            live.push_back(item);
+                            tags.push_back(tag);
+                        }
+                        // Shuffle free order.
+                        for (std::size_t i = live.size(); i > 1; --i)
+                        {
+                            const std::size_t j = gen() % i;
+                            std::swap(live[i - 1], live[j]);
+                            std::swap(tags[i - 1], tags[j]);
+                        }
+                        while (!live.empty() && fail.ok())
+                        {
+                            const AllocateItemResult victim = live.back();
+                            const std::uint8_t tag = tags.back();
+                            live.pop_back();
+                            tags.pop_back();
+                            if (!checkSentinel(victim.ptr, elem_size, tag))
+                            {
+                                fail.record("Slab torture sentinel mismatch on drain");
+                                return;
+                            }
+                            try
+                            {
+                                slab.deallocateItem(victim.ptr,
+                                                    victim.block_index,
+                                                    victim.slot_index,
+                                                    victim.block_generation);
+                            }
+                            catch (const std::exception& ex)
+                            {
+                                fail.record(ex);
+                                return;
+                            }
+                            if (mode == 2)
+                            {
+                                staggerPause(gen);
+                            }
+                        }
+                    }
+                }
+
+                while (!live.empty() && fail.ok())
+                {
+                    const AllocateItemResult victim = live.back();
+                    const std::uint8_t tag = tags.back();
+                    live.pop_back();
+                    tags.pop_back();
+                    if (!checkSentinel(victim.ptr, elem_size, tag))
+                    {
+                        fail.record("Slab torture sentinel mismatch on cleanup");
+                        return;
+                    }
+                    try
+                    {
+                        slab.deallocateItem(victim.ptr);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        fail.record(ex);
+                        return;
+                    }
+                }
+            });
+        }
+
+        for (auto& th : threads)
+        {
+            th.join();
+        }
+        stop_trim.store(true, std::memory_order_relaxed);
+        trimmer.join();
+
+        EXPECT_TRUE(fail.msg.empty()) << fail.msg;
+        EXPECT_EQ(slab.liveAllocationCount(), 0u);
+        (void)slab.reclaimEmptyBlocks(1);
+    }
+
+    template<typename Lock>
+    void runPoolMtTorture()
+    {
+        using namespace spa_mt_torture;
+        if constexpr (!mlvlib::lock_traits<Lock>::is_thread_safe)
+        {
+            GTEST_SKIP() << "Lock policy '" << mlvlib::lock_traits<Lock>::name
+                         << "' is not thread-safe; skipping Pool MT torture";
+        }
+
+        Pool pool(std::in_place_type<Lock>);
+        constexpr std::size_t kAlignments[] = {8, 16, 32, 64, 128};
+        const std::size_t workers = 4;
+        const std::size_t rounds = tortureRounds(24);
+        const std::size_t burst = 128;
+
+        FailState fail;
+        std::atomic<bool> stop_trim{false};
+        std::thread trimmer([&]() {
+            while (!stop_trim.load(std::memory_order_relaxed) && fail.ok())
+            {
+                try
+                {
+                    (void)pool.trim(1);
+                }
+                catch (const std::exception& ex)
+                {
+                    fail.record(ex);
+                    return;
+                }
+                std::this_thread::yield();
+            }
+        });
+
+        std::vector<std::vector<LiveTagged>> leftovers(workers);
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+
+        for (std::size_t t = 0; t < workers; ++t)
+        {
+            threads.emplace_back([&, t]() {
+                std::mt19937 gen(threadSeed(t, 0x50010001u));
+                std::uniform_int_distribution<std::size_t> align_dist(0, 4);
+                std::uniform_int_distribution<std::size_t> size_bucket(0, 99);
+
+                auto next_size = [&](std::size_t align) -> std::size_t {
+                    const std::size_t r = size_bucket(gen);
+                    if (r < 55)
+                    {
+                        return 8 + (gen() % 56); // 8..63
+                    }
+                    if (r < 88)
+                    {
+                        return 64 + (gen() % 448); // 64..511
+                    }
+                    if (r < 97)
+                    {
+                        return 512 + (gen() % 2048); // 512..2559
+                    }
+                    // Occasional large / SlabProxy path (Pool suite only).
+                    return (align <= 16) ? 6000u : 18000u;
+                };
+
+                std::vector<LiveTagged> live;
+                live.reserve(burst);
+
+                for (std::size_t r = 0; r < rounds && fail.ok(); ++r)
+                {
+                    const std::uint32_t mode = gen() % 3u;
+                    if (mode == 0)
+                    {
+                        // P-random + P-align-size
+                        for (std::size_t s = 0; s < burst * 2 && fail.ok(); ++s)
+                        {
+                            const bool can_alloc = live.size() < burst;
+                            const bool can_free = !live.empty();
+                            bool do_alloc = can_alloc;
+                            if (can_alloc && can_free)
+                            {
+                                if (live.size() < burst / 3)
+                                {
+                                    do_alloc = true;
+                                }
+                                else if (live.size() > (burst * 3) / 4)
+                                {
+                                    do_alloc = (gen() & 3u) == 0u;
+                                }
+                                else
+                                {
+                                    do_alloc = (gen() & 1u) != 0u;
+                                }
+                            }
+                            if (do_alloc)
+                            {
+                                const std::size_t align = kAlignments[align_dist(gen)];
+                                const std::size_t sz = next_size(align);
+                                std::byte* p = pool.allocate(sz, align);
+                                ASSERT_NE(p, nullptr);
+                                ASSERT_EQ(reinterpret_cast<std::uintptr_t>(p) % align, 0u);
+                                const std::uint8_t tag =
+                                    static_cast<std::uint8_t>((t * 41u + r + s) & 0xFFu);
+                                paintSentinel(p, sz, tag);
+                                live.push_back(LiveTagged{p, sz, tag});
+                            }
+                            else if (can_free)
+                            {
+                                const std::size_t idx = gen() % live.size();
+                                const LiveTagged victim = live[idx];
+                                live[idx] = live.back();
+                                live.pop_back();
+                                if (!checkSentinel(victim.ptr, victim.size, victim.tag))
+                                {
+                                    fail.record("Pool torture sentinel mismatch");
+                                    return;
+                                }
+                                try
+                                {
+                                    pool.deallocate(victim.ptr);
+                                }
+                                catch (const std::exception& ex)
+                                {
+                                    fail.record(ex);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // P-burst-drain (+ stagger when mode == 2)
+                        while (live.size() < burst && fail.ok())
+                        {
+                            const std::size_t align = kAlignments[align_dist(gen)];
+                            const std::size_t sz = next_size(align);
+                            std::byte* p = pool.allocate(sz, align);
+                            ASSERT_NE(p, nullptr);
+                            const std::uint8_t tag =
+                                static_cast<std::uint8_t>((t + r + live.size()) & 0xFFu);
+                            paintSentinel(p, sz, tag);
+                            live.push_back(LiveTagged{p, sz, tag});
+                        }
+                        shuffleFreeOrder(live, gen);
+                        while (!live.empty() && fail.ok())
+                        {
+                            const LiveTagged victim = live.back();
+                            live.pop_back();
+                            if (!checkSentinel(victim.ptr, victim.size, victim.tag))
+                            {
+                                fail.record("Pool torture sentinel mismatch on drain");
+                                return;
+                            }
+                            try
+                            {
+                                pool.deallocate(victim.ptr);
+                            }
+                            catch (const std::exception& ex)
+                            {
+                                fail.record(ex);
+                                return;
+                            }
+                            if (mode == 2)
+                            {
+                                staggerPause(gen);
+                            }
+                        }
+                    }
+                }
+
+                leftovers[t] = std::move(live);
+            });
+        }
+
+        for (auto& th : threads)
+        {
+            th.join();
+        }
+        stop_trim.store(true, std::memory_order_relaxed);
+        trimmer.join();
+
+        EXPECT_TRUE(fail.msg.empty()) << fail.msg;
+
+        // P-handoff: shuffle leftovers across consumer threads.
+        std::vector<LiveTagged> all;
+        for (auto& vec : leftovers)
+        {
+            all.insert(all.end(), vec.begin(), vec.end());
+        }
+        std::mt19937 shuf(0xAADDF00Du);
+        std::shuffle(all.begin(), all.end(), shuf);
+
+        std::vector<std::thread> consumers;
+        consumers.reserve(workers);
+        const std::size_t total = all.size();
+        for (std::size_t t = 0; t < workers; ++t)
+        {
+            const std::size_t begin = (total * t) / workers;
+            const std::size_t end = (total * (t + 1)) / workers;
+            consumers.emplace_back([&, begin, end]() {
+                for (std::size_t i = begin; i < end; ++i)
+                {
+                    const LiveTagged& a = all[i];
+                    ASSERT_TRUE(checkSentinel(a.ptr, a.size, a.tag));
+                    try
+                    {
+                        pool.deallocate(a.ptr);
+                    }
+                    catch (const std::exception& ex)
+                    {
+                        fail.record(ex);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& c : consumers)
+        {
+            c.join();
+        }
+
+        EXPECT_TRUE(fail.msg.empty()) << fail.msg;
+        EXPECT_EQ(pool.live_allocation_count(), 0u);
+        (void)pool.trim(1);
+    }
+} // namespace
+
+
+TEST(BlockTest, MultiThreadTortureExternalLock)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe; skipping Block MT torture under null-st";
+    }
+
+    runBlockMtTorture<16, mlvlib::SpinLock>(16);
+    runBlockMtTorture<16, std::mutex>(64);
+    runBlockMtTorture<32, mlvlib::SpinLock>(32);
+    runBlockMtTorture<64, std::mutex>(64);
+    runBlockMtTorture<128, mlvlib::SpinLock>(128);
+}
+
+
+TEST(SlabTest, MultiThreadTortureSizeClassOnly)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe; skipping Slab MT torture under null-st";
+    }
+
+    // Size-class Slab only — no SlabProxy / ProxySlab in this suite.
+    runSlabMtTorture<16, mlvlib::SpinLock>(64);
+    runSlabMtTorture<16, std::mutex>(48);
+    runSlabMtTorture<32, mlvlib::SpinLock>(32);
+    runSlabMtTorture<64, std::mutex>(128);
+    // Forced multi-shard oversubscription case.
+    runSlabMtTorture<16, std::mutex>(64, /*shard_count=*/4);
+}
+
+
+TEST(PoolTest, MultiThreadTorturePatterns)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe; skipping Pool MT torture under null-st";
+    }
+
+    runPoolMtTorture<mlvlib::SpinLock>();
+    runPoolMtTorture<std::mutex>();
 }
 
 
