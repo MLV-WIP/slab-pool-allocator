@@ -77,6 +77,8 @@ namespace spallocator
     // block_generation) identify the owning Block and Slot so Pool can stash
     // O(1) routing hints in the front header. SlabProxy leaves block_index
     // as kInvalidBlockIndex and block_generation as 0.
+    // block_generation == 0 is a sentinel ("no hint"), never a live Block gen;
+    // Slab mints gens via nextBlockGenerationLocked which skips 0.
     struct AllocateItemResult
     {
         std::byte* ptr = nullptr;
@@ -84,6 +86,7 @@ namespace spallocator
         std::uint16_t slot_index = 0;
         std::uint16_t block_generation = 0;
 
+        // True iff both index and gen are present (gen 0 => no hint).
         constexpr bool hasRoutingHint() const noexcept;
 
         // Convenience for call sites that only need the slot / allocation base.

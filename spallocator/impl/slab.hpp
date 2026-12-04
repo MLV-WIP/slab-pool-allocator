@@ -309,6 +309,9 @@ namespace spallocator
             std::size_t alloc_cursor_block_{0};
             std::uint64_t live_allocs_{0};
             std::uint16_t alloc_cursor_slot_{0};
+
+            // Live Block gens are [1, 65535]; 0 is reserved (header "no hint" /
+            // dead-shell sentinel). nextBlockGenerationLocked skips 0 on wrap.
             std::uint16_t next_block_generation_{1};
             bool address_index_sorted_{true};
 
@@ -677,6 +680,8 @@ namespace spallocator
         }
 
         const bool has_index = (block_index != kInvalidBlockIndex);
+
+        // block_generation == 0 means "no hint" (never a live Block gen).
         const bool has_gen = (block_generation != 0);
 
         if (has_index && has_gen) [[likely]]
@@ -701,14 +706,28 @@ namespace spallocator
                 }
 
                 block_type& blk = shard.blocks_[local_idx];
-                if (!blk.isLive() || blk.generation() != block_generation) [[unlikely]]
+                if (!blk.isLive()) [[unlikely]]
                 {
                     debug_println(
-                        "Invalid item pointer; Block not live or generation mismatch: "
+                        "Invalid item pointer; Block not live: "
+                        "block_index={}, hint_gen={}",
+                        block_index, block_generation);
+                    throw std::invalid_argument(std::format(
+                        "Invalid item pointer; block not live (trimmed shell) "
+                        "block_index={} hint_gen={}",
+                        block_index, block_generation));
+                }
+                if (blk.generation() != block_generation) [[unlikely]]
+                {
+                    debug_println(
+                        "Invalid item pointer; generation mismatch: "
                         "block_index={}, live={}, blk_gen={}, hint_gen={}",
                         block_index, blk.isLive(), blk.generation(), block_generation);
-                    detail::throwInvalidArgument(
-                        "Invalid item pointer; block generation mismatch");
+                    throw std::invalid_argument(std::format(
+                        "Invalid item pointer; block generation mismatch "
+                        "block_index={} blk_gen={} hint_gen={} live_count={}",
+                        block_index, blk.generation(), block_generation,
+                        blk.liveCount()));
                 }
 
                 if (slot_index >= slots_per_block_ || item != blk.slotAddress(slot_index)) [[unlikely]]
@@ -1117,6 +1136,13 @@ namespace spallocator
         Shard& shard, std::size_t shard_id, std::size_t local_idx, block_type& blk) noexcept
     {
         const std::size_t item_index = blk.allocateSlot(shard.alloc_cursor_slot_);
+
+        // hasFree() is live_count-based; if freemap is desynced full, allocateSlot
+        // returns slots_per_block_. Fail closed instead of minting an OOB result.
+        if (item_index >= slots_per_block_) [[unlikely]]
+        {
+            return {};
+        }
         shard.alloc_cursor_slot_ = static_cast<std::uint16_t>(
             (item_index + 1 < slots_per_block_) ? (item_index + 1) : 0);
         if (blk.isFull()) [[unlikely]]
@@ -1329,6 +1355,16 @@ namespace spallocator
         if (reuse_trimmed)
         {
             shard.trimmed_blocks_.pop_back();
+
+            // trimmed_blocks_ must only name non-live shells. Re-attaching over a
+            // live Block would bump generation and clear freemap under outstanding
+            // user pointers (see sole-block relocation + trimmed_blocks_ fix).
+            if (shard.blocks_[local_idx].isLive()) [[unlikely]]
+            {
+                raw_buf.reset(base);
+                detail::throwInvalidArgument(
+                    "trimmed_blocks_ reuse of live Block shell");
+            }
             shard.blocks_[local_idx].attachBuffer(base, gen);
         }
         else
@@ -1377,6 +1413,7 @@ namespace spallocator
     inline std::uint16_t Slab<Alignment, Lock>::nextBlockGenerationLocked(
         Shard& shard) noexcept
     {
+        // Never mint 0: it is the routing/dead-shell sentinel (has_gen / headers).
         std::uint16_t gen = shard.next_block_generation_++;
         if (gen == 0) [[unlikely]]
         {
@@ -1487,14 +1524,32 @@ namespace spallocator
         // If this shard is completely idle with a single empty Block at a high
         // index (blocks_[0] trimmed), relocate its buffer to local index 0 with
         // a bumped generation so trailing shell compaction reclaims the whole tail.
+        //
+        // Critical: index 0 is often still listed in trimmed_blocks_ from the
+        // reclaim that detached it. attachBuffer onto index 0 without removing
+        // that entry lets a later publishBlockBufferLocked reuse "steal" index 0
+        // again (attachBuffer on a live Block, bumping generation and clearing
+        // freemap) while workers still hold pointers — observed as
+        // block_generation mismatch in MultiThreadRandomizedChurnWithConcurrentTrimStorm.
         if (shard_live == 1 && shard.blocks_.size() > 1 && !shard.blocks_[0].isLive())
         {
+            if (shard.address_index_.empty()) [[unlikely]]
+            {
+                return;
+            }
             const std::size_t sole_idx = shard.address_index_[0].block_index;
             block_type& sole_blk = shard.blocks_[sole_idx];
-            if (sole_blk.isLive() && sole_blk.isEmpty())
+            if (sole_blk.isLive() && sole_blk.isEmpty() && sole_blk.freemap().none())
             {
                 std::byte* const buf = sole_blk.detachBuffer();
                 shard.block_available_map_.reset(sole_idx);
+
+                // Index 0 is about to become live again; it must not stay in the
+                // trimmed reuse list. sole_idx becomes a trimmed shell (often
+                // popped below as trailing).
+                std::erase(shard.trimmed_blocks_, std::uint32_t{0});
+                shard.trimmed_blocks_.push_back(static_cast<std::uint32_t>(sole_idx));
+
                 const std::uint16_t gen = nextBlockGenerationLocked(shard);
                 shard.blocks_[0].attachBuffer(buf, gen);
                 shard.block_available_map_.set(0);
