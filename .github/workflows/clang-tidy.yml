@@ -1,0 +1,29 @@
+# Static analysis via clang-tidy (sibling of Validation — not a matrix cell).
+name: Clang Tidy
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  clang-tidy:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/mlv-wip/clang-builder:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Configure (debug, no san/coverage, cxxstd=auto)
+        run: |
+          set -euo pipefail
+          ./configure --enable-tests --enable-demo --build-type=debug \
+            --disable-coverage --with-cxxstd=auto
+          command -v clang-tidy
+          clang-tidy --version
+      - name: Analyze
+        run: make tidy

@@ -10,9 +10,13 @@ Checks: >
   clang-analyzer-*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
   modernize-use-nullptr,
   modernize-use-override,
   readability-misleading-indentation
+# exception-escape: demos/tests call println / gtest in main and noexcept
+# PMR overrides; not actionable for spa headers in phase 1.
 HeaderFilterRegex: 'spallocator/.*'
-WarningsAsErrors: ''
+# Hard fail once local baseline is green (plan §6.5).
+WarningsAsErrors: '*'
 FormatStyle: none

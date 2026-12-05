@@ -318,8 +318,9 @@ namespace spallocator
             const std::size_t base = word * kWordBits;
             const std::size_t bits_in_word =
                 (base + kWordBits <= bit_count) ? kWordBits : (bit_count - base);
+            // Use >= so a partial-word path never shifts by kWordBits (UB / tidy FP).
             const std::uint64_t width_mask =
-                (bits_in_word == kWordBits)
+                (bits_in_word >= kWordBits)
                     ? ~std::uint64_t{0}
                     : ((std::uint64_t{1} << bits_in_word) - std::uint64_t{1});
             const std::uint64_t skip_mask =

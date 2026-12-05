@@ -1825,6 +1825,7 @@ TEST(PoolMemoryResourceTest, AllocateDeallocateRoundTrip)
     Pool pool;
     PoolMemoryResource resource(pool);
 
+    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) — paired deallocate below
     void* p = resource.allocate(128, 8);
     ASSERT_NE(p, nullptr);
     resource.deallocate(p, 128, 8);
@@ -1861,6 +1862,9 @@ TEST(PoolMemoryResourceTest, PmrVectorBasicUse)
 }
 
 
+// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
+// Intentional cross-scope pointer: allocate under a live Pool, then
+// deallocate via a dead-token resource after the Pool is destroyed.
 TEST(PoolMemoryResourceTest, ArenaAllocateThrowsDeallocateNoops)
 {
     void* dangling = nullptr;
@@ -1878,6 +1882,7 @@ TEST(PoolMemoryResourceTest, ArenaAllocateThrowsDeallocateNoops)
     // deallocate must not throw / abort when the domain is dead.
     EXPECT_NO_THROW(resource.deallocate(dangling, 32, 8));
 }
+// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
 
 
 TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
@@ -1887,6 +1892,7 @@ TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
 
     constexpr std::size_t max_align = alignof(std::max_align_t);
     ASSERT_LE(max_align, kMaxAlignment);
+    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) — paired deallocate below
     void* p = resource.allocate(64, max_align);
     ASSERT_NE(p, nullptr);
     resource.deallocate(p, 64, max_align);
@@ -1897,6 +1903,7 @@ TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
     EXPECT_THROW((void)resource.allocate(16, not_pow2), std::bad_alloc);
 
     // Align 128 is in-range for Pool / PMR once kMaxAlignment rose.
+    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) — paired deallocate below
     void* p128 = resource.allocate(64, 128);
     ASSERT_NE(p128, nullptr);
     EXPECT_EQ(reinterpret_cast<std::uintptr_t>(p128) % 128, 0u);
@@ -2778,9 +2785,11 @@ TEST(BlockTest, LifecycleNoexceptMoveAndDetachAttach)
     EXPECT_TRUE(blk.testSlot(0));
     EXPECT_TRUE(blk.containsAddress(blk.slotAddress(0)));
 
-    // Move preserves ownership and nulls source.
+    // Move preserves ownership and nulls source (intentional use-after-move checks).
     Block64 moved(std::move(blk));
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
     EXPECT_FALSE(blk.isLive());
+    // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
     EXPECT_EQ(blk.buffer(), nullptr);
     EXPECT_TRUE(moved.isLive());
     EXPECT_EQ(moved.buffer(), buf);
@@ -3721,7 +3730,10 @@ namespace
             static_cast<std::uint16_t>(block_bytes / elem_size);
         ASSERT_GT(slots, 1u);
 
+        // Freed via detachBuffer + freeRawBuffer after workers join (below).
+        // Analyzer flags the ASSERT path as a leak; ownership is blk → detach/free.
         std::byte* buf = Blk::allocateRawBuffer(block_bytes);
+        // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks)
         ASSERT_NE(buf, nullptr);
         Blk blk(buf, /*generation=*/1, elem_size, slots);
         ExternalLock lock;
