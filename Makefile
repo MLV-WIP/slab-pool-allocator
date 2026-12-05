@@ -238,8 +238,15 @@ endif
 # Default target
 .DEFAULT_GOAL := all
 
+# Static analysis (cppcheck). Overridable for local experiments; CI uses defaults.
+CPPCHECK ?= cppcheck
+CPPCHECK_ENABLE ?= warning,style,performance,portability
+# Explicit header globs: cppcheck does not always recurse into *.hpp via dirs alone.
+CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 -i build \
+	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
+
 # Phony targets
-.PHONY: all clean test demo bench profile install uninstall help check-config
+.PHONY: all clean test demo bench profile cppcheck install uninstall help check-config
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -375,6 +382,15 @@ profile: $(OBJDIR)/$(BENCH_TARGET)
 	@echo "Full report: $(PERF) report -i $(PERF_DATA)"
 	@echo "Hotspot GUI: hotspot $(PERF_DATA)"
 
+# Static analysis via cppcheck (no compile). Same invocation as .github/workflows/cppcheck.yml.
+cppcheck:
+	$(ECHO) "  CPPCHECK $(CPPCHECK)"
+	$(Q)command -v $(CPPCHECK) >/dev/null 2>&1 || { \
+		echo "cppcheck not found (install cppcheck, or set CPPCHECK=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
+
 # Install (header-only library)
 install:
 	$(ECHO) "  INSTALL headers to $(PREFIX)/include/spallocator"
@@ -433,6 +449,7 @@ help:
 	@echo "  make demo              - Run demo programs"
 	@echo "  make bench             - Build/run allocator comparison bench (on-demand)"
 	@echo "  make profile           - Build profile binary + perf record/report (on-demand)"
+	@echo "  make cppcheck          - Run cppcheck on headers, tests, bench, demos"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
