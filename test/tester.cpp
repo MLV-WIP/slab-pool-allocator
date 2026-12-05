@@ -30,6 +30,7 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1695,7 +1696,7 @@ TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
     auto* tiny = pool.allocate(8, 8);
     ASSERT_NE(tiny, nullptr);
     EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(tiny - 5),
-              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+              static_cast<std::uint8_t>(kCompactHeader8Flag));
     EXPECT_NE(*reinterpret_cast<std::uint16_t*>(tiny - 8), 0u);
     EXPECT_NO_THROW(pool.deallocate(tiny));
 
@@ -1703,7 +1704,7 @@ TEST(PoolTest, Align8CompactRoutingHintsRoundTrip)
     auto* a4 = pool.allocate(4, 4);
     ASSERT_NE(a4, nullptr);
     EXPECT_EQ(*reinterpret_cast<std::uint8_t*>(a4 - 5),
-              static_cast<std::uint8_t>(kCompactHeader8Flag | 0u));
+              static_cast<std::uint8_t>(kCompactHeader8Flag));
     EXPECT_NO_THROW(pool.deallocate(a4));
 
     // Grow across multiple Blocks (16 + 8 = 24 -> kLadder16[1] = 32, 256 slots/Block),
@@ -1790,7 +1791,7 @@ TEST(PoolTest, Align8CompactDeallocateRejectsForgedHeader)
 
     // Forged class_index pointing to a different slabs16 rung must fail closed.
     *reinterpret_cast<std::uint8_t*>(p - 5) =
-        static_cast<std::uint8_t>(kCompactHeader8Flag | 0u);
+        static_cast<std::uint8_t>(kCompactHeader8Flag);
     EXPECT_FALSE(pool.try_deallocate(p));
     *reinterpret_cast<std::uint8_t*>(p - 5) = good_tag;
 
@@ -2408,10 +2409,7 @@ TEST(PoolTest, MultiThreadTest)
     // thread-safe, so workers must not share a single device.
     std::random_device rd;
     std::vector<std::uint32_t> seeds(num_threads);
-    for (std::uint32_t& seed : seeds)
-    {
-        seed = rd();
-    }
+    std::generate(seeds.begin(), seeds.end(), [&rd]() { return rd(); });
 
     auto worker = [&pool](std::uint32_t seed) {
         std::mt19937 gen(seed);
@@ -3781,7 +3779,7 @@ namespace
                     const LiveSlot victim = shared_live[idx];
                     shared_live[idx] = shared_live.back();
                     shared_live.pop_back();
-                    std::byte* p = blk.slotAddress(victim.slot);
+                    const std::byte* p = blk.slotAddress(victim.slot);
                     if (!checkSentinel(p, elem_size, victim.tag))
                     {
                         fail.record("Block torture sentinel mismatch on free");

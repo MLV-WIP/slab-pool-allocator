@@ -242,7 +242,9 @@ endif
 CPPCHECK ?= cppcheck
 CPPCHECK_ENABLE ?= warning,style,performance,portability
 # Explicit header globs: cppcheck does not always recurse into *.hpp via dirs alone.
-CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 -i build \
+CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
+CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
+	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) -i build \
 	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
 
 # Phony targets

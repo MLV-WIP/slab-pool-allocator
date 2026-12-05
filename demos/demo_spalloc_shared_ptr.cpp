@@ -13,7 +13,7 @@ using namespace spallocator;
 struct MyClass {
     int value;
 
-    MyClass(int v) : value(v) {
+    explicit MyClass(int v) : value(v) {
         println("MyClass({}) constructed", value);
     }
 
