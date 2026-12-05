@@ -583,7 +583,9 @@ namespace spallocator
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline Slab<Alignment, Lock>::~Slab()
     {
-        debug_println("Slab destroyed, freeing {} bytes of memory", getAllocatedMemory());
+        // Non-virtual: avoid virtualCallInConstructor from ~Slab debug print.
+        debug_println("Slab destroyed, freeing {} bytes of memory",
+                      getBlockCount() * block_bytes_);
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
@@ -704,10 +706,10 @@ namespace spallocator
                 detail::throwInvalidArgument(
                     "Invalid item pointer; block_index out of range");
             }
-            Shard& shard = *shard_ptr;
 
             bool pinned = false;
             {
+                Shard& shard = *shard_ptr;
                 typename lock_traits::guard_type guard(shard.lock);
 
                 if (local_idx >= shard.blocks_.size()) [[unlikely]]
@@ -1245,8 +1247,8 @@ namespace spallocator
 
             // All probed shards were busy; block on start_shard to avoid hint churn
             // when all shards are saturated simultaneously.
-            Shard& fallback = (start_shard == 0) ? primary_shard_ : sec[start_shard - 1];
             {
+                Shard& fallback = (start_shard == 0) ? primary_shard_ : sec[start_shard - 1];
                 typename lock_traits::guard_type guard(fallback.lock);
                 if (AllocateItemResult res = tryAllocateInShardLocked(fallback, start_shard);
                     res.ptr != nullptr)

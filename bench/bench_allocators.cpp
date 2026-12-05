@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -30,6 +31,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1253,14 +1255,11 @@ void print_table(std::string_view title, std::vector<Row> const& rows)
     }
     double baseline = 0.0;
     bool have_baseline = false;
-    for (auto const& r : rows)
+    if (auto it = std::ranges::find_if(rows, [](Row const& r) { return r.is_new_baseline; });
+        it != rows.end())
     {
-        if (r.is_new_baseline)
-        {
-            baseline = r.timing.ns_per_op;
-            have_baseline = true;
-            break;
-        }
+        baseline = it->timing.ns_per_op;
+        have_baseline = true;
     }
     std::cout << std::left << std::setw(28) << "  backend"
               << std::right << std::setw(14) << "ns/op"
@@ -1402,7 +1401,7 @@ std::vector<std::size_t> default_chase_ws_bytes()
     return {4ull << 10, 32ull << 10, 256ull << 10, 2ull << 20, 32ull << 20};
 }
 
-void link_chase_backward(std::vector<ChaseHdr*>& nodes)
+void link_chase_backward(const std::vector<ChaseHdr*>& nodes)
 {
     const std::size_t n = nodes.size();
     for (std::size_t i = 0; i < n; ++i)
@@ -1411,7 +1410,7 @@ void link_chase_backward(std::vector<ChaseHdr*>& nodes)
     }
 }
 
-void link_chase_random(std::vector<ChaseHdr*>& nodes, std::minstd_rand& rng)
+void link_chase_random(const std::vector<ChaseHdr*>& nodes, std::minstd_rand& rng)
 {
     const std::size_t n = nodes.size();
     std::vector<std::size_t> order(n);
@@ -1475,7 +1474,7 @@ void run_chase_suite(Options const& opt)
             loads = 5'000'000ull;
         }
 #if !defined(NDEBUG)
-        loads = std::min(loads, 500'000ull);
+        loads = std::min(loads, std::uint64_t{500'000});
 #endif
     }
 
@@ -1514,7 +1513,7 @@ void run_chase_suite(Options const& opt)
               << std::setw(10) << "nodes" << std::setw(12) << "ns/load"
               << "\n";
 
-    auto run_links = [&](char const* backend_name, std::vector<ChaseHdr*>& nodes,
+    auto run_links = [&](char const* backend_name, const std::vector<ChaseHdr*>& nodes,
                          std::minstd_rand& rng) {
         if (nodes.size() < 2)
         {
@@ -1673,7 +1672,9 @@ void run_default_align_suite(Options const& opt)
         }
         if (has(be, BackendId::PmrSync))
         {
-            note_skip("pmr_sync not used in single-thread LIFO (use --scenario=threaded)");
+            note_skip(std::format(
+                "{} not used in single-thread LIFO (use --scenario=threaded)",
+                PmrSyncBackend::name));
         }
         if (has(be, BackendId::Slab16))
         {
@@ -1874,7 +1875,9 @@ void run_default_align_suite(Options const& opt)
     {
         if (has(be, BackendId::PmrSync))
         {
-            note_skip("pmr_sync omitted from alloc-then-free-all (use --scenario=threaded)");
+            note_skip(std::format(
+                "{} omitted from alloc-then-free-all (use --scenario=threaded)",
+                PmrSyncBackend::name));
         }
 
         const bool want_new = has(be, BackendId::New);
@@ -2249,19 +2252,19 @@ void run_high_align_spot(Options const& opt)
             "after align-" + std::to_string(opt.alignment) + " LIFO churn";
         if (pool_b)
         {
-            print_pool_stats(suffix.c_str(), pool_b->pool);
+            print_pool_stats(suffix, pool_b->pool);
         }
         if (pool_spin_b)
         {
-            print_pool_stats(("pool_spin " + suffix).c_str(), pool_spin_b->pool);
+            print_pool_stats("pool_spin " + suffix, pool_spin_b->pool);
         }
         if (pool_mutex_b)
         {
-            print_pool_stats(("pool_mutex " + suffix).c_str(), pool_mutex_b->pool);
+            print_pool_stats("pool_mutex " + suffix, pool_mutex_b->pool);
         }
         if (pool_null_b)
         {
-            print_pool_stats(("pool_null " + suffix).c_str(), pool_null_b->pool);
+            print_pool_stats("pool_null " + suffix, pool_null_b->pool);
         }
     }
     std::cout << "\n";

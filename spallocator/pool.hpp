@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -764,35 +765,14 @@ namespace spallocator
 
     inline std::size_t Pool::getAllocatedMemory()
     {
+        auto add_slab = [](std::size_t acc, const auto& slab) {
+            return slab ? acc + slab->getAllocatedMemory() : acc;
+        };
         std::size_t total = 0;
-        for (auto& slab : slabs16)
-        {
-            if (slab)
-            {
-                total += slab->getAllocatedMemory();
-            }
-        }
-        for (auto& slab : slabs32)
-        {
-            if (slab)
-            {
-                total += slab->getAllocatedMemory();
-            }
-        }
-        for (auto& slab : slabs64)
-        {
-            if (slab)
-            {
-                total += slab->getAllocatedMemory();
-            }
-        }
-        for (auto& slab : slabs128)
-        {
-            if (slab)
-            {
-                total += slab->getAllocatedMemory();
-            }
-        }
+        total = std::accumulate(slabs16.begin(), slabs16.end(), total, add_slab);
+        total = std::accumulate(slabs32.begin(), slabs32.end(), total, add_slab);
+        total = std::accumulate(slabs64.begin(), slabs64.end(), total, add_slab);
+        total = std::accumulate(slabs128.begin(), slabs128.end(), total, add_slab);
         return total;
     }
 
@@ -1051,7 +1031,7 @@ namespace spallocator
         {
             return 0;
         }
-        Pool* p = pool_;
+        Pool const* p = pool_;
         return p ? p->live_allocation_count() : 0;
     }
 

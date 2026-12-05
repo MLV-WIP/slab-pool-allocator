@@ -1,0 +1,35 @@
+name: cppcheck
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cppcheck:
+    # Pin 24.04: noble apt ships cppcheck 2.13.0 (local triage baseline).
+    # ubuntu-latest (26.04) apt is 2.19.0; a noble .deb also fails there
+    # (libtinyxml2-10 vs -11).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install cppcheck 2.13
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cppcheck
+          cppcheck --version
+          v="$(cppcheck --version | awk '{print $2}')"
+          case "$v" in
+            2.13.*) ;;
+            *)
+              echo "expected cppcheck 2.13.x on ubuntu-24.04, got: $v" >&2
+              exit 1
+              ;;
+          esac
+      - name: Analyze
+        run: make cppcheck

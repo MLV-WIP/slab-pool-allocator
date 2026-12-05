@@ -1,0 +1,50 @@
+# cppcheck suppressions for intentional / false-positive findings.
+# Wired via Makefile CPPCHECK_ARGS --suppressions-list= (no inline // cppcheck-suppress).
+# Rationale lives in the comments below (repo has no triage markdown doc).
+# Format: errorId:filename[:line]
+# Note: a lone "#" line is rejected (treated as a suppression with no id).
+
+# #11 operatorEqVarError — FP: move operator= assigns buffer_/generation_/live_count_/
+# slots_per_block_/elem_size_ (and freemap_); cppcheck misses the body.
+operatorEqVarError:spallocator/impl/block.hpp
+
+# #12 duplicateValueTernary — intentional class->ladder binding; 16/32/64 counts equal today.
+duplicateValueTernary:spallocator/pool.hpp
+
+# #13 unusedStructMember — SlotFreemap::kBitCount is public API; used in tests.
+unusedStructMember:spallocator/impl/block.hpp
+
+# #14 knownConditionTrueFalse — FP: uint16_t wrap of reclaim_gen; generation 0 is forbidden.
+knownConditionTrueFalse:test/tester.cpp
+
+# #15 redundantInitialization — PoolHandle default init has refcount side effects before overwrite.
+redundantInitialization:test/tester.cpp
+
+# #16 constParameterReference — FP: staggerPause(mt19937& gen); gen() mutates the engine.
+constParameterReference:test/mt_torture_helpers.hpp
+
+# #17 constParameterReference — destruction deleter must take non-const T& for elem.~T().
+constParameterReference:spallocator/spallocator.hpp
+
+# #18 constVariablePointer — PoolHandle::create just-new'd owning Pool*; const is pedantic.
+constVariablePointer:spallocator/pool.hpp
+
+# #19g useStlAlgorithm — drain loop only (seed fill already uses std::generate).
+# Side-effect free + fail.record + break; std::any_of would complicate.
+useStlAlgorithm:test/tester.cpp
+
+# Third-party submodule: analyze via -I for resolution, but do not fail spa CI on
+# mlvlib lock_traits inheritance style (duplInheritedMember, etc.).
+*:mlvlib/*
+
+# With -I, cppcheck sometimes marks slots_per_block_ unused despite real uses
+# across allocate/deallocate paths (incomplete template instantiation).
+unusedStructMember:spallocator/impl/slab.hpp
+
+# Allocator converting ctor PoolAllocator<U>→PoolAllocator<T> must stay
+# non-explicit (Allocator Completeness Requirements / container rebind).
+noExplicitConstructor:spallocator/spallocator.hpp
+
+# FP: restoreAllocHeaderOnFailure writes header bytes via reinterpret_cast;
+# cppcheck still wants const std::byte* on user_ptr.
+constParameterPointer:spallocator/impl/alloc_header.hpp
