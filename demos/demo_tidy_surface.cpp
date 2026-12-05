@@ -51,6 +51,14 @@ namespace
         explicit Widget(int v) : value(v) {}
     };
 
+    // Expose protected do_* so demos can hit override null/edge paths without
+    // going through std::pmr::memory_resource::deallocate preconditions.
+    struct PoolMemoryResourceProbe final : PoolMemoryResource
+    {
+        using PoolMemoryResource::PoolMemoryResource;
+        using PoolMemoryResource::do_deallocate;
+    };
+
     void exercise_pool_sizes_and_alignments(Pool& pool)
     {
         std::vector<std::byte*> live;
@@ -164,9 +172,9 @@ namespace
             void* tiny = resource.allocate(8, 1);
             require(tiny != nullptr, "pmr align 1");
             resource.deallocate(tiny, 8, 1);
-            // do_deallocate(nullptr) no-op; avoid literal nullptr (-Wnonnull on pmr).
-            void* null_p = reinterpret_cast<void*>(std::uintptr_t{0});
-            resource.deallocate(null_p, 0, 0);
+            // Cover do_deallocate(nullptr) no-op via override (not pmr::deallocate).
+            PoolMemoryResourceProbe probe(pool);
+            probe.do_deallocate(nullptr, 0, kMinAlignment);
             v.clear();
         }
         {

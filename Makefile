@@ -430,16 +430,17 @@ cppcheck:
 
 # Makefile-written compilation database for clang-tidy (demo_tidy_surface).
 # Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
+# Flags go after -- so the shell splits them like a real compile recipe (avoids
+# double-quoting + shlex.split eating escapes in USER_CXXFLAGS).
 compile-commands:
 	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
 	$(Q)command -v python3 >/dev/null 2>&1 || { \
 		echo "python3 required to write $(COMPDB)"; \
 		exit 1; \
 	}
-	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" CXX="$(CXX)" \
-		CXXFLAGS="$(CXXFLAGS)" TIDY_EXTRA="$(TIDY_EXTRA_CXXFLAGS)" \
-		TIDY_SRC="$(TIDY_SRCS)" \
-		python3 ci/write-compile-commands.py
+	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" TIDY_SRC="$(TIDY_SRCS)" \
+		python3 ci/write-compile-commands.py -- \
+		$(CXX) $(CXXFLAGS) $(TIDY_EXTRA_CXXFLAGS) -c $(TIDY_SRCS)
 
 # clang-tidy over demo_tidy_surface (spa headers via HeaderFilterRegex).
 tidy: compile-commands
