@@ -255,8 +255,13 @@ namespace
         require(st.live_hwm >= 1, "stats live_hwm");
         require(pool.live_allocation_count() == 0, "live count after free");
         (void)pool.getAllocatedMemory();
-        require(pool.isThreadSafe(), "default pool thread-safe");
-        require(!pool.lockPolicyName().empty(), "lockPolicyName");
+        // Match selected DefaultSlabLock (NullLock when LOCK_POLICY=null).
+        require(pool.isThreadSafe() ==
+                    mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe,
+                "default pool thread-safety matches lock trait");
+        require(pool.lockPolicyName() ==
+                    mlvlib::lock_traits<DefaultSlabLock>::name,
+                "default pool lockPolicyName matches lock trait");
         require(SPALLOCATOR_VERSION_STRING[0] != '\0', "version string");
     }
 

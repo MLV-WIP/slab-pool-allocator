@@ -13,6 +13,10 @@ permissions:
 jobs:
   coverage:
     runs-on: ubuntu-latest
+    # Container default is often dash; steps use bashisms (pipefail).
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/mlv-wip/clang-builder:latest
     steps:

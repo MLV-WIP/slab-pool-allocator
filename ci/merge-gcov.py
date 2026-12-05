@@ -83,14 +83,20 @@ def parse_gcov_file(path: Path) -> tuple[str, dict[int, int]]:
             continue
         if count_s == "-":
             continue
-        if count_s == "#####":
-            hits[line] = 0
+        # ##### = never executed; ===== = never-executed exception-only (GCC).
+        # setdefault: later unexecuted template sections must not clobber a hit.
+        if count_s in ("#####", "====="):
+            hits.setdefault(line, 0)
             continue
         count_s = count_s.rstrip("*")
         try:
-            hits[line] = int(count_s)
+            count = int(count_s)
         except ValueError:
             continue
+        # Template-instantiation repeats can re-list the same line; take max so
+        # an uncovered specialization cannot overwrite a covered aggregate.
+        prev = hits.get(line)
+        hits[line] = count if prev is None else max(prev, count)
     return source, hits
 
 
