@@ -255,7 +255,7 @@ make test
 make && ./obj/addrsan/tester
 ```
 
-CI (`.github/workflows/c-cpp.yml`) runs the full suite for **release** (`-O3 -DNDEBUG`), **addrsan**, and **threadsan** (covering both `SpinLock` and `std::mutex`), plus a **null-st** single-threaded `NullLock` matrix (`addrsan` and `release`; MT tortures skip there), on both clang and gcc. The release cell also runs `make coverage` into **`obj/coverage`**. Locally:
+CI (`.github/workflows/c-cpp.yml`) runs the full suite for **release** (`-O3 -DNDEBUG`), **addrsan**, and **threadsan** (covering both `SpinLock` and `std::mutex`), plus a **null-st** single-threaded `NullLock` matrix (`addrsan` and `release`; MT tortures skip there), on both clang and gcc. Coverage is a dedicated sibling workflow (`.github/workflows/coverage.yml`): `--build-type=coverage` / `make coverage` → **`obj/coverage`**, with the merged `spallocator/` table published to the Actions **job Summary** and a **`coverage-summary`** artifact (no external coverage host required). Locally:
 
 ```bash
 ./configure --build-type=release --enable-tests && make test

@@ -360,6 +360,8 @@ coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 	fi; \
 	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
 		ROOT="$(abspath .)" IS_CLANG="$$is_clang" FILTER="spallocator/" \
+		OUT_TXT="$(OBJDIR)/coverage-summary.txt" \
+		OUT_MD="$(OBJDIR)/coverage-summary.md" \
 		python3 -u ci/merge-gcov.py
 
 # Run demos

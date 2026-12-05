@@ -16,6 +16,8 @@ Env:
   ROOT     repo root (default: cwd) — gcov must run here so Source: paths resolve
   FILTER   path substring to keep (default: spallocator/)
   IS_CLANG yes|no (default: auto-detect via llvm-cov)
+  OUT_TXT  optional path for the plain-text report (also printed to stdout)
+  OUT_MD   optional path for GitHub-flavored markdown (job summary / artifact)
 """
 from __future__ import annotations
 
@@ -105,6 +107,49 @@ def merge_dir(gcov_dir: Path, filter_sub: str, merged: dict[str, dict[int, int]]
             bucket[line] = bucket.get(line, 0) + count
 
 
+def _display_name(source: str) -> str:
+    idx = source.rfind("spallocator/")
+    if idx >= 0:
+        return source[idx:]
+    return source
+
+
+def _format_text(rows: list[tuple[str, int, int, float]], total_hit: int, total_inst: int) -> str:
+    width = min(72, max((len(s) for s, _, _, _ in rows), default=10))
+    lines = [
+        f"{'File':<{width}}  Lines",
+        "-" * (width + 18),
+    ]
+    for source, hit, inst, pct in rows:
+        disp = source
+        if len(disp) > width:
+            disp = "…" + disp[-(width - 1) :]
+        lines.append(f"{disp:<{width}}  {hit:4d}/{inst:<4d}  {pct:5.1f}%")
+    lines.append("-" * (width + 18))
+    pct = (100.0 * total_hit / total_inst) if total_inst else 100.0
+    lines.append(f"{'TOTAL':<{width}}  {total_hit:4d}/{total_inst:<4d}  {pct:5.1f}%")
+    return "\n".join(lines) + "\n"
+
+
+def _format_markdown(
+    rows: list[tuple[str, int, int, float]], total_hit: int, total_inst: int
+) -> str:
+    pct = (100.0 * total_hit / total_inst) if total_inst else 100.0
+    lines = [
+        "## Coverage (`spallocator/`)",
+        "",
+        f"**Total: {total_hit}/{total_inst} lines ({pct:.1f}%)**",
+        "",
+        "| File | Hit | Instr | % |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for source, hit, inst, file_pct in rows:
+        safe = source.replace("|", "\\|")
+        lines.append(f"| `{safe}` | {hit} | {inst} | {file_pct:.1f} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def summarize(merged: dict[str, dict[int, int]]) -> int:
     total_inst = 0
     total_hit = 0
@@ -115,22 +160,21 @@ def summarize(merged: dict[str, dict[int, int]]) -> int:
         total_inst += inst
         total_hit += hit
         pct = (100.0 * hit / inst) if inst else 100.0
-        rows.append((source, hit, inst, pct))
+        rows.append((_display_name(source), hit, inst, pct))
 
-    width = min(72, max((len(s) for s, _, _, _ in rows), default=10))
-    print(f"{'File':<{width}}  Lines")
-    print("-" * (width + 18))
-    for source, hit, inst, pct in rows:
-        disp = source
-        idx = source.rfind("spallocator/")
-        if idx >= 0:
-            disp = source[idx:]
-        if len(disp) > width:
-            disp = "…" + disp[-(width - 1) :]
-        print(f"{disp:<{width}}  {hit:4d}/{inst:<4d}  {pct:5.1f}%")
-    print("-" * (width + 18))
-    pct = (100.0 * total_hit / total_inst) if total_inst else 100.0
-    print(f"{'TOTAL':<{width}}  {total_hit:4d}/{total_inst:<4d}  {pct:5.1f}%")
+    text = _format_text(rows, total_hit, total_inst)
+    print(text, end="")
+
+    out_txt = os.environ.get("OUT_TXT", "").strip()
+    if out_txt:
+        Path(out_txt).write_text(text, encoding="utf-8")
+
+    out_md = os.environ.get("OUT_MD", "").strip()
+    if out_md:
+        Path(out_md).write_text(
+            _format_markdown(rows, total_hit, total_inst), encoding="utf-8"
+        )
+
     return 0 if total_inst > 0 else 1
 
 

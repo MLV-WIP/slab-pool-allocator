@@ -1711,11 +1711,16 @@ policy. Header diagnostics are limited to `spallocator/` (`HeaderFilterRegex` +
 CI runs a dedicated **clang-builder** workflow (`.github/workflows/clang-tidy.yml`)
 on every push/PR with `--with-cxxstd=auto`.
 
-`make coverage` forces **`BUILD_TYPE=coverage`** → **`obj/coverage`** (debug
-codegen + gcov; does not contaminate `obj/release` or `obj/debug`), runs
-**tester** and **demo_tidy_surface**, then merges their per-binary `.gcda` into
-one `spallocator/` line summary via `ci/merge-gcov.py` (sums hits by source:line
-so header-only instantiations from both TUs combine). Optional alternative:
+`make coverage` (or `./configure --build-type=coverage`) forces
+**`BUILD_TYPE=coverage`** → **`obj/coverage`** (debug codegen + gcov; does not
+contaminate `obj/release` or `obj/debug`), runs **tester** and
+**demo_tidy_surface**, then merges their per-binary `.gcda` into one
+`spallocator/` line summary via `ci/merge-gcov.py` (sums hits by source:line so
+header-only instantiations from both TUs combine). The merge also writes
+`obj/coverage/coverage-summary.txt` and `coverage-summary.md`. CI
+(`.github/workflows/coverage.yml`, clang-builder) appends the markdown to
+`$GITHUB_STEP_SUMMARY` and uploads both files as the **`coverage-summary`**
+artifact. Optional local alternative:
 `gcovr -r . --filter 'spallocator/' --object-directory=obj/coverage`.
 
 `runtime_assert` is debug-only (`if constexpr`); release compiles it out. Use

@@ -76,7 +76,8 @@ Usage: ./configure [OPTION]...
 
 Configuration:
   --prefix=PREFIX         installation prefix [$PREFIX]
-  --build-type=TYPE       build type: debug, release, memsan, threadsan [$BUILD_TYPE]
+  --build-type=TYPE       build type: debug, release, coverage, addrsan,
+                          memsan, threadsan [$BUILD_TYPE]
 
 Optional Features:
   --enable-tests          build test suite [default: yes]
@@ -95,7 +96,7 @@ Optional Features:
   --disable-ubsan         disable UndefinedBehaviorSanitizer
   --enable-tsan           enable ThreadSanitizer [default: no]
   --enable-coverage       enable code coverage instrumentation [default: off;
-                          use make coverage or --enable-coverage]
+                          implied by --build-type=coverage / make coverage]
   --disable-coverage      disable code coverage instrumentation
   --enable-verbose        verbose output during build [default: no]
 
@@ -316,11 +317,11 @@ esac
 
 # Validate build type
 case $BUILD_TYPE in
-    debug|release|addrsan|memsan|threadsan)
+    debug|release|coverage|addrsan|memsan|threadsan)
         ;;
     *)
         print_error "Invalid build type: $BUILD_TYPE"
-        print_error "Valid types: debug, release, addrsan, memsan, threadsan"
+        print_error "Valid types: debug, release, coverage, addrsan, memsan, threadsan"
         exit 1
         ;;
 esac
@@ -346,6 +347,14 @@ elif [ "$BUILD_TYPE" = "threadsan" ]; then
     # UBSan+TSan together produces intermittent false races in GCC libstdc++
     # std::thread teardown (IsAccessibleMemoryRange/pipe). Opt in explicitly.
     [ "$ENABLE_UBSAN" = "auto" ] && ENABLE_UBSAN="no"
+elif [ "$BUILD_TYPE" = "coverage" ]; then
+    # Isolated obj/coverage tree (debug flags + gcov). No sanitizers.
+    ENABLE_ASAN="no"
+    ENABLE_LSAN="no"
+    ENABLE_UBSAN="no"
+    ENABLE_MSAN="no"
+    ENABLE_TSAN="no"
+    ENABLE_COVERAGE="yes"
 else
     [ "$ENABLE_ASAN" = "auto" ] && ENABLE_ASAN="no"
     [ "$ENABLE_LSAN" = "auto" ] && ENABLE_LSAN="no"
@@ -376,9 +385,9 @@ if [ "$exclusive_count" -gt 1 ]; then
     exit 1
 fi
 
-# Coverage: off by default for all build types (including release). Opt in with
-# --enable-coverage or `make coverage` (Makefile uses BUILD_TYPE=coverage →
-# obj/coverage with debug flags + gcov).
+# Coverage: off by default except --build-type=coverage (forced yes above).
+# Opt in elsewhere with --enable-coverage or `make coverage` (Makefile forces
+# BUILD_TYPE=coverage → obj/coverage with debug flags + gcov).
 if [ "$ENABLE_COVERAGE" = "auto" ]; then
     ENABLE_COVERAGE="no"
 fi
