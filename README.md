@@ -263,15 +263,16 @@ CI (`.github/workflows/c-cpp.yml`) runs the full suite for **release** (`-O3 -DN
 ### Static analysis (clang-tidy / cppcheck)
 
 ```bash
-make tidy       # regenerate compile_commands.json + clang-tidy (tester + demos)
+make tidy       # regenerate compile_commands.json + clang-tidy (tester TU)
 make cppcheck   # cppcheck on headers / tests / demos / bench
 ```
 
 `make tidy` forces **debug**, **no sanitizers**, **no coverage** for the
-Makefile-written `compile_commands.json` (gitignored; no bear). Policy lives in
-checked-in `.clang-tidy` (`HeaderFilterRegex` → `spallocator/`). Omit `bench/`.
-CI: `.github/workflows/clang-tidy.yml` — single **clang-builder** job on every
-push/PR (`cxxstd=auto`), beside Validation (not folded into its matrix).
+Makefile-written `compile_commands.json` (gitignored; no bear). Single TU:
+`test/tester.cpp` (demos/bench omitted). Policy in `.clang-tidy` reports header
+diagnostics only under `spallocator/` (excludes mlvlib/gtest/system); the TU
+itself can still emit findings. CI: `.github/workflows/clang-tidy.yml` — single
+**clang-builder** job on every push/PR (`cxxstd=auto`), beside Validation.
 cppcheck: `.github/workflows/cppcheck.yml`.
 
 ## Future Work

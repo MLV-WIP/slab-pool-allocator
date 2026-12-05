@@ -1702,11 +1702,13 @@ TSan.
 
 `make tidy` is a **code-variant** gate (not a sanitizer substitute and not part
 of Validation’s ASan/TSan matrix). It regenerates a gitignored
-`compile_commands.json` for **tester + demos** only (omit bench) under
+`compile_commands.json` for the **tester** TU only (omit demos + bench) under
 `BUILD_TYPE=debug` with coverage off, then runs `clang-tidy` against the
-checked-in `.clang-tidy` policy (`HeaderFilterRegex` limits diagnostics to
-`spallocator/`). Findings are expected to match across Linux/x86-64 and macOS
-hosts when the dialect/`Checks=` set match. CI runs a dedicated
+checked-in `.clang-tidy` policy. Header diagnostics are limited to
+`spallocator/` (`HeaderFilterRegex` + `ExcludeHeaderFilterRegex` for
+mlvlib/gtest/system; `SystemHeaders: false`). clang-tidy still parses includes
+transitively, but reported header noise stays inside this repo’s spa tree;
+findings in `tester.cpp` itself can still appear. CI runs a dedicated
 **clang-builder** workflow (`.github/workflows/clang-tidy.yml`) on every
 push/PR with `--with-cxxstd=auto`.
 

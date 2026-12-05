@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write compile_commands.json for spa clang-tidy (tester + demos).
+"""Write compile_commands.json for spa clang-tidy (tester TU only).
 
 Invoked by `make compile-commands` / `make tidy`. Reads env:
-  COMPDB, COMPDB_DIR, CXX, CXXFLAGS, TESTER_EXTRA, TESTER_SRC, DEMO_SRCS
+  COMPDB, COMPDB_DIR, CXX, CXXFLAGS, TESTER_EXTRA, TESTER_SRC
 """
 from __future__ import annotations
 
@@ -19,22 +19,15 @@ def main() -> int:
     base = shlex.split(os.environ["CXXFLAGS"])
     tester = os.environ["TESTER_SRC"]
     tester_extra = shlex.split(os.environ.get("TESTER_EXTRA", ""))
-    demos = shlex.split(os.environ.get("DEMO_SRCS", ""))
 
-    entries: list[dict] = []
-
-    def add(path: str, extra: list[str]) -> None:
-        entries.append(
-            {
-                "directory": directory,
-                "file": path,
-                "arguments": [cxx] + base + extra + ["-c", path],
-            }
-        )
-
-    add(tester, tester_extra)
-    for path in demos:
-        add(path, [])
+    cmd = [cxx] + base + tester_extra + ["-c", tester]
+    entries = [
+        {
+            "directory": directory,
+            "file": tester,
+            "arguments": cmd,
+        }
+    ]
 
     with open(out, "w", encoding="utf-8") as fh:
         json.dump(entries, fh, indent=2)

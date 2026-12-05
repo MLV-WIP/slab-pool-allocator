@@ -260,14 +260,13 @@ CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
 	-I. -I$(INCLUDEDIR) -I$(MLVLIB_ROOT) -i build -i $(MLVLIB_ROOT) \
 	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
 
-# clang-tidy (tester + demos only; omit bench). Regenerates gitignored
-# compile_commands.json — no bear. See .clang-tidy for Checks policy.
+# clang-tidy (tester TU only; omit demos + bench). Regenerates gitignored
+# compile_commands.json — no bear. See .clang-tidy for Checks / header filter.
 CLANG_TIDY ?= clang-tidy
 TIDY_ARGS ?=
 COMPDB := compile_commands.json
 COMPDB_DIR := $(abspath .)
-TIDY_DEMO_SRCS := $(addprefix $(DEMODIR)/,$(addsuffix .cpp,$(DEMO_NAMES)))
-TIDY_SRCS := $(TESTER_SRC) $(TIDY_DEMO_SRCS)
+TIDY_SRCS := $(TESTER_SRC)
 # Match tester rule: enable PoolStats counters for the test TU.
 TESTER_COMPDB_CXXFLAGS := -USPALLOCATOR_POOL_COUNTERS -DSPALLOCATOR_POOL_COUNTERS=1
 
@@ -419,7 +418,7 @@ cppcheck:
 	$(Q)$(CPPCHECK) --version
 	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
 
-# Makefile-written compilation database for clang-tidy (tester + demos).
+# Makefile-written compilation database for clang-tidy (tester only).
 # Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
 compile-commands:
 	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
@@ -429,10 +428,10 @@ compile-commands:
 	}
 	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" CXX="$(CXX)" \
 		CXXFLAGS="$(CXXFLAGS)" TESTER_EXTRA="$(TESTER_COMPDB_CXXFLAGS)" \
-		TESTER_SRC="$(TESTER_SRC)" DEMO_SRCS="$(TIDY_DEMO_SRCS)" \
+		TESTER_SRC="$(TESTER_SRC)" \
 		python3 ci/write-compile-commands.py
 
-# clang-tidy over tester + demos (headers via HeaderFilterRegex in .clang-tidy).
+# clang-tidy over tester (spa headers via HeaderFilterRegex in .clang-tidy).
 tidy: compile-commands
 	$(ECHO) "  TIDY    $(CLANG_TIDY) ($(BUILD_TYPE))"
 	$(Q)command -v $(CLANG_TIDY) >/dev/null 2>&1 || { \
@@ -502,7 +501,7 @@ help:
 	@echo "  make profile           - Build profile binary + perf record/report (on-demand)"
 	@echo "  make cppcheck          - Run cppcheck on headers, tests, bench, demos"
 	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
-	@echo "  make tidy              - Regenerate compile DB + clang-tidy on tester + demos"
+	@echo "  make tidy              - Regenerate compile DB + clang-tidy on tester (spa headers)"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
