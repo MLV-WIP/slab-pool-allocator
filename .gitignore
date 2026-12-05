@@ -4,6 +4,9 @@ tester
 tmp/
 config.mk
 
+# clang-tidy compilation database (Makefile-written; host-specific — never commit).
+compile_commands.json
+
 # Accidental local Node installs (tooling lives in MLV-WIP/release-tooling).
 node_modules/
 

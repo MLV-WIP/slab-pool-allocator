@@ -32,6 +32,14 @@ ifneq ($(filter bench profile,$(MAKECMDGOALS)),)
     ENABLE_COVERAGE := no
 endif
 
+# clang-tidy compile DB: locked knobs — debug, no sanitizers, no coverage.
+# override so a stale config.mk BUILD_TYPE=release/addrsan cannot leak -fsanitize
+# or coverage into compile_commands.json / tidy.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := debug
+    override ENABLE_COVERAGE := no
+endif
+
 # Auto-detect Google Test if not specified
 ifndef GTEST_DIR
     ifneq ($(wildcard /opt/homebrew/Cellar/googletest/*),)
@@ -252,8 +260,20 @@ CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
 	-I. -I$(INCLUDEDIR) -I$(MLVLIB_ROOT) -i build -i $(MLVLIB_ROOT) \
 	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
 
+# clang-tidy (tester + demos only; omit bench). Regenerates gitignored
+# compile_commands.json — no bear. See .clang-tidy for Checks policy.
+CLANG_TIDY ?= clang-tidy
+TIDY_ARGS ?=
+COMPDB := compile_commands.json
+COMPDB_DIR := $(abspath .)
+TIDY_DEMO_SRCS := $(addprefix $(DEMODIR)/,$(addsuffix .cpp,$(DEMO_NAMES)))
+TIDY_SRCS := $(TESTER_SRC) $(TIDY_DEMO_SRCS)
+# Match tester rule: enable PoolStats counters for the test TU.
+TESTER_COMPDB_CXXFLAGS := -USPALLOCATOR_POOL_COUNTERS -DSPALLOCATOR_POOL_COUNTERS=1
+
 # Phony targets
-.PHONY: all clean test demo bench profile cppcheck install uninstall help check-config
+.PHONY: all clean test demo bench profile cppcheck compile-commands tidy \
+	install uninstall help check-config
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -399,6 +419,29 @@ cppcheck:
 	$(Q)$(CPPCHECK) --version
 	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
 
+# Makefile-written compilation database for clang-tidy (tester + demos).
+# Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
+compile-commands:
+	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required to write $(COMPDB)"; \
+		exit 1; \
+	}
+	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" CXX="$(CXX)" \
+		CXXFLAGS="$(CXXFLAGS)" TESTER_EXTRA="$(TESTER_COMPDB_CXXFLAGS)" \
+		TESTER_SRC="$(TESTER_SRC)" DEMO_SRCS="$(TIDY_DEMO_SRCS)" \
+		python3 ci/write-compile-commands.py
+
+# clang-tidy over tester + demos (headers via HeaderFilterRegex in .clang-tidy).
+tidy: compile-commands
+	$(ECHO) "  TIDY    $(CLANG_TIDY) ($(BUILD_TYPE))"
+	$(Q)command -v $(CLANG_TIDY) >/dev/null 2>&1 || { \
+		echo "clang-tidy not found (install clang-tidy, or set CLANG_TIDY=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CLANG_TIDY) --version
+	$(Q)$(CLANG_TIDY) -p "$(COMPDB_DIR)" $(TIDY_ARGS) $(TIDY_SRCS)
+
 # Install (header-only library)
 install:
 	$(ECHO) "  INSTALL headers to $(PREFIX)/include/spallocator"
@@ -458,6 +501,8 @@ help:
 	@echo "  make bench             - Build/run allocator comparison bench (on-demand)"
 	@echo "  make profile           - Build profile binary + perf record/report (on-demand)"
 	@echo "  make cppcheck          - Run cppcheck on headers, tests, bench, demos"
+	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
+	@echo "  make tidy              - Regenerate compile DB + clang-tidy on tester + demos"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""

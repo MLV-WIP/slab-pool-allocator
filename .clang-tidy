@@ -1,0 +1,18 @@
+# clang-tidy policy for slab-pool-allocator (spa).
+# Checked in; evolved by PR. compile_commands.json is Makefile-generated and gitignored.
+#
+# Scope: HeaderFilterRegex limits diagnostics to spallocator/ (tester + demos are
+# the entry TUs; mlvlib and system headers are out of phase-1 filter).
+# Checks: conservative starter set — widen only after a green fail-gate.
+Checks: >
+  -*,
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  modernize-use-nullptr,
+  modernize-use-override,
+  readability-misleading-indentation
+HeaderFilterRegex: 'spallocator/.*'
+WarningsAsErrors: ''
+FormatStyle: none
