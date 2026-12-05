@@ -28,10 +28,10 @@ jobs:
         # MSan-instrumented C++ runtime and gtest from the host toolchain.
         sanitizer-config:
           - name: release
-            enable-flags: "--enable-coverage"
+            enable-flags: "--disable-coverage"
             build-type: "release"
-            # Optimized -DNDEBUG path (exercises release-only control flow)
-            # plus gcov/llvm-cov coverage instrumentation.
+            # Optimized -DNDEBUG path (exercises release-only control flow).
+            # Coverage is a separate `make coverage` step → obj/coverage.
             container-options: ""
           - name: addrsan
             enable-flags: "--enable-asan --enable-lsan --enable-ubsan"

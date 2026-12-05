@@ -1689,7 +1689,8 @@ directly: `./obj/profile/bench_allocators --scenario=lifo --backend=slab16`.
 |-------|------|
 | `BUILD_TYPE=addrsan` (default) | ASan + LSan + UBSan; header poison on free |
 | `BUILD_TYPE=threadsan` | TSan only by default (UBSan opt-in via `ENABLE_UBSAN=yes`; pairing causes false `pipe`/`IsAccessibleMemoryRange` races under GCC); exercises locks / annotations |
-| `BUILD_TYPE=release` | `-O3 -DNDEBUG`; coverage on by default in CI |
+| `BUILD_TYPE=release` | `-O3 -DNDEBUG`; coverage off by default |
+| `BUILD_TYPE=coverage` | debug flags (`-DDEBUG -O0 -g`) + gcov into **`obj/coverage`** (isolated from `obj/debug` / `obj/release`) |
 | `BUILD_TYPE=memsan` | Valid locally when host provides instrumented C++ runtime/gtest; **omitted from CI** |
 | `-DVDEBUG` | Verbose `debug_println` macros (args evaluated only when verbose; slab create/alloc/free, …) |
 
@@ -1702,15 +1703,20 @@ TSan.
 
 `make tidy` is a **code-variant** gate (not a sanitizer substitute and not part
 of Validation’s ASan/TSan matrix). It regenerates a gitignored
-`compile_commands.json` for the **tester** TU only (omit demos + bench) under
-`BUILD_TYPE=debug` with coverage off, then runs `clang-tidy` against the
-checked-in `.clang-tidy` policy. Header diagnostics are limited to
-`spallocator/` (`HeaderFilterRegex` + `ExcludeHeaderFilterRegex` for
-mlvlib/gtest/system; `SystemHeaders: false`). clang-tidy still parses includes
-transitively, but reported header noise stays inside this repo’s spa tree;
-findings in `tester.cpp` itself can still appear. CI runs a dedicated
-**clang-builder** workflow (`.github/workflows/clang-tidy.yml`) on every
-push/PR with `--with-cxxstd=auto`.
+`compile_commands.json` for **`demos/demo_tidy_surface.cpp`** (gtest-free
+feature surface; omit tester / other demos / bench) under `BUILD_TYPE=debug`
+with coverage off, then runs `clang-tidy` against the checked-in `.clang-tidy`
+policy. Header diagnostics are limited to `spallocator/` (`HeaderFilterRegex` +
+`ExcludeHeaderFilterRegex` for mlvlib/gtest/system; `SystemHeaders: false`).
+CI runs a dedicated **clang-builder** workflow (`.github/workflows/clang-tidy.yml`)
+on every push/PR with `--with-cxxstd=auto`.
+
+`make coverage` forces **`BUILD_TYPE=coverage`** → **`obj/coverage`** (debug
+codegen + gcov; does not contaminate `obj/release` or `obj/debug`), runs
+**tester** and **demo_tidy_surface**, then merges their per-binary `.gcda` into
+one `spallocator/` line summary via `ci/merge-gcov.py` (sums hits by source:line
+so header-only instantiations from both TUs combine). Optional alternative:
+`gcovr -r . --filter 'spallocator/' --object-directory=obj/coverage`.
 
 `runtime_assert` is debug-only (`if constexpr`); release compiles it out. Use
 real throws / error returns for caller mistakes that can happen in production

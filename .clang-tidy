@@ -1,10 +1,10 @@
 # clang-tidy policy for slab-pool-allocator (spa).
 # Checked in; evolved by PR. compile_commands.json is Makefile-generated and gitignored.
 #
-# TU: test/tester.cpp only (demos/bench omitted — keeps the gate smaller/faster).
-# Headers: report diagnostics only under spallocator/. Main-file (tester.cpp)
-# findings still appear (clang-tidy always shows the TU). mlvlib, gtest, and
-# system headers are excluded from header diagnostics.
+# TU: demos/demo_tidy_surface.cpp (gtest-free feature surface; no tester/bench).
+# Headers: report diagnostics only under spallocator/. Main-file findings still
+# appear (clang-tidy always shows the TU). mlvlib, gtest, and system headers are
+# excluded from header diagnostics.
 # Checks: conservative starter set — widen only after a green fail-gate.
 Checks: >
   -*,

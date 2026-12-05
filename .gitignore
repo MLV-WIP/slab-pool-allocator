@@ -7,6 +7,11 @@ config.mk
 # clang-tidy compilation database (Makefile-written; host-specific — never commit).
 compile_commands.json
 
+# gcov intermediates (make coverage / ci/merge-gcov.py)
+*.gcov
+*.gcda
+*.gcno
+
 # Accidental local Node installs (tooling lives in MLV-WIP/release-tooling).
 node_modules/
 

@@ -157,7 +157,70 @@ namespace
             require(v.size() == 16, "pmr vector");
             PoolMemoryResource same(pool);
             require(resource.is_equal(same), "pmr is_equal same pool");
+            // Non-PoolMemoryResource peer → do_is_equal false path.
+            require(!resource.is_equal(*std::pmr::new_delete_resource()),
+                    "pmr is_equal other resource");
+            // alignment 1 is legal for PMR; Pool floors to kMinAlignment.
+            void* tiny = resource.allocate(8, 1);
+            require(tiny != nullptr, "pmr align 1");
+            resource.deallocate(tiny, 8, 1);
+            // do_deallocate(nullptr) no-op; avoid literal nullptr (-Wnonnull on pmr).
+            void* null_p = reinterpret_cast<void*>(std::uintptr_t{0});
+            resource.deallocate(null_p, 0, 0);
             v.clear();
+        }
+        {
+            // Handle / token ctors + dead-token allocate/deallocate paths.
+            PoolHandle handle = pool.handle();
+            PoolMemoryResource from_handle(handle);
+            void* p = from_handle.allocate(32, 8);
+            require(p != nullptr, "pmr from handle");
+            from_handle.deallocate(p, 32, 8);
+
+            bool saw_bad_align = false;
+            try
+            {
+                (void)from_handle.allocate(16, 256);
+            }
+            catch (const std::bad_alloc&)
+            {
+                saw_bad_align = true;
+            }
+            require(saw_bad_align, "pmr oversize align → bad_alloc");
+
+            bool saw_oversize = false;
+            try
+            {
+                (void)from_handle.allocate(kMaxAllocationBytes + 1, 16);
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Pool throws out_of_range; PMR maps it to bad_alloc (catch ...).
+                saw_oversize = true;
+            }
+            require(saw_oversize, "pmr oversize bytes → bad_alloc");
+        }
+        {
+            void* dangling = nullptr;
+            PoolMemoryResource dead{[&] {
+                Pool local;
+                PoolMemoryResource live(local);
+                dangling = live.allocate(32, 8);
+                require(dangling != nullptr, "pmr live alloc before death");
+                return PoolMemoryResource(local.lifetime_token());
+            }()};
+            bool saw_dead_alloc = false;
+            try
+            {
+                (void)dead.allocate(16, 8);
+            }
+            catch (const std::bad_alloc&)
+            {
+                saw_dead_alloc = true;
+            }
+            require(saw_dead_alloc, "pmr dead allocate → bad_alloc");
+            // deallocate must no-op when the domain is already dead.
+            dead.deallocate(dangling, 32, 8);
         }
     }
 
@@ -234,6 +297,8 @@ namespace
         require(blk.isEmpty(), "Block empty after free");
 
         Block<kAlign> moved(std::move(blk));
+        // Intentional moved-from checks (Block leaves source inert).
+        // NOLINTNEXTLINE(bugprone-use-after-move,clang-analyzer-cplusplus.Move)
         require(!blk.isLive() && moved.isLive(), "Block move");
         std::byte* detached = moved.detachBuffer();
         require(detached == buf, "detachBuffer");
@@ -247,23 +312,33 @@ namespace
 
     void exercise_throwing_edges(Pool& pool)
     {
+        bool saw_oversize = false;
         try
         {
             (void)pool.allocate(16, 256); // oversize align
-            fail("expected invalid_argument for oversize align");
         }
-        catch (const std::invalid_argument&)
+        catch (const std::invalid_argument& ex)
         {
+            saw_oversize = true;
+            require(std::string_view(ex.what()).find("alignment") !=
+                        std::string_view::npos,
+                    "oversize align message");
         }
+        require(saw_oversize, "expected invalid_argument for oversize align");
 
+        bool saw_bad = false;
         try
         {
             (void)pool.allocate(16, 12); // not power-of-two
-            fail("expected invalid_argument for bad align");
         }
-        catch (const std::invalid_argument&)
+        catch (const std::invalid_argument& ex)
         {
+            saw_bad = true;
+            require(std::string_view(ex.what()).find("alignment") !=
+                        std::string_view::npos,
+                    "bad align message");
         }
+        require(saw_bad, "expected invalid_argument for bad align");
     }
 } // namespace
 

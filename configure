@@ -94,8 +94,8 @@ Optional Features:
   --enable-ubsan          enable UndefinedBehaviorSanitizer [default: auto]
   --disable-ubsan         disable UndefinedBehaviorSanitizer
   --enable-tsan           enable ThreadSanitizer [default: no]
-  --enable-coverage       enable code coverage instrumentation [default: auto;
-                          yes for --build-type=release]
+  --enable-coverage       enable code coverage instrumentation [default: off;
+                          use make coverage or --enable-coverage]
   --disable-coverage      disable code coverage instrumentation
   --enable-verbose        verbose output during build [default: no]
 
@@ -376,13 +376,11 @@ if [ "$exclusive_count" -gt 1 ]; then
     exit 1
 fi
 
-# Coverage: default on for release (CI + local optimized/NDEBUG builds), off otherwise.
+# Coverage: off by default for all build types (including release). Opt in with
+# --enable-coverage or `make coverage` (Makefile uses BUILD_TYPE=coverage →
+# obj/coverage with debug flags + gcov).
 if [ "$ENABLE_COVERAGE" = "auto" ]; then
-    if [ "$BUILD_TYPE" = "release" ]; then
-        ENABLE_COVERAGE="yes"
-    else
-        ENABLE_COVERAGE="no"
-    fi
+    ENABLE_COVERAGE="no"
 fi
 
 if [ "$LOCK_POLICY" = "null" ] && [ "$ENABLE_TSAN" = "yes" ]; then
@@ -829,9 +827,7 @@ echo "  make              - Build the project"
 if [ "$ENABLE_TESTS" = "yes" ]; then
 echo "  make test         - Run tests"
 fi
-if [ "$ENABLE_COVERAGE" = "yes" ]; then
-echo "  make coverage     - Run tests and print coverage summary"
-fi
+echo "  make coverage     - obj/coverage (debug+gcov): tester + demo_tidy_surface, merged report"
 if [ "$ENABLE_DEMO" = "yes" ]; then
 echo "  make demo         - Run demo program"
 fi
