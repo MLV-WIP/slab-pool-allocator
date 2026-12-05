@@ -523,7 +523,7 @@ TEST(PoolTest, ControlBlockTracksLiveAllocsAndHandle)
 
 TEST(PoolTest, ControlBlockSurvivesPoolWhenHandleRemains)
 {
-    PoolControlBlock* block = nullptr;
+    PoolControlBlock const* block = nullptr;
     {
         PoolHandle h;
         {
@@ -544,7 +544,7 @@ TEST(PoolTest, ControlBlockSurvivesPoolWhenHandleRemains)
 // Heap PoolHandle::create + retire when handles and live allocs are both zero.
 TEST(PoolTest, PoolHandleCreateRetiresWhenEmptyHandleDropped)
 {
-    PoolControlBlock* block = nullptr;
+    PoolControlBlock const* block = nullptr;
     {
         PoolHandle h = PoolHandle::create();
         ASSERT_TRUE(static_cast<bool>(h));
@@ -565,7 +565,7 @@ TEST(PoolTest, PoolHandleRetiresOnLastFreeAfterHandlesDropped)
     PoolHandle h = PoolHandle::create();
     Pool* pool = h.get();
     ASSERT_NE(pool, nullptr);
-    PoolControlBlock* block = h.control();
+    PoolControlBlock const* block = h.control();
 
     auto* p = pool->allocate(64);
     EXPECT_EQ(block->live_allocation_count(), 1u);
@@ -585,7 +585,7 @@ TEST(PoolTest, PoolHandleRetiresOnLastFreeAfterHandlesDropped)
 TEST(PoolTest, PoolHandleKeepsEmptyPoolAliveUntilLastHandleDropped)
 {
     PoolHandle h1 = PoolHandle::create();
-    PoolControlBlock* block = h1.control();
+    PoolControlBlock const* block = h1.control();
     PoolHandle h2 = h1;
     EXPECT_EQ(block->handle_ref_count(), 2u);
 
@@ -685,7 +685,7 @@ TEST(PoolTest, StatsTracksAllocFreeAndLiveHwm)
     EXPECT_EQ(empty.free_ok, 0u);
     EXPECT_EQ(empty.free_fail, 0u);
     EXPECT_EQ(empty.live_hwm, 0u);
-    EXPECT_GE(empty.retained_mapped_bytes, 0u);
+    // retained_mapped_bytes is unsigned; do not EXPECT_GE(..., 0u) (always true).
     EXPECT_GE(empty.retained_hwm, empty.retained_mapped_bytes);
 
     auto* a = pool.allocate(16);

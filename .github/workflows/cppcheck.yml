@@ -12,9 +12,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install cppcheck
+        with:
+          submodules: true
+      # Pin to 2.13.x to match the locked local triage baseline. ubuntu-26.04
+      # apt ships 2.19.0, which reports additional style ids not in the 2.13 set.
+      - name: Install cppcheck 2.13.0
         run: |
+          set -euo pipefail
+          deb=cppcheck_2.13.0-2ubuntu3_amd64.deb
+          curl -fsSL -o "$deb" \
+            "http://archive.ubuntu.com/ubuntu/pool/universe/c/cppcheck/${deb}"
           sudo apt-get update
-          sudo apt-get install -y cppcheck
+          sudo apt-get install -y "./${deb}"
+          cppcheck --version
       - name: Analyze
         run: make cppcheck

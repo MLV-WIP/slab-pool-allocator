@@ -243,8 +243,13 @@ CPPCHECK ?= cppcheck
 CPPCHECK_ENABLE ?= warning,style,performance,portability
 # Explicit header globs: cppcheck does not always recurse into *.hpp via dirs alone.
 CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
+# -I roots match compile INCLUDES (-I. -Ispallocator -Imlvlib) so cppcheck
+# resolves project/mlvlib headers the same way the build does.
+# --library=googletest teaches TEST()/ASSERT_* macros (avoids syntaxError on CI).
 CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
-	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) -i build \
+	--library=googletest \
+	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) \
+	-I. -I$(INCLUDEDIR) -I$(MLVLIB_ROOT) -i build -i $(MLVLIB_ROOT) \
 	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
 
 # Phony targets
@@ -391,6 +396,7 @@ cppcheck:
 		echo "cppcheck not found (install cppcheck, or set CPPCHECK=...)."; \
 		exit 1; \
 	}
+	$(Q)$(CPPCHECK) --version
 	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
 
 # Install (header-only library)

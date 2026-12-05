@@ -1,6 +1,6 @@
 # cppcheck suppressions for intentional / false-positive findings.
 # Wired via Makefile CPPCHECK_ARGS --suppressions-list= (no inline // cppcheck-suppress).
-# See docs triage: cppcheck-findings-triage.md (rows #11-#18, #19g).
+# Rationale lives in the comments below (repo has no triage markdown doc).
 # Format: errorId:filename[:line]
 # Note: a lone "#" line is rejected (treated as a suppression with no id).
 
@@ -32,3 +32,19 @@ constVariablePointer:spallocator/pool.hpp
 # #19g useStlAlgorithm — drain loop only (seed fill already uses std::generate).
 # Side-effect free + fail.record + break; std::any_of would complicate.
 useStlAlgorithm:test/tester.cpp
+
+# Third-party submodule: analyze via -I for resolution, but do not fail spa CI on
+# mlvlib lock_traits inheritance style (duplInheritedMember, etc.).
+*:mlvlib/*
+
+# With -I, cppcheck sometimes marks slots_per_block_ unused despite real uses
+# across allocate/deallocate paths (incomplete template instantiation).
+unusedStructMember:spallocator/impl/slab.hpp
+
+# Allocator converting ctor PoolAllocator<U>→PoolAllocator<T> must stay
+# non-explicit (Allocator Completeness Requirements / container rebind).
+noExplicitConstructor:spallocator/spallocator.hpp
+
+# FP: restoreAllocHeaderOnFailure writes header bytes via reinterpret_cast;
+# cppcheck still wants const std::byte* on user_ptr.
+constParameterPointer:spallocator/impl/alloc_header.hpp
