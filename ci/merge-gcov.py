@@ -43,21 +43,31 @@ def resolve_gcov_stem(objdir: Path, stem: str) -> str:
 def resolve_gcov_tool(is_clang: bool) -> list[str]:
     """Pick llvm-cov gcov when available; otherwise plain gcov.
 
-    Prefer llvm-cov for Clang .gcda (clang-builder ships unversioned llvm-cov
-    on PATH via llvm-22). Fall back to versioned llvm-cov-* or host gcov so
-    local/non-image runs still produce a report.
+    Prefer unversioned llvm-cov (clang-builder exposes it on PATH). Else pick
+    the highest llvm-cov-N found on PATH (18…N) so newer toolchains are not
+    missed. Fall back to host gcov for non-Clang / missing-llvm environments.
     """
     if is_clang:
-        for name in (
-            "llvm-cov",
-            "llvm-cov-22",
-            "llvm-cov-21",
-            "llvm-cov-20",
-            "llvm-cov-19",
-            "llvm-cov-18",
-        ):
-            if shutil.which(name):
-                return [name, "gcov"]
+        if shutil.which("llvm-cov"):
+            return ["llvm-cov", "gcov"]
+        versioned: list[tuple[int, str]] = []
+        for directory in os.environ.get("PATH", "").split(os.pathsep):
+            if not directory:
+                continue
+            try:
+                entries = os.listdir(directory)
+            except OSError:
+                continue
+            for entry in entries:
+                m = re.fullmatch(r"llvm-cov-(\d+)", entry)
+                if not m:
+                    continue
+                path = os.path.join(directory, entry)
+                if os.path.isfile(path) and os.access(path, os.X_OK):
+                    versioned.append((int(m.group(1)), entry))
+        if versioned:
+            versioned.sort(reverse=True)
+            return [versioned[0][1], "gcov"]
     if shutil.which("gcov"):
         return ["gcov"]
     raise SystemExit("neither llvm-cov nor gcov found on PATH")
