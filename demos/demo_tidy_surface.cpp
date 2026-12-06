@@ -124,7 +124,8 @@ namespace
         {
             auto s = make_pool_shared<Widget>(pool, 11);
             require(s && s.use_count() == 1, "shared Widget");
-            auto copy = s;
+            // Intentional copy: exercise shared_ptr refcount via pool deleters.
+            auto copy = s; // NOLINT(performance-unnecessary-copy-initialization)
             require(s.use_count() == 2, "shared use_count");
             require(copy->value == 11, "shared value");
         }
@@ -250,6 +251,7 @@ namespace
 
         // Fill + free one size class so trim has empty slabs to reclaim.
         std::vector<std::byte*> batch;
+        batch.reserve(64);
         for (int i = 0; i < 64; ++i)
         {
             batch.push_back(pool.allocate(64));
@@ -334,7 +336,8 @@ namespace
         catch (const std::invalid_argument& ex)
         {
             saw_oversize = true;
-            require(std::string_view(ex.what()).find("alignment") !=
+            // find()!=npos keeps C++20 Validation cells; string_view::contains is C++23+.
+            require(std::string_view(ex.what()).find("alignment") != // NOLINT(readability-container-contains)
                         std::string_view::npos,
                     "oversize align message");
         }
@@ -348,7 +351,7 @@ namespace
         catch (const std::invalid_argument& ex)
         {
             saw_bad = true;
-            require(std::string_view(ex.what()).find("alignment") !=
+            require(std::string_view(ex.what()).find("alignment") != // NOLINT(readability-container-contains)
                         std::string_view::npos,
                     "bad align message");
         }

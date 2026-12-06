@@ -136,11 +136,11 @@ namespace spallocator
         // shards at 0 mapped Blocks.
         inline std::size_t defaultShardCount() noexcept
         {
-            static constexpr std::size_t kConfigured =
+            static constexpr auto kConfigured =
                 static_cast<std::size_t>(SPALLOCATOR_SLAB_SHARDS);
-            static constexpr std::size_t kMinAuto =
+            static constexpr auto kMinAuto =
                 static_cast<std::size_t>(SPALLOCATOR_MIN_AUTO_SLAB_SHARDS);
-            static constexpr std::size_t kMaxShards =
+            static constexpr auto kMaxShards =
                 static_cast<std::size_t>(SPALLOCATOR_MAX_SLAB_SHARDS);
 
             if constexpr (kConfigured != 0)
@@ -164,7 +164,7 @@ namespace spallocator
 
         inline std::size_t normalizeShardCount(std::size_t requested) noexcept
         {
-            static constexpr std::size_t kMaxShards =
+            static constexpr auto kMaxShards =
                 static_cast<std::size_t>(SPALLOCATOR_MAX_SLAB_SHARDS);
             if (requested == 0)
             {
@@ -654,7 +654,7 @@ namespace spallocator
                 if (shard.lock.try_lock()) [[likely]]
                 {
                     {
-                        std::lock_guard<Lock> guard(shard.lock, std::adopt_lock);
+                        std::scoped_lock guard(std::adopt_lock, shard.lock);
                         if (AllocateItemResult res = tryAllocateInShardLocked(shard, pref);
                             res.ptr != nullptr) [[likely]]
                         {
@@ -801,10 +801,7 @@ namespace spallocator
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::size_t Slab<Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
     {
-        if (keep_min < 1)
-        {
-            keep_min = 1;
-        }
+        keep_min = std::max(keep_min, std::size_t{1});
 
         // Declared before shard locks so backing buffers are freed outside all locks.
         std::vector<std::byte*> to_free;
@@ -977,7 +974,7 @@ namespace spallocator
     // ---------------------------------------------------------------------------
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<Alignment, Lock>::Shard*
+    inline Slab<Alignment, Lock>::Shard*
     Slab<Alignment, Lock>::tryGetShard(std::size_t shard_id) noexcept
     {
         if constexpr (!kCanShard)
@@ -1000,7 +997,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline const typename Slab<Alignment, Lock>::Shard*
+    inline const Slab<Alignment, Lock>::Shard*
     Slab<Alignment, Lock>::tryGetShard(std::size_t shard_id) const noexcept
     {
         if constexpr (!kCanShard)
@@ -1023,7 +1020,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<Alignment, Lock>::Shard&
+    inline Slab<Alignment, Lock>::Shard&
     Slab<Alignment, Lock>::getOrCreateShard(std::size_t shard_id)
     {
         if constexpr (!kCanShard)
@@ -1041,7 +1038,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    typename Slab<Alignment, Lock>::Shard*
+    Slab<Alignment, Lock>::Shard*
     Slab<Alignment, Lock>::initSecondaryShards()
     {
         if constexpr (kCanShard)
@@ -1063,7 +1060,7 @@ namespace spallocator
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
-    inline typename Slab<Alignment, Lock>::Shard*
+    inline Slab<Alignment, Lock>::Shard*
     Slab<Alignment, Lock>::ensureSecondaryShards()
     {
         if constexpr (kCanShard)
@@ -1234,7 +1231,7 @@ namespace spallocator
                 {
                     pref_ref = (pref_ref & ~mask) | cand_id;
                     {
-                        std::lock_guard<Lock> guard(cand.lock, std::adopt_lock);
+                        std::scoped_lock guard(std::adopt_lock, cand.lock);
                         if (AllocateItemResult res = tryAllocateInShardLocked(cand, cand_id);
                             res.ptr != nullptr)
                         {
@@ -1726,7 +1723,7 @@ namespace spallocator
             detail::throwInvalidArgument(
                 "Invalid item pointer; address is before block start");
         }
-        const std::size_t byte_offset = static_cast<std::size_t>(offset);
+        const auto byte_offset = static_cast<std::size_t>(offset);
         const std::size_t item_index = byte_offset / elem_size_;
         if (item_index >= slots_per_block_ || item != blk.slotAddress(item_index)) [[unlikely]]
         {

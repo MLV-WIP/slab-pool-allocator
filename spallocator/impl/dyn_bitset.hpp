@@ -52,15 +52,15 @@ namespace spallocator
         static constexpr std::size_t kWordBits = 64;
 
     public: // bit operations & search
-        bool test(std::size_t bit) const noexcept;
+        [[nodiscard]] bool test(std::size_t bit) const noexcept;
         void set(std::size_t bit) noexcept;
         void reset(std::size_t bit) noexcept;
 
         // Next set bit at or after `start`. Returns size() if none.
-        std::size_t find_next_set(std::size_t start) const noexcept;
+        [[nodiscard]] std::size_t find_next_set(std::size_t start) const noexcept;
 
         // Highest set bit strictly below `before`. Returns size() if none.
-        std::size_t find_prev_set(std::size_t before) const noexcept;
+        [[nodiscard]] std::size_t find_prev_set(std::size_t before) const noexcept;
 
     public: // capacity & growth
         // Reserve word storage for at least `num_bits` bits without changing size().
@@ -77,9 +77,9 @@ namespace spallocator
         void shrink_to_fit();
 
     public: // queries
-        std::size_t size() const noexcept { return size_; }
+        [[nodiscard]] std::size_t size() const noexcept { return size_; }
         // Heap buffer footprint of the word array (capacity, not size).
-        std::size_t bytes() const noexcept { return words_.capacity() * sizeof(std::uint64_t); }
+        [[nodiscard]] std::size_t bytes() const noexcept { return words_.capacity() * sizeof(std::uint64_t); }
 
         // --- Internal implementation ---
 
@@ -164,7 +164,7 @@ namespace spallocator
             {
                 const std::size_t bit =
                     (kWordBits - 1) - static_cast<std::size_t>(std::countl_zero(active));
-                return word * kWordBits + bit;
+                return (word * kWordBits) + bit;
             }
             if (word == 0)
             {
