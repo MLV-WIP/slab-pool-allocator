@@ -301,10 +301,7 @@ namespace spallocator
     inline std::size_t SlotFreemap<N>::find_next_clear(std::size_t start,
                                                       std::size_t bit_count) const noexcept
     {
-        if (bit_count > N)
-        {
-            bit_count = N;
-        }
+        bit_count = std::min(bit_count, N);
         if (start >= bit_count)
         {
             return bit_count;
@@ -354,7 +351,6 @@ namespace spallocator
                                                  std::uint16_t slots_per_block) noexcept
         : buffer_(buffer),
           generation_(generation),
-          live_count_(0),
           slots_per_block_(slots_per_block),
           elem_size_(static_cast<std::uint32_t>(elem_size))
     {
@@ -441,7 +437,7 @@ namespace spallocator
     inline std::byte*
     Block<Alignment>::slotAddress(std::size_t slot_index) const noexcept
     {
-        return buffer_ + slot_index * elem_size_;
+        return buffer_ + (slot_index * elem_size_);
     }
 
     template<std::size_t Alignment>
@@ -547,7 +543,7 @@ namespace spallocator
                     value |= (1U << (i - start));
                 }
             }
-            if (chunk < (N + 31) / 32 - 1)
+            if (chunk < ((N + 31) / 32) - 1)
             {
                 out += " ";
             }

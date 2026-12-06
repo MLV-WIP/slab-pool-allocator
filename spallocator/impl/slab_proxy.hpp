@@ -149,7 +149,12 @@ namespace spallocator
         }
         debug_println("Allocated {} bytes via SlabProxy (align={}), ptr={}",
                       elem_size, proxy_align, static_cast<void*>(item));
-        return AllocateItemResult{item, kInvalidBlockIndex, 0, 0};
+        return AllocateItemResult{
+            .ptr = item,
+            .block_index = kInvalidBlockIndex,
+            .slot_index = 0,
+            .block_generation = 0,
+        };
     }
 
 

@@ -654,7 +654,7 @@ namespace spallocator
                 if (shard.lock.try_lock()) [[likely]]
                 {
                     {
-                        std::lock_guard<Lock> guard(shard.lock, std::adopt_lock);
+                        std::scoped_lock guard(std::adopt_lock, shard.lock);
                         if (AllocateItemResult res = tryAllocateInShardLocked(shard, pref);
                             res.ptr != nullptr) [[likely]]
                         {
@@ -801,10 +801,7 @@ namespace spallocator
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>
     inline std::size_t Slab<Alignment, Lock>::reclaimEmptyBlocks(std::size_t keep_min)
     {
-        if (keep_min < 1)
-        {
-            keep_min = 1;
-        }
+        keep_min = std::max(keep_min, std::size_t{1});
 
         // Declared before shard locks so backing buffers are freed outside all locks.
         std::vector<std::byte*> to_free;
@@ -1234,7 +1231,7 @@ namespace spallocator
                 {
                     pref_ref = (pref_ref & ~mask) | cand_id;
                     {
-                        std::lock_guard<Lock> guard(cand.lock, std::adopt_lock);
+                        std::scoped_lock guard(std::adopt_lock, cand.lock);
                         if (AllocateItemResult res = tryAllocateInShardLocked(cand, cand_id);
                             res.ptr != nullptr)
                         {

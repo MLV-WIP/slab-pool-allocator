@@ -201,10 +201,11 @@ namespace spallocator
                 const DecodedAllocHeader& hdr) noexcept
             {
                 return SavedAllocHeader{
-                    (static_cast<std::uint64_t>(hdr.block_index) << 32) |
+                    .packed_hints =
+                        (static_cast<std::uint64_t>(hdr.block_index) << 32) |
                         (static_cast<std::uint64_t>(hdr.slot_index) << 16) |
                         static_cast<std::uint64_t>(hdr.block_generation),
-                    hdr.poison_state,
+                    .poison_state = hdr.poison_state,
                 };
             }
         };

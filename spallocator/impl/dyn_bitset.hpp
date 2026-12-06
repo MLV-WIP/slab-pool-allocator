@@ -164,7 +164,7 @@ namespace spallocator
             {
                 const std::size_t bit =
                     (kWordBits - 1) - static_cast<std::size_t>(std::countl_zero(active));
-                return word * kWordBits + bit;
+                return (word * kWordBits) + bit;
             }
             if (word == 0)
             {
