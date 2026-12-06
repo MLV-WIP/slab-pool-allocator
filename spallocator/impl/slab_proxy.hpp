@@ -137,7 +137,7 @@ namespace spallocator
         }
 
         const std::size_t proxy_align = proxyAlignmentFor(alignment);
-        std::byte* item = new(std::align_val_t{proxy_align}) std::byte[elem_size];
+        auto* item = new (std::align_val_t{proxy_align}) std::byte[elem_size];
         {
             typename lock_traits::guard_type guard(live_lock_);
             ++live_allocs_;

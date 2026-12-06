@@ -221,7 +221,7 @@ namespace spallocator
                                 alignof(ElementType) : alignof(std::size_t);
 
         std::byte* mem = pool->allocate(array_size, alignment);
-        ElementType* array_ptr = reinterpret_cast<ElementType*>(mem);
+        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
 
         std::size_t constructed = 0;
         try
@@ -425,7 +425,7 @@ namespace spallocator
                                 alignof(ElementType) : alignof(std::size_t);
 
         std::byte* mem = pool->allocate(array_size, alignment);
-        ElementType* array_ptr = reinterpret_cast<ElementType*>(mem);
+        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
 
         std::size_t constructed = 0;
         try
@@ -478,7 +478,7 @@ namespace spallocator
                                 alignof(ElementType) : alignof(std::size_t);
 
         std::byte* mem = pool->allocate(array_size, alignment);
-        ElementType* array_ptr = reinterpret_cast<ElementType*>(mem);
+        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
 
         std::size_t constructed = 0;
         try

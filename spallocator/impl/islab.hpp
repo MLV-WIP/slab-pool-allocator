@@ -184,7 +184,7 @@ namespace spallocator
     // AllocateItemResult
     // ---------------------------------------------------------------------------
 
-    inline constexpr bool AllocateItemResult::hasRoutingHint() const noexcept
+    constexpr bool AllocateItemResult::hasRoutingHint() const noexcept
     {
         return block_index != kInvalidBlockIndex && block_generation != 0;
     }

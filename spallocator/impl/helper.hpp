@@ -112,7 +112,8 @@
 #ifndef SPALLOCATOR_COLD_NOINLINE
 #  if defined(__GNUC__) || defined(__clang__)
 #    define SPALLOCATOR_COLD_NOINLINE [[gnu::cold, gnu::noinline]]
-#  elif defined(_MSC_VER)
+// #elifdef is C++23; keep #elif defined for C++20 Validation cells.
+#  elif defined(_MSC_VER) // NOLINT(readability-use-concise-preprocessor-directives)
 #    define SPALLOCATOR_COLD_NOINLINE __declspec(noinline)
 #  else
 #    define SPALLOCATOR_COLD_NOINLINE
@@ -122,7 +123,7 @@
 #ifndef SPALLOCATOR_NOINLINE
 #  if defined(__GNUC__) || defined(__clang__)
 #    define SPALLOCATOR_NOINLINE [[gnu::noinline]]
-#  elif defined(_MSC_VER)
+#  elif defined(_MSC_VER) // NOLINT(readability-use-concise-preprocessor-directives)
 #    define SPALLOCATOR_NOINLINE __declspec(noinline)
 #  else
 #    define SPALLOCATOR_NOINLINE
@@ -132,7 +133,7 @@
 #ifndef SPALLOCATOR_ALWAYS_INLINE
 #  if defined(__GNUC__) || defined(__clang__)
 #    define SPALLOCATOR_ALWAYS_INLINE [[gnu::always_inline]] inline
-#  elif defined(_MSC_VER)
+#  elif defined(_MSC_VER) // NOLINT(readability-use-concise-preprocessor-directives)
 #    define SPALLOCATOR_ALWAYS_INLINE __forceinline
 #  else
 #    define SPALLOCATOR_ALWAYS_INLINE inline

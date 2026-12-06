@@ -41,14 +41,15 @@
 #include "impl/islab.hpp"
 #include "mlvlib/lock_traits.hpp"
 
-#if defined(__SANITIZE_ADDRESS__)
+#ifdef __SANITIZE_ADDRESS__
 #  define SPALLOCATOR_HAS_ASAN 1
-#elif defined(__has_feature)
+// #elifdef is C++23; keep #elif defined for C++20 Validation cells.
+#elif defined(__has_feature) // NOLINT(readability-use-concise-preprocessor-directives)
 #  if __has_feature(address_sanitizer)
 #    define SPALLOCATOR_HAS_ASAN 1
 #  endif
 #endif
-#if defined(SPALLOCATOR_HAS_ASAN)
+#ifdef SPALLOCATOR_HAS_ASAN
 #  include <sanitizer/asan_interface.h>
 #endif
 
@@ -124,7 +125,7 @@ namespace spallocator
         // In non-ASan builds every helper is a no-op and AsanHeaderState is an
         // empty type (0 bytes with MLVLIB_NO_UNIQUE_ADDRESS), keeping all
         // header/pool signatures and hot paths free of #ifdef conditionals.
-#if defined(SPALLOCATOR_HAS_ASAN)
+#ifdef SPALLOCATOR_HAS_ASAN
         SPALLOCATOR_ALWAYS_INLINE void asanUnpoison(const void* addr, std::size_t bytes) noexcept
         {
             ASAN_UNPOISON_MEMORY_REGION(addr, bytes);
@@ -154,18 +155,25 @@ namespace spallocator
             }
         };
 #else
-        SPALLOCATOR_ALWAYS_INLINE void asanUnpoison(const void*, std::size_t) noexcept {}
-        SPALLOCATOR_ALWAYS_INLINE void asanPoison(const void*, std::size_t) noexcept {}
+        SPALLOCATOR_ALWAYS_INLINE void asanUnpoison(const void* /*addr*/,
+                                                    std::size_t /*bytes*/) noexcept
+        {
+        }
+        SPALLOCATOR_ALWAYS_INLINE void asanPoison(const void* /*addr*/,
+                                                  std::size_t /*bytes*/) noexcept
+        {
+        }
 
         struct AsanHeaderState
         {
-            SPALLOCATOR_ALWAYS_INLINE static AsanHeaderState probe(const void*) noexcept
+            SPALLOCATOR_ALWAYS_INLINE static AsanHeaderState probe(
+                const void* /*addr*/) noexcept
             {
                 return {};
             }
 
             SPALLOCATOR_ALWAYS_INLINE void repoisonIfNeeded(
-                const void*, std::size_t) const noexcept
+                const void* /*addr*/, std::size_t /*bytes*/) const noexcept
             {
             }
         };
@@ -330,7 +338,7 @@ namespace spallocator
 
             if (is_compact8)
             {
-                const std::uint16_t class_index =
+                const auto class_index =
                     static_cast<std::uint16_t>(header_tag & 0x0Fu);
                 const std::uint8_t magic = *reinterpret_cast<std::uint8_t*>(user_ptr - 6);
                 std::byte* const original_ptr = user_ptr - kHeaderPeek;
@@ -352,7 +360,7 @@ namespace spallocator
                     *reinterpret_cast<std::uint32_t*>(user_ptr - 4);
                 const std::uint32_t block_index =
                     compact_packed >> kCompactHeader8SlotBits;
-                const std::uint16_t slot_index = static_cast<std::uint16_t>(
+                const auto slot_index = static_cast<std::uint16_t>(
                     compact_packed & kCompactHeader8SlotMask);
 
                 *reinterpret_cast<std::uint8_t*>(user_ptr - 6) = 0;

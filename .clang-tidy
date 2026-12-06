@@ -5,9 +5,9 @@
 # Headers: report diagnostics only under spallocator/. Main-file findings still
 # appear (clang-tidy always shows the TU). mlvlib, gtest, and system headers are
 # excluded from header diagnostics.
-# Checks: starter set + Package A widen (measured; see plan Phase F).
+# Checks: starter + Package A + Package B (prospective; see plan Phase F).
 # Still excluded: full modernize-*/readability-* floodgates (trailing-return,
-# magic-numbers, identifier-length, …).
+# magic-numbers, identifier-length, nodiscard blast, …).
 Checks: >
   -*,
   clang-diagnostic-*,
@@ -20,10 +20,16 @@ Checks: >
   modernize-use-default-member-init,
   modernize-use-scoped-lock,
   modernize-use-designated-initializers,
+  modernize-use-auto,
   readability-misleading-indentation,
   readability-container-contains,
   readability-use-std-min-max,
   readability-math-missing-parentheses,
+  readability-named-parameter,
+  readability-redundant-typename,
+  readability-redundant-inline-specifier,
+  readability-avoid-nested-conditional-operator,
+  readability-use-concise-preprocessor-directives,
   performance-*
 # exception-escape: tests call println / gtest in main and noexcept PMR
 # overrides; not actionable for spa headers in phase 1.

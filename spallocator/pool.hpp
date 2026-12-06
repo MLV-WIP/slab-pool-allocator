@@ -169,7 +169,7 @@ namespace spallocator
         // Single-binary lock-policy selection (e.g. Pool(std::in_place_type<std::mutex>)).
         // Leaves Pool non-templated while instantiating all Slabs with Lock.
         template<mlvlib::BasicLockable Lock>
-        explicit Pool(std::in_place_type_t<Lock>);
+        explicit Pool(std::in_place_type_t<Lock> /*tag*/);
 
         ~Pool();
 
@@ -365,10 +365,19 @@ namespace spallocator
         // Ladders 16/32/64 share the same 16-rung geometric progression scaled by
         // base = alignment_class (shift in {4, 5, 6}), up to 256 * base.
         // Class 128 uses shift 7 with a 15-rung max (24576 = 8×kLadder16[14]).
-        const unsigned shift =
-            (alignment_class <= kSlabNativeAlignment) ? 4u :
-            (alignment_class == 32) ? 5u :
-            (alignment_class == 64) ? 6u : 7u;
+        unsigned shift = 7u;
+        if (alignment_class <= kSlabNativeAlignment)
+        {
+            shift = 4u;
+        }
+        else if (alignment_class == 32)
+        {
+            shift = 5u;
+        }
+        else if (alignment_class == 64)
+        {
+            shift = 6u;
+        }
         const std::size_t max_size =
             (alignment_class == 128)
                 ? kLadder128[kLadder128Count - 1]
@@ -470,7 +479,7 @@ namespace spallocator
                  std::size_t N,
                  std::size_t... Is>
         inline void initSlabLadderImpl(std::array<std::unique_ptr<ISlab>, N>& slabs,
-                                       std::index_sequence<Is...>)
+                                       std::index_sequence<Is...> /*seq*/)
         {
             ((slabs[Is] = makePoolSlab<Alignment, Lock>(Ladder[Is])), ...);
         }
@@ -497,7 +506,7 @@ namespace spallocator
     }
 
     template<mlvlib::BasicLockable Lock>
-    inline Pool::Pool(std::in_place_type_t<Lock>)
+    inline Pool::Pool(std::in_place_type_t<Lock> /*tag*/)
         : control_(PoolControlBlock::create(this))
     {
         initSlabs<Lock>();
@@ -627,11 +636,19 @@ namespace spallocator
                 : static_cast<std::size_t>(hdr.header_size);
         // Class 128 has 15 rungs; 16/32/64 have 16. Bound by the live ladder
         // so a forged class_index=15 + header_size=128 cannot OOB slabs128.
-        const std::size_t ladder_count =
-            (alignment_class == 128) ? kLadder128Count :
-            (alignment_class == 64)  ? kLadder64Count :
-            (alignment_class == 32)  ? kLadder32Count :
-                                      kLadder16Count;
+        std::size_t ladder_count = kLadder16Count;
+        if (alignment_class == 128)
+        {
+            ladder_count = kLadder128Count;
+        }
+        else if (alignment_class == 64)
+        {
+            ladder_count = kLadder64Count;
+        }
+        else if (alignment_class == 32)
+        {
+            ladder_count = kLadder32Count;
+        }
         ISlab* slab = nullptr;
         if (hdr.class_index < ladder_count) [[likely]]
         {
@@ -753,7 +770,7 @@ namespace spallocator
         std::uint64_t total = 0;
         while (mask != 0)
         {
-            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const auto bit = static_cast<std::size_t>(std::countr_zero(mask));
             if (const ISlab* slab = slabByBit(bit))
             {
                 total += slab->liveAllocationCount();
