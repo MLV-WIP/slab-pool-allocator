@@ -1247,8 +1247,11 @@ namespace spallocator
 
             // All probed shards were busy; block on start_shard to avoid hint churn
             // when all shards are saturated simultaneously.
+            // Prefer getOrCreateShard over `sec[...]`: when mask/probes==0, sec is
+            // nullptr, but start_shard is pref&mask so only primary is reachable;
+            // getOrCreateShard keeps that invariant without a null index path.
             {
-                Shard& fallback = (start_shard == 0) ? primary_shard_ : sec[start_shard - 1];
+                Shard& fallback = getOrCreateShard(start_shard);
                 typename lock_traits::guard_type guard(fallback.lock);
                 if (AllocateItemResult res = tryAllocateInShardLocked(fallback, start_shard);
                     res.ptr != nullptr)

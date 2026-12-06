@@ -1,0 +1,57 @@
+# Line coverage gate (sibling of Validation / Clang Tidy — not a matrix cell).
+# BUILD_TYPE=coverage → obj/coverage; summary lands in the job Summary + artifact.
+name: Coverage
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    # Container default is often dash; steps use bashisms (pipefail).
+    defaults:
+      run:
+        shell: bash
+    container:
+      image: ghcr.io/mlv-wip/clang-builder:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Configure (coverage build type)
+        run: |
+          set -euo pipefail
+          ./configure --enable-tests --enable-demo --build-type=coverage \
+            --with-cxxstd=auto
+      - name: Coverage report
+        run: |
+          set -euo pipefail
+          make coverage
+          test -f obj/coverage/coverage-summary.md
+          test -f obj/coverage/coverage-summary.txt
+      - name: Publish job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f obj/coverage/coverage-summary.md ]; then
+            cat obj/coverage/coverage-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Coverage" >> "$GITHUB_STEP_SUMMARY"
+            echo "No coverage-summary.md produced (build/report failed earlier)." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload coverage summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-summary
+          path: |
+            obj/coverage/coverage-summary.md
+            obj/coverage/coverage-summary.txt
+          if-no-files-found: warn
+          retention-days: 30

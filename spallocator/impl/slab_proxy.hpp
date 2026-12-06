@@ -170,7 +170,12 @@ namespace spallocator
         ::operator delete[](item, std::align_val_t{proxy_align});
 
         typename lock_traits::guard_type guard(live_lock_);
-        if (live_allocs_ > 0 && --live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
+        if (live_allocs_ == 0)
+        {
+            return false;
+        }
+        --live_allocs_;
+        if (live_allocs_ == 0 && lifetime_.isHeapOwned()) [[unlikely]]
         {
             return lifetime_.tryPinIfOrphanedHeapPool();
         }

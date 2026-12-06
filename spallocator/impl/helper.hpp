@@ -167,7 +167,7 @@ namespace spallocator
     // Largest ladder slot today is 16384 (alignment class 64); max header is 64.
     static_assert(kMaxAllocationBytes >= 16384u + 64u,
         "kMaxAllocationBytes must cover largest size-class footprint plus header");
-    static_assert(kMaxClassBytes >= 16u * 16384u,
+    static_assert(kMaxClassBytes >= static_cast<std::size_t>(16u) * 16384u,
         "kMaxClassBytes must fit at least one max-ladder Block (16 x 16384)");
     static_assert(kMaxClassBytes >= kMaxAllocationBytes,
         "kMaxClassBytes should be at least kMaxAllocationBytes");

@@ -32,6 +32,21 @@ ifneq ($(filter bench profile,$(MAKECMDGOALS)),)
     ENABLE_COVERAGE := no
 endif
 
+# clang-tidy compile DB: locked knobs — debug, no sanitizers, no coverage.
+# override so a stale config.mk BUILD_TYPE=release/addrsan cannot leak -fsanitize
+# or coverage into compile_commands.json / tidy.
+ifneq ($(filter tidy compile-commands,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := debug
+    override ENABLE_COVERAGE := no
+endif
+
+# Explicit coverage gate: dedicated obj/coverage tree (debug flags + gcov).
+# Keeps obj/release and obj/debug free of coverage instrumentation.
+ifneq ($(filter coverage,$(MAKECMDGOALS)),)
+    override BUILD_TYPE := coverage
+    override ENABLE_COVERAGE := yes
+endif
+
 # Auto-detect Google Test if not specified
 ifndef GTEST_DIR
     ifneq ($(wildcard /opt/homebrew/Cellar/googletest/*),)
@@ -86,6 +101,13 @@ ifeq ($(BUILD_TYPE),debug)
     CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
     LDFLAGS += -g
     OBJDIRNAME := debug
+else ifeq ($(BUILD_TYPE),coverage)
+    # Same codegen knobs as debug (includes DEBUG paths) but a separate
+    # object tree so coverage never contaminates obj/debug or obj/release.
+    CXXFLAGS += -DDEBUG -O0 -g -fno-omit-frame-pointer
+    LDFLAGS += -g
+    OBJDIRNAME := coverage
+    ENABLE_COVERAGE := yes
 else ifeq ($(BUILD_TYPE),release)
     CXXFLAGS += -DNDEBUG -O3
     LDFLAGS += -O3
@@ -163,12 +185,10 @@ else ifeq ($(BUILD_TYPE),threadsan)
     endif
 endif
 
-# Coverage: release promotes auto → yes (matches configure). Other build types
-# need an explicit ENABLE_COVERAGE=yes.
-ifeq ($(BUILD_TYPE),release)
-    ifeq ($(ENABLE_COVERAGE),auto)
-        ENABLE_COVERAGE := yes
-    endif
+# Coverage: off unless ENABLE_COVERAGE=yes (or `make coverage`, which forces it).
+# Release no longer auto-enables coverage — keeps optimized builds fair/fast.
+ifeq ($(ENABLE_COVERAGE),auto)
+    ENABLE_COVERAGE := no
 endif
 ifeq ($(ENABLE_COVERAGE),yes)
     CXXFLAGS += --coverage -fprofile-arcs -ftest-coverage
@@ -215,8 +235,11 @@ TESTER_SRC := $(TESTDIR)/tester.cpp
 TESTER_TARGET := tester
 TESTER_DEPFILE := $(OBJDIR)/$(TESTER_TARGET).d
 
-DEMO_NAMES := demo_spalloc_shared_ptr demo_pool_pmr
+DEMO_NAMES := demo_spalloc_shared_ptr demo_pool_pmr demo_tidy_surface
 DEMO_TARGETS := $(addprefix $(OBJDIR)/,$(DEMO_NAMES))
+# Coverage + clang-tidy entry point (gtest-free feature surface).
+TIDY_SURFACE := demo_tidy_surface
+TIDY_SURFACE_SRC := $(DEMODIR)/$(TIDY_SURFACE).cpp
 
 BENCH_SRC := $(BENCHDIR)/bench_allocators.cpp
 BENCH_TARGET := bench_allocators
@@ -252,8 +275,18 @@ CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
 	-I. -I$(INCLUDEDIR) -I$(MLVLIB_ROOT) -i build -i $(MLVLIB_ROOT) \
 	spallocator/*.hpp spallocator/impl/*.hpp test/ bench/ demos/
 
+# clang-tidy (demo_tidy_surface TU; omit tester/gtest + other demos + bench).
+# Regenerates gitignored compile_commands.json — no bear.
+CLANG_TIDY ?= clang-tidy
+TIDY_ARGS ?=
+COMPDB := compile_commands.json
+COMPDB_DIR := $(abspath .)
+TIDY_SRCS := $(TIDY_SURFACE_SRC)
+TIDY_EXTRA_CXXFLAGS :=
+
 # Phony targets
-.PHONY: all clean test demo bench profile cppcheck install uninstall help check-config
+.PHONY: all clean test demo bench profile cppcheck compile-commands tidy \
+	install uninstall help check-config
 
 all: check-config $(TARGETS)
 	$(Q)if [ -n "$(TARGETS)" ]; then \
@@ -305,35 +338,31 @@ endif
 	$(ECHO) "  RUN     $(TESTER_TARGET)"
 	$(Q)$(OBJDIR)/$(TESTER_TARGET)
 
-# Coverage summary (ENABLE_COVERAGE=yes). Clang → llvm-cov; GCC → gcov.
-# Tool versions come from PATH / update-alternatives — no version probing here.
-# `test` already clears .gcda before the run when coverage is enabled.
-coverage: test
-ifeq ($(ENABLE_COVERAGE),yes)
-	$(ECHO) "  COVERAGE $(OBJDIR)"
-	$(Q)set -e; \
-	is_clang="$(IS_CLANG)"; \
+# Explicit coverage gate: BUILD_TYPE=coverage → obj/coverage (debug + gcov).
+# Runs tester and demo_tidy_surface, then merges per-binary gcov into one
+# spallocator/ summary (ci/merge-gcov.py). Prefer gcovr if installed:
+#   gcovr -r . --filter 'spallocator/' --object-directory=$(OBJDIR)
+coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
+	$(ECHO) "  COVERAGE $(OBJDIR) (tester + $(TIDY_SURFACE))"
+	$(Q)rm -f $(OBJDIR)/*.gcda $(OBJDIR)/*.gcov
+	$(Q)rm -rf $(OBJDIR)/_gcov_merge
+	$(ECHO) "  RUN     $(TESTER_TARGET)"
+	$(Q)$(OBJDIR)/$(TESTER_TARGET)
+	$(ECHO) "  RUN     $(TIDY_SURFACE)"
+	$(Q)$(OBJDIR)/$(TIDY_SURFACE)
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required for coverage merge (ci/merge-gcov.py)"; \
+		exit 1; \
+	}
+	$(Q)is_clang="$(IS_CLANG)"; \
 	if [ "$$is_clang" != "yes" ] && $(CXX) --version 2>/dev/null | grep -qi clang; then \
 		is_clang=yes; \
 	fi; \
-	stem="$(TESTER_TARGET)-$(TESTER_TARGET)"; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then stem="$(TESTER_TARGET)"; fi; \
-	if [ ! -f "$(OBJDIR)/$$stem.gcda" ]; then \
-		echo "No coverage data in $(OBJDIR) — rebuild with ENABLE_COVERAGE=yes"; \
-		exit 1; \
-	fi; \
-	rm -f "$(OBJDIR)"/*.gcov; \
-	cd $(OBJDIR); \
-	if [ "$$is_clang" = "yes" ]; then \
-		llvm-cov gcov -o . "$$stem"; \
-	else \
-		gcov -o . "$$stem"; \
-	fi 2>&1 | awk '/^File '\''(spallocator|test)\//{show=1; print; next} \
-		show && /Lines executed/{print; show=0}' || true; \
-	echo "Coverage notes under $(OBJDIR)/*.gcov"
-else
-	@echo "Coverage disabled (ENABLE_COVERAGE=$(ENABLE_COVERAGE); use --enable-coverage or BUILD_TYPE=release)"
-endif
+	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
+		ROOT="$(abspath .)" IS_CLANG="$$is_clang" FILTER="spallocator/" \
+		OUT_TXT="$(OBJDIR)/coverage-summary.txt" \
+		OUT_MD="$(OBJDIR)/coverage-summary.md" \
+		python3 -u ci/merge-gcov.py
 
 # Run demos
 demo: $(DEMO_TARGETS)
@@ -399,6 +428,30 @@ cppcheck:
 	$(Q)$(CPPCHECK) --version
 	$(Q)$(CPPCHECK) $(CPPCHECK_ARGS)
 
+# Makefile-written compilation database for clang-tidy (demo_tidy_surface).
+# Always regenerates; never commit. BUILD_TYPE=debug, ENABLE_COVERAGE=no forced above.
+# Flags go after -- so the shell splits them like a real compile recipe (avoids
+# double-quoting + shlex.split eating escapes in USER_CXXFLAGS).
+compile-commands:
+	$(ECHO) "  COMPDB  $(COMPDB) ($(BUILD_TYPE), coverage=$(ENABLE_COVERAGE))"
+	$(Q)command -v python3 >/dev/null 2>&1 || { \
+		echo "python3 required to write $(COMPDB)"; \
+		exit 1; \
+	}
+	$(Q)COMPDB="$(COMPDB)" COMPDB_DIR="$(COMPDB_DIR)" TIDY_SRC="$(TIDY_SRCS)" \
+		python3 ci/write-compile-commands.py -- \
+		$(CXX) $(CXXFLAGS) $(TIDY_EXTRA_CXXFLAGS) -c $(TIDY_SRCS)
+
+# clang-tidy over demo_tidy_surface (spa headers via HeaderFilterRegex).
+tidy: compile-commands
+	$(ECHO) "  TIDY    $(CLANG_TIDY) ($(BUILD_TYPE))"
+	$(Q)command -v $(CLANG_TIDY) >/dev/null 2>&1 || { \
+		echo "clang-tidy not found (install clang-tidy, or set CLANG_TIDY=...)."; \
+		exit 1; \
+	}
+	$(Q)$(CLANG_TIDY) --version
+	$(Q)$(CLANG_TIDY) -p "$(COMPDB_DIR)" $(TIDY_ARGS) $(TIDY_SRCS)
+
 # Install (header-only library)
 install:
 	$(ECHO) "  INSTALL headers to $(PREFIX)/include/spallocator"
@@ -429,6 +482,7 @@ clean:
 	$(ECHO) "  CLEAN   $(OBJDIR)"
 	$(Q)rm -f $(OBJDIR)/$(TESTER_TARGET) $(DEMO_TARGETS) $(OBJDIR)/$(BENCH_TARGET)
 	$(Q)rm -f $(OBJDIR)/*.o $(OBJDIR)/*.d $(OBJDIR)/*.gcda $(OBJDIR)/*.gcno $(OBJDIR)/*.gcov
+	$(Q)rm -rf $(OBJDIR)/_gcov_merge
 	$(Q)rm -f $(OBJDIR)/perf.data $(OBJDIR)/perf.data.old
 	$(Q)rm -f $(BASEOBJDIR)/$(TESTER_TARGET) $(addprefix $(BASEOBJDIR)/,$(DEMO_NAMES)) \
 		$(BASEOBJDIR)/$(BENCH_TARGET)
@@ -453,11 +507,13 @@ help:
 	@echo "  make                   - Build all enabled targets"
 	@echo "  make all               - Same as 'make'"
 	@echo "  make test              - Run test suite"
-	@echo "  make coverage          - Run tests and print gcov summary (release default)"
+	@echo "  make coverage          - obj/coverage (debug+gcov): tester + demo_tidy_surface, merge report"
 	@echo "  make demo              - Run demo programs"
 	@echo "  make bench             - Build/run allocator comparison bench (on-demand)"
 	@echo "  make profile           - Build profile binary + perf record/report (on-demand)"
 	@echo "  make cppcheck          - Run cppcheck on headers, tests, bench, demos"
+	@echo "  make compile-commands  - Write gitignored compile_commands.json (debug, no san/coverage)"
+	@echo "  make tidy              - Regenerate compile DB + clang-tidy on demo_tidy_surface"
 	@echo "  make clean             - Remove build artifacts"
 	@echo "  make distclean         - Remove all generated files"
 	@echo ""
@@ -477,6 +533,7 @@ help:
 	@echo ""
 	@echo "Build type selection (without configure):"
 	@echo "  make BUILD_TYPE=debug"
+	@echo "  make BUILD_TYPE=coverage   # debug flags + gcov into obj/coverage (also: make coverage)"
 	@echo "  make BUILD_TYPE=release"
 	@echo "  make BUILD_TYPE=profile    # release + -g -fno-omit-frame-pointer (for perf)"
 	@echo "  make BUILD_TYPE=addrsan    # AddressSanitizer + LSan + UBSan (default), implies debug"
