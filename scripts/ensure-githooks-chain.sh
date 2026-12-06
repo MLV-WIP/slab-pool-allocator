@@ -27,7 +27,42 @@ if [[ ! -d "$githooks" ]]; then
 fi
 
 # Prefer simple so a wrong upstream cannot silently update origin/main.
+# Shared across worktrees is intentional.
 git config --local push.default simple
+
+# Prefer worktree-scoped hooksPath so linked worktrees do not retarget each other.
+enable_worktree_config() {
+  local cur
+  cur="$(git config --local --get extensions.worktreeConfig || true)"
+  if [[ "$cur" != "true" ]]; then
+    git config --local extensions.worktreeConfig true
+  fi
+}
+
+get_configured_hooks_path() {
+  # Worktree scope first (when enabled), then local.
+  git config --worktree --get core.hooksPath 2>/dev/null \
+    || git config --local --get core.hooksPath 2>/dev/null \
+    || true
+}
+
+set_configured_hooks_path() {
+  local value="$1"
+  enable_worktree_config
+  # Drop shared local hooksPath so other worktrees are not stuck on this value.
+  git config --local --unset-all core.hooksPath 2>/dev/null || true
+  git config --worktree core.hooksPath "$value"
+}
+
+abs_path_from_repo() {
+  local p="$1"
+  [[ -n "$p" ]] || { printf '\n'; return 0; }
+  if [[ "$p" == /* ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '%s\n' "$root/$p"
+  fi
+}
 
 # Cursor names wrapper dirs from the absolute repo path. Prefer an existing
 # matching dir under agent-hooks (authoritative); otherwise use unpadded
@@ -58,11 +93,10 @@ resolve_cursor_dir() {
     fi
   done
 
-  # 2) Current hooksPath only if it is under agent-hooks AND owned by this repo.
-  current="$(git config --local --get core.hooksPath || true)"
+  # 2) Current hooksPath only if under agent-hooks AND owned by this repo.
+  current="$(get_configured_hooks_path)"
   if [[ -n "$current" ]]; then
-    abs="$current"
-    [[ "$current" == /* ]] || abs="$root/$current"
+    abs="$(abs_path_from_repo "$current")"
     if [[ "$abs" == "$agent_hooks_root"/* && -d "$abs" ]] && cursor_dir_owned_by_this_repo "$abs"; then
       printf '%s\n' "$abs"
       return 0
@@ -88,23 +122,30 @@ cursor_dir="$(resolve_cursor_dir)"
 
 install_git_hooks_wrappers() {
   mkdir -p "$git_hooks"
-  local hook dest tmp hook_q
+  local hook dest tmp
   for hook in pre-push commit-msg; do
     if [[ ! -x "$githooks/$hook" ]]; then
       continue
     fi
     dest="$git_hooks/$hook"
-    # Write via temp + mv so we never follow a symlink into .githooks and
-    # overwrite the versioned hook (which would create an infinite exec loop).
+    # Write via temp + mv so we never follow a symlink into .githooks.
+    # Resolve the invoking worktree at runtime (no embedded installer path).
     tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")"
-    # Quote the absolute path so odd characters in the checkout path cannot
-    # break or expand inside the generated wrapper.
-    printf -v hook_q '%q' "$githooks/$hook"
-    cat >"$tmp" <<EOF
+    cat >"$tmp" <<'EOF'
 #!/usr/bin/env bash
-# Thin wrapper: keep .githooks reachable if Cursor restores original path to .git/hooks.
+# Thin wrapper: exec this worktree's .githooks hook (common-dir safe).
 set -euo pipefail
-exec ${hook_q} "\$@"
+hook_name="$(basename "$0")"
+wt="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo "ensure-githooks-chain wrapper: cannot resolve worktree root" >&2
+  exit 1
+}
+target="$wt/.githooks/$hook_name"
+if [[ ! -x "$target" ]]; then
+  echo "ensure-githooks-chain wrapper: missing executable $target" >&2
+  exit 1
+fi
+exec "$target" "$@"
 EOF
     chmod +x "$tmp"
     mv -f "$tmp" "$dest"
@@ -150,45 +191,36 @@ heal_cursor_agent_hooks() {
   return 0
 }
 
-cursor_wrapper_usable() {
-  local abs="$1"
-  # Git ignores non-executable hooks; require +x on both dispatcher and pre-push.
-  [[ -x "$abs/.dispatcher" && -x "$abs/pre-push" ]]
-}
-
-hooks_path_needs_githooks_fallback() {
-  local p="${1:-}" abs
-  [[ -z "$p" ]] && return 0
-  [[ "$p" == "$git_hooks" || "$p" == "$git_common/hooks" ]] && return 0
-  abs="$p"
-  [[ "$p" == /* ]] || abs="$root/$p"
-  if [[ "$abs" == "$cursor_dir" || "$abs" == "$agent_hooks_root"/* ]]; then
-    if cursor_wrapper_usable "$abs" && cursor_dir_owned_by_this_repo "$abs"; then
-      return 1
-    fi
-    return 0
-  fi
-  return 1
+is_agent_hooks_path() {
+  local abs
+  abs="$(abs_path_from_repo "${1:-}")"
+  [[ -n "$abs" && "$abs" == "$agent_hooks_root"/* ]]
 }
 
 install_git_hooks_wrappers
 
-current_hooks_path="$(git config --local --get core.hooksPath || true)"
+current_hooks_path="$(get_configured_hooks_path)"
 
 if heal_cursor_agent_hooks; then
-  # Point at the healed Cursor dir when unset, still on .githooks, or when the
-  # current hooksPath is a broken/incomplete/foreign agent-hooks location.
-  if [[ -z "$current_hooks_path" || "$current_hooks_path" == ".githooks" || "$current_hooks_path" == "$githooks" ]] \
-    || hooks_path_needs_githooks_fallback "$current_hooks_path"; then
-    git config --local core.hooksPath "$cursor_dir"
+  # This worktree should use the healed Cursor wrapper (worktree-scoped).
+  set_configured_hooks_path "$cursor_dir"
+else
+  # Heal failed: fall back to .githooks whenever the active path is empty,
+  # the Git hooks dir, .githooks, or any Cursor agent-hooks location — even if
+  # .dispatcher + pre-push already exist (unrepaired / foreign chain).
+  if [[ -z "$current_hooks_path" \
+     || "$current_hooks_path" == ".githooks" \
+     || "$current_hooks_path" == "$githooks" \
+     || "$current_hooks_path" == "$git_hooks" \
+     || "$current_hooks_path" == "$cursor_dir" ]] \
+    || is_agent_hooks_path "$current_hooks_path"; then
+    set_configured_hooks_path .githooks
   fi
-elif hooks_path_needs_githooks_fallback "$current_hooks_path"; then
-  # Relative .githooks resolves per work tree — safe with shared worktree config.
-  git config --local core.hooksPath .githooks
 fi
 
 echo "ensure-githooks-chain: push.default=$(git config --local --get push.default)"
 echo "ensure-githooks-chain: core.hooksPath=$(git config --get core.hooksPath)"
+echo "ensure-githooks-chain: hooksPath scope worktree=$(git config --worktree --get core.hooksPath 2>/dev/null || echo '(none)') local=$(git config --local --get core.hooksPath 2>/dev/null || echo '(none)')"
 if [[ -f "$cursor_dir/.cursor-original-hooks-path" ]]; then
   echo "ensure-githooks-chain: cursor original=$(tr -d '\n' <"$cursor_dir/.cursor-original-hooks-path")"
   echo "ensure-githooks-chain: cursor pre-push=$(readlink -f "$cursor_dir/pre-push" 2>/dev/null || ls -l "$cursor_dir/pre-push")"
