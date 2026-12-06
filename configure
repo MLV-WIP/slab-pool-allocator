@@ -807,7 +807,7 @@ PREFIX := $PREFIX
 # Compiler
 CXX := $DETECTED_CXX
 IS_CLANG := $IS_CLANG
-LLVM_COV := $LLVM_COV
+LLVM_COV ?= $LLVM_COV
 CXXSTD := $CXXSTD
 
 # Build configuration

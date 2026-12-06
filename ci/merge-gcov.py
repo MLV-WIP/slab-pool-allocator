@@ -44,7 +44,7 @@ def resolve_gcov_stem(objdir: Path, stem: str) -> str:
     raise SystemExit(f"no .gcda for stem {stem!r} under {objdir}")
 
 
-def resolve_gcov_tool(is_clang: bool) -> list[str]:
+def resolve_gcov_tool(is_clang: bool, root: Path | None = None) -> list[str]:
     """Pick llvm-cov gcov when available; otherwise plain gcov.
 
     For Clang builds only: prefer LLVM_COV from the environment when set
@@ -53,21 +53,36 @@ def resolve_gcov_tool(is_clang: bool) -> list[str]:
     unversioned llvm-cov on PATH (clang-builder). Else pick the highest
     llvm-cov-N on PATH (18…N). Fall back to host gcov for non-Clang /
     missing-llvm environments. Never consult LLVM_COV when is_clang is false.
+
+    Relative LLVM_COV paths are resolved against ``root`` (the same directory
+    used as cwd for gcov) and returned as absolute paths so launch matches
+    validation even when the Python process cwd differs from ROOT.
     """
+    base = (root if root is not None else Path.cwd()).resolve()
+
+    def _absolute_exe(path: str) -> str:
+        p = Path(path)
+        if not p.is_absolute():
+            p = (base / p).resolve()
+        else:
+            p = p.resolve()
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            raise SystemExit(f"LLVM_COV={path!r} is not an executable file")
+        return str(p)
+
     if is_clang:
         llvm_cov = os.environ.get("LLVM_COV", "").strip()
         if llvm_cov:
             if os.path.isabs(llvm_cov) or os.sep in llvm_cov:
-                if not (os.path.isfile(llvm_cov) and os.access(llvm_cov, os.X_OK)):
-                    raise SystemExit(f"LLVM_COV={llvm_cov!r} is not an executable file")
-                return [llvm_cov, "gcov"]
+                return [_absolute_exe(llvm_cov), "gcov"]
             found = shutil.which(llvm_cov)
             if found is None:
                 raise SystemExit(f"LLVM_COV={llvm_cov!r} not found on PATH")
-            return [found, "gcov"]
+            return [str(Path(found).resolve()), "gcov"]
 
-        if shutil.which("llvm-cov"):
-            return ["llvm-cov", "gcov"]
+        found = shutil.which("llvm-cov")
+        if found is not None:
+            return [str(Path(found).resolve()), "gcov"]
         versioned: list[tuple[int, str]] = []
         for directory in os.environ.get("PATH", "").split(os.pathsep):
             if not directory:
@@ -82,12 +97,13 @@ def resolve_gcov_tool(is_clang: bool) -> list[str]:
                     continue
                 path = os.path.join(directory, entry)
                 if os.path.isfile(path) and os.access(path, os.X_OK):
-                    versioned.append((int(m.group(1)), entry))
+                    versioned.append((int(m.group(1)), path))
         if versioned:
             versioned.sort(reverse=True)
-            return [versioned[0][1], "gcov"]
-    if shutil.which("gcov"):
-        return ["gcov"]
+            return [str(Path(versioned[0][1]).resolve()), "gcov"]
+    found_gcov = shutil.which("gcov")
+    if found_gcov is not None:
+        return [str(Path(found_gcov).resolve()), "gcov"]
     raise SystemExit("neither llvm-cov nor gcov found on PATH")
 
 
@@ -97,7 +113,7 @@ def run_gcov(root: Path, objdir: Path, stem: str, out_dir: Path, is_clang: bool)
 
     # -p preserves path in the .gcov filename so headers from two TUs don't clash
     # when we later move them. Must run with cwd=root so Source: relative paths open.
-    cmd = [*resolve_gcov_tool(is_clang), "-p", "-o", str(objdir), gcov_stem]
+    cmd = [*resolve_gcov_tool(is_clang, root=root), "-p", "-o", str(objdir), gcov_stem]
     subprocess.run(
         cmd,
         cwd=root,
@@ -152,7 +168,8 @@ def normalize_source(source: str, root: Path) -> str:
 
     Absolute paths that merely contain the checkout directory name (e.g.
     …/slab-pool-allocator/test/…) must not pass a substring FILTER of
-    ``spallocator/``.
+    ``spallocator/``. Outside-root paths keep an absolute key so a traversal
+    like ``../spallocator/…`` cannot become a false FILTER hit via lstrip.
     """
     key = source.replace("\\", "/")
     path = Path(key)
@@ -162,10 +179,13 @@ def normalize_source(source: str, root: Path) -> str:
             path = (root_res / path).resolve()
         else:
             path = path.resolve()
+    except OSError:
+        return key
+    try:
         return path.relative_to(root_res).as_posix()
-    except (OSError, ValueError):
-        # Outside root or unresolvable — keep cleaned absolute/relative form.
-        return key.lstrip("./") if not Path(key).is_absolute() else key
+    except ValueError:
+        # Outside root — absolute POSIX form (never strip ``../``).
+        return path.as_posix()
 
 
 def merge_dir(

@@ -355,8 +355,8 @@ coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 		echo "python3 required for coverage merge (ci/merge-gcov.py)"; \
 		exit 1; \
 	}
-	$(Q)is_clang="$(IS_CLANG)"; \
-	if [ "$$is_clang" != "yes" ] && $(CXX) --version 2>/dev/null | grep -qi clang; then \
+	$(Q)is_clang=no; \
+	if $(CXX) --version 2>/dev/null | grep -qi clang; then \
 		is_clang=yes; \
 	fi; \
 	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
