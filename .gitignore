@@ -12,6 +12,11 @@ compile_commands.json
 *.gcda
 *.gcno
 
+# Python bytecode (ci/merge-gcov.py unit imports, local runs)
+__pycache__/
+*.py[cod]
+*$py.class
+
 # Accidental local Node installs (tooling lives in MLV-WIP/release-tooling).
 node_modules/
 
