@@ -101,9 +101,10 @@ def resolve_gcov_tool(is_clang: bool, root: Path | None = None) -> list[str]:
         if versioned:
             versioned.sort(reverse=True)
             return [str(Path(versioned[0][1]).resolve()), "gcov"]
+    # Plain GNU gcov has no "gcov" subcommand (that is llvm-cov only).
     found_gcov = shutil.which("gcov")
     if found_gcov is not None:
-        return [str(Path(found_gcov).resolve()), "gcov"]
+        return [str(Path(found_gcov).resolve())]
     raise SystemExit("neither llvm-cov nor gcov found on PATH")
 
 
