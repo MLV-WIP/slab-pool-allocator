@@ -119,23 +119,23 @@ namespace spallocator
         static constexpr std::size_t kWordBits = 64;
         static constexpr std::size_t kWordCount = (N + kWordBits - 1) / kWordBits;
 
-        constexpr std::size_t size() const noexcept { return N; }
+        [[nodiscard]] constexpr std::size_t size() const noexcept { return N; }
 
-        bool test(std::size_t i) const noexcept;
+        [[nodiscard]] bool test(std::size_t i) const noexcept;
         void set(std::size_t i) noexcept;
         void reset(std::size_t i) noexcept;
         void clear() noexcept;
-        bool none() const noexcept;
-        bool all() const noexcept;
+        [[nodiscard]] bool none() const noexcept;
+        [[nodiscard]] bool all() const noexcept;
 
         // Next clear bit at or after `start`. Returns N if none.
-        std::size_t find_next_clear(std::size_t start) const noexcept;
+        [[nodiscard]] std::size_t find_next_clear(std::size_t start) const noexcept;
 
         // Bounded scan for Block: only bits in [0, bit_count) are live.
         // Returns bit_count if none. bit_count must be <= N.
-        std::size_t find_next_clear(std::size_t start, std::size_t bit_count) const noexcept;
+        [[nodiscard]] std::size_t find_next_clear(std::size_t start, std::size_t bit_count) const noexcept;
 
-        const std::array<std::uint64_t, kWordCount>& words() const noexcept;
+        [[nodiscard]] const std::array<std::uint64_t, kWordCount>& words() const noexcept;
 
     private:
         std::array<std::uint64_t, kWordCount> words_{};
@@ -177,20 +177,20 @@ namespace spallocator
         static void freeRawBuffer(std::byte* ptr) noexcept;
 
     public: // queries
-        bool isLive() const noexcept { return buffer_ != nullptr; }
-        bool isEmpty() const noexcept { return live_count_ == 0; }
-        bool isFull() const noexcept { return live_count_ == slots_per_block_; }
-        bool hasFree() const noexcept;
+        [[nodiscard]] bool isLive() const noexcept { return buffer_ != nullptr; }
+        [[nodiscard]] bool isEmpty() const noexcept { return live_count_ == 0; }
+        [[nodiscard]] bool isFull() const noexcept { return live_count_ == slots_per_block_; }
+        [[nodiscard]] bool hasFree() const noexcept;
 
-        std::byte* buffer() const noexcept { return buffer_; }
-        std::uint16_t generation() const noexcept { return generation_; }
-        std::uint16_t liveCount() const noexcept { return live_count_; }
-        std::size_t elemSize() const noexcept { return elem_size_; }
-        std::size_t slotsPerBlock() const noexcept { return slots_per_block_; }
-        std::size_t blockBytes() const noexcept;
-        const SlotFreemap<kMaxSlots>& freemap() const noexcept { return freemap_; }
+        [[nodiscard]] std::byte* buffer() const noexcept { return buffer_; }
+        [[nodiscard]] std::uint16_t generation() const noexcept { return generation_; }
+        [[nodiscard]] std::uint16_t liveCount() const noexcept { return live_count_; }
+        [[nodiscard]] std::size_t elemSize() const noexcept { return elem_size_; }
+        [[nodiscard]] std::size_t slotsPerBlock() const noexcept { return slots_per_block_; }
+        [[nodiscard]] std::size_t blockBytes() const noexcept;
+        [[nodiscard]] const SlotFreemap<kMaxSlots>& freemap() const noexcept { return freemap_; }
 
-        std::byte* slotAddress(std::size_t slot_index) const noexcept;
+        [[nodiscard]] std::byte* slotAddress(std::size_t slot_index) const noexcept;
         bool containsAddress(const std::byte* ptr) const noexcept;
 
     public: // buffer attach / detach & slot ops
@@ -204,7 +204,7 @@ namespace spallocator
         // Fast path checks slot_start directly; cold word scan is split out.
         // Returns slots_per_block_ if full or not live.
         std::size_t allocateSlot(std::size_t slot_start) noexcept;
-        bool testSlot(std::size_t slot_index) const noexcept;
+        [[nodiscard]] bool testSlot(std::size_t slot_index) const noexcept;
         void deallocateSlot(std::size_t slot_index) noexcept;
 
         // --- Internal implementation ---

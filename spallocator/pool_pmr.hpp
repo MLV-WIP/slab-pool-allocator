@@ -60,13 +60,13 @@ namespace spallocator
         explicit PoolMemoryResource(Pool& pool) noexcept;
         explicit PoolMemoryResource(PoolHandle const& handle) noexcept;
 
-        PoolLifetimeToken const& token() const noexcept { return token_; }
+        [[nodiscard]] PoolLifetimeToken const& token() const noexcept { return token_; }
 
     protected: // methods
         void* do_allocate(std::size_t bytes, std::size_t alignment) override;
         void do_deallocate(void* p, std::size_t bytes,
                            std::size_t alignment) noexcept override;
-        bool do_is_equal(std::pmr::memory_resource const& other) const noexcept override;
+        [[nodiscard]] bool do_is_equal(std::pmr::memory_resource const& other) const noexcept override;
 
     private: // data members
         PoolLifetimeToken token_;

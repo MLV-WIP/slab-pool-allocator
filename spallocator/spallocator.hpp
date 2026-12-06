@@ -362,7 +362,7 @@ namespace spallocator
         template<typename U>
         friend class PoolAllocator;
 
-        PoolLifetimeToken const& token() const noexcept { return token_; }
+        [[nodiscard]] PoolLifetimeToken const& token() const noexcept { return token_; }
 
     private:
         PoolLifetimeToken token_;

@@ -75,15 +75,15 @@ namespace spallocator
         void release_handle_ref() noexcept;
 
     public: // status & queries
-        bool is_alive() const noexcept;
-        bool is_heap_owned() const noexcept;
-        Pool* pool() const noexcept;
+        [[nodiscard]] bool is_alive() const noexcept;
+        [[nodiscard]] bool is_heap_owned() const noexcept;
+        [[nodiscard]] Pool* pool() const noexcept;
 
         // Defined in pool.hpp (delegates to Pool::live_allocation_count when alive).
-        std::uint64_t live_allocation_count() const noexcept;
-        std::uint64_t non_empty_slabs() const noexcept;
-        std::uint64_t handle_ref_count() const noexcept;
-        std::uint64_t block_ref_count() const noexcept;
+        [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
+        [[nodiscard]] std::uint64_t non_empty_slabs() const noexcept;
+        [[nodiscard]] std::uint64_t handle_ref_count() const noexcept;
+        [[nodiscard]] std::uint64_t block_ref_count() const noexcept;
 
         // --- Internal Pool / Slab integration ---
 
@@ -132,11 +132,11 @@ namespace spallocator
 
     public: // accessors
         // nullptr if empty token or pool already marked dead.
-        Pool* get() const noexcept;
-        bool alive() const noexcept;
+        [[nodiscard]] Pool* get() const noexcept;
+        [[nodiscard]] bool alive() const noexcept;
         explicit operator bool() const noexcept;
 
-        PoolControlBlock* control() const noexcept { return block_; }
+        [[nodiscard]] PoolControlBlock* control() const noexcept { return block_; }
 
         // --- Internal implementation ---
 
@@ -172,13 +172,13 @@ namespace spallocator
 
     public: // accessors
         // nullptr if empty handle or pool already marked dead.
-        Pool* get() const noexcept;
+        [[nodiscard]] Pool* get() const noexcept;
         explicit operator bool() const noexcept;
 
         // Deleter/allocator pin (block_refs only; does not bump handle_refs).
-        PoolLifetimeToken lifetime_token() const noexcept;
+        [[nodiscard]] PoolLifetimeToken lifetime_token() const noexcept;
 
-        PoolControlBlock* control() const noexcept { return block_; }
+        [[nodiscard]] PoolControlBlock* control() const noexcept { return block_; }
 
         // --- Internal implementation ---
 

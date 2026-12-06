@@ -63,13 +63,13 @@ namespace spallocator
         std::uint64_t bit{0};
 
         void publishActive() const noexcept;
-        bool isHeapOwned() const noexcept { return heap_owned != nullptr && *heap_owned; }
+        [[nodiscard]] bool isHeapOwned() const noexcept { return heap_owned != nullptr && *heap_owned; }
         void pinHandleRef() const noexcept;
 
         // Called while holding the slab/block lock after a live count hits 0 on a
         // heap-owned Pool. Fences seq_cst against handle_refs and pins handle_refs
         // iff the Pool is currently orphaned (handle_refs == 0).
-        SPALLOCATOR_COLD_NOINLINE inline bool tryPinIfOrphanedHeapPool() const noexcept;
+        [[nodiscard]] SPALLOCATOR_COLD_NOINLINE inline bool tryPinIfOrphanedHeapPool() const noexcept;
     };
 
 
@@ -87,7 +87,7 @@ namespace spallocator
         std::uint16_t block_generation = 0;
 
         // True iff both index and gen are present (gen 0 => no hint).
-        constexpr bool hasRoutingHint() const noexcept;
+        [[nodiscard]] constexpr bool hasRoutingHint() const noexcept;
 
         // Convenience for call sites that only need the slot / allocation base.
         operator std::byte*() const noexcept { return ptr; }
@@ -127,12 +127,12 @@ namespace spallocator
         virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
 
     public: // observability & lifetime integration
-        virtual std::size_t getAllocatedMemory() const { return 0; }
-        virtual std::uint64_t liveAllocationCount() const = 0;
+        [[nodiscard]] virtual std::size_t getAllocatedMemory() const { return 0; }
+        [[nodiscard]] virtual std::uint64_t liveAllocationCount() const = 0;
 
         // Read-only concurrency contract metadata for this backend.
-        virtual bool isThreadSafe() const noexcept = 0;
-        virtual std::string_view lockPolicyName() const noexcept = 0;
+        [[nodiscard]] virtual bool isThreadSafe() const noexcept = 0;
+        [[nodiscard]] virtual std::string_view lockPolicyName() const noexcept = 0;
 
         virtual void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept = 0;
 

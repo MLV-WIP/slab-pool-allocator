@@ -195,14 +195,14 @@ namespace spallocator
         PoolStats stats();
 
         // Outstanding user allocations (successful allocate minus successful free).
-        std::uint64_t live_allocation_count() const noexcept;
+        [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
 
         // Sum of size-class slab buffer bytes currently retained (not SlabProxy).
         std::size_t getAllocatedMemory();
 
         // Concurrency contract of this Pool's size-class Slabs.
-        bool isThreadSafe() const noexcept;
-        std::string_view lockPolicyName() const noexcept;
+        [[nodiscard]] bool isThreadSafe() const noexcept;
+        [[nodiscard]] std::string_view lockPolicyName() const noexcept;
 
     public: // lifetime handles & tokens
         // Handle sharing this pool's control block (bumps handle_refs + block_refs).
@@ -211,7 +211,7 @@ namespace spallocator
         // Deleter/allocator token (block_refs only).
         PoolLifetimeToken lifetime_token();
 
-        PoolControlBlock* control() const noexcept { return control_; }
+        [[nodiscard]] PoolControlBlock* control() const noexcept { return control_; }
 
         // --- Internal implementation ---
 
@@ -225,10 +225,10 @@ namespace spallocator
         template<mlvlib::BasicLockable Lock>
         void initSlabs();
 
-        ISlab* resolveSlab(std::size_t alloc_size, std::size_t alignment_class) const noexcept;
-        ISlab* resolveSlabByIndex(std::size_t class_index,
+        [[nodiscard]] ISlab* resolveSlab(std::size_t alloc_size, std::size_t alignment_class) const noexcept;
+        [[nodiscard]] ISlab* resolveSlabByIndex(std::size_t class_index,
                                   std::size_t alignment_class) const noexcept;
-        const ISlab* slabByBit(std::size_t bit) const noexcept;
+        [[nodiscard]] const ISlab* slabByBit(std::size_t bit) const noexcept;
 
         void note_alloc_ok() noexcept;
         void note_alloc_fail() noexcept;
