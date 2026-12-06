@@ -119,6 +119,7 @@ namespace
             {
                 arr[i] = i;
             }
+            require(arr[0] == 0 && arr[3] == 3, "unique int[] write");
         }
         {
             auto s = make_pool_shared<Widget>(pool, 11);

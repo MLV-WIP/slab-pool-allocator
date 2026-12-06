@@ -40,17 +40,36 @@ def resolve_gcov_stem(objdir: Path, stem: str) -> str:
     raise SystemExit(f"no .gcda for stem {stem!r} under {objdir}")
 
 
+def resolve_gcov_tool(is_clang: bool) -> list[str]:
+    """Pick llvm-cov gcov when available; otherwise plain gcov.
+
+    Prefer llvm-cov for Clang .gcda (clang-builder ships unversioned llvm-cov
+    on PATH via llvm-22). Fall back to versioned llvm-cov-* or host gcov so
+    local/non-image runs still produce a report.
+    """
+    if is_clang:
+        for name in (
+            "llvm-cov",
+            "llvm-cov-22",
+            "llvm-cov-21",
+            "llvm-cov-20",
+            "llvm-cov-19",
+            "llvm-cov-18",
+        ):
+            if shutil.which(name):
+                return [name, "gcov"]
+    if shutil.which("gcov"):
+        return ["gcov"]
+    raise SystemExit("neither llvm-cov nor gcov found on PATH")
+
+
 def run_gcov(root: Path, objdir: Path, stem: str, out_dir: Path, is_clang: bool) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     gcov_stem = resolve_gcov_stem(objdir, stem)
 
     # -p preserves path in the .gcov filename so headers from two TUs don't clash
     # when we later move them. Must run with cwd=root so Source: relative paths open.
-    cmd = (
-        ["llvm-cov", "gcov", "-p", "-o", str(objdir), gcov_stem]
-        if is_clang
-        else ["gcov", "-p", "-o", str(objdir), gcov_stem]
-    )
+    cmd = [*resolve_gcov_tool(is_clang), "-p", "-o", str(objdir), gcov_stem]
     subprocess.run(
         cmd,
         cwd=root,
