@@ -99,12 +99,15 @@ def resolve_gcov_tool(is_clang: bool, root: Path | None = None) -> list[str]:
                 if os.path.isfile(path) and os.access(path, os.X_OK):
                     versioned.append((int(m.group(1)), path))
         if versioned:
-            versioned.sort(reverse=True)
+            # Sort by version only (stable) so equal versions keep PATH order.
+            versioned.sort(key=lambda item: item[0], reverse=True)
             return [str(Path(versioned[0][1]).resolve()), "gcov"]
     # Plain GNU gcov has no "gcov" subcommand (that is llvm-cov only).
+    # Use abspath (not resolve) so a gcov→llvm-cov symlink keeps a gcov argv0 /
+    # wrapper path; resolve() to llvm-cov would drop gcov mode.
     found_gcov = shutil.which("gcov")
     if found_gcov is not None:
-        return [str(Path(found_gcov).resolve())]
+        return [os.path.abspath(found_gcov)]
     raise SystemExit("neither llvm-cov nor gcov found on PATH")
 
 
