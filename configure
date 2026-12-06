@@ -44,6 +44,7 @@ REQUESTED_CXXSTD=""
 DETECTED_CXX=""
 DETECTED_GTEST=""
 IS_CLANG="no"
+LLVM_COV=""
 HAS_CXX20="no"
 HAS_CXX23="no"
 HAS_CXX26="no"
@@ -428,9 +429,22 @@ fi
 CXX_VERSION=$($DETECTED_CXX --version | head -n1)
 print_info "Compiler version: $CXX_VERSION"
 
-# Check if compiler is clang
-if $DETECTED_CXX --version | grep -q "clang"; then
+# Check if compiler is clang (handles both upstream clang and Apple clang)
+if $DETECTED_CXX --version | grep -qi "clang"; then
     IS_CLANG="yes"
+    # Match llvm-cov to the selected Clang toolchain first (e.g. Homebrew LLVM),
+    # then PATH, then Xcode's xcrun on macOS.
+    CXX_PATH=$(command -v "$DETECTED_CXX" 2>/dev/null || true)
+    if [ -n "$CXX_PATH" ] && [ -x "$(dirname "$CXX_PATH")/llvm-cov" ]; then
+        LLVM_COV="$(dirname "$CXX_PATH")/llvm-cov"
+    elif command -v llvm-cov &> /dev/null; then
+        LLVM_COV=$(command -v llvm-cov)
+    elif [ "$(uname -s)" = "Darwin" ] && command -v xcrun &> /dev/null; then
+        XCRUN_LLVM_COV=$(xcrun --find llvm-cov 2>/dev/null || true)
+        if [ -n "$XCRUN_LLVM_COV" ]; then
+            LLVM_COV="$XCRUN_LLVM_COV"
+        fi
+    fi
 fi
 
 # Probe dialects and select one. Acceptance is "does -std=… compile a trivial
@@ -754,6 +768,9 @@ echo "  MemorySanitizer:      $ENABLE_MSAN"
 echo "  UBSanitizer:          $ENABLE_UBSAN"
 echo "  ThreadSanitizer:      $ENABLE_TSAN"
 echo "  Code coverage:        $ENABLE_COVERAGE"
+if [ "$IS_CLANG" = "yes" ] && [ -n "$LLVM_COV" ]; then
+echo "  llvm-cov:             $LLVM_COV"
+fi
 echo "  Lock policy:          $LOCK_POLICY"
 echo "  Slab target bytes:    $SLAB_TARGET_BYTES"
 echo "  Slab target mult:     $SLAB_TARGET_MULTIPLIER"
@@ -790,6 +807,7 @@ PREFIX := $PREFIX
 # Compiler
 CXX := $DETECTED_CXX
 IS_CLANG := $IS_CLANG
+LLVM_COV ?= $LLVM_COV
 CXXSTD := $CXXSTD
 
 # Build configuration

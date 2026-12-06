@@ -10,6 +10,7 @@
 PREFIX ?= /usr/local
 CXX ?= c++
 IS_CLANG ?= no
+LLVM_COV ?=
 BUILD_TYPE ?= addrsan
 LOCK_POLICY ?= spinlock
 ENABLE_TESTS ?= yes
@@ -354,12 +355,13 @@ coverage: $(OBJDIR)/$(TESTER_TARGET) $(OBJDIR)/$(TIDY_SURFACE)
 		echo "python3 required for coverage merge (ci/merge-gcov.py)"; \
 		exit 1; \
 	}
-	$(Q)is_clang="$(IS_CLANG)"; \
-	if [ "$$is_clang" != "yes" ] && $(CXX) --version 2>/dev/null | grep -qi clang; then \
+	$(Q)is_clang=no; \
+	if $(CXX) --version 2>/dev/null | grep -qi clang; then \
 		is_clang=yes; \
 	fi; \
 	OBJDIR="$(OBJDIR)" STEMS="$(TESTER_TARGET) $(TIDY_SURFACE)" \
 		ROOT="$(abspath .)" IS_CLANG="$$is_clang" FILTER="spallocator/" \
+		LLVM_COV="$(LLVM_COV)" \
 		OUT_TXT="$(OBJDIR)/coverage-summary.txt" \
 		OUT_MD="$(OBJDIR)/coverage-summary.md" \
 		python3 -u ci/merge-gcov.py
