@@ -16,6 +16,10 @@ Env:
   ROOT     repo root (default: cwd) — gcov must run here so Source: paths resolve
   FILTER   path substring to keep (default: spallocator/)
   IS_CLANG yes|no (default: auto-detect via llvm-cov)
+  LLVM_COV optional path or command name for llvm-cov (from configure /
+           config.mk). Consulted only when IS_CLANG is yes — Apple Clang
+           often has llvm-cov only via xcrun, which configure records here.
+           Ignored for GCC so a stale Clang config.mk cannot force llvm-cov.
   OUT_TXT  optional path for the plain-text report (also printed to stdout)
   OUT_MD   optional path for GitHub-flavored markdown (job summary / artifact)
 """
@@ -43,11 +47,25 @@ def resolve_gcov_stem(objdir: Path, stem: str) -> str:
 def resolve_gcov_tool(is_clang: bool) -> list[str]:
     """Pick llvm-cov gcov when available; otherwise plain gcov.
 
-    Prefer unversioned llvm-cov (clang-builder exposes it on PATH). Else pick
-    the highest llvm-cov-N found on PATH (18…N) so newer toolchains are not
-    missed. Fall back to host gcov for non-Clang / missing-llvm environments.
+    For Clang builds only: prefer LLVM_COV from the environment when set
+    (absolute path or bare name from configure / config.mk — needed on Apple
+    Clang where llvm-cov is often only reachable via xcrun). Else prefer
+    unversioned llvm-cov on PATH (clang-builder). Else pick the highest
+    llvm-cov-N on PATH (18…N). Fall back to host gcov for non-Clang /
+    missing-llvm environments. Never consult LLVM_COV when is_clang is false.
     """
     if is_clang:
+        llvm_cov = os.environ.get("LLVM_COV", "").strip()
+        if llvm_cov:
+            if os.path.isabs(llvm_cov) or os.sep in llvm_cov:
+                if not (os.path.isfile(llvm_cov) and os.access(llvm_cov, os.X_OK)):
+                    raise SystemExit(f"LLVM_COV={llvm_cov!r} is not an executable file")
+                return [llvm_cov, "gcov"]
+            found = shutil.which(llvm_cov)
+            if found is None:
+                raise SystemExit(f"LLVM_COV={llvm_cov!r} not found on PATH")
+            return [found, "gcov"]
+
         if shutil.which("llvm-cov"):
             return ["llvm-cov", "gcov"]
         versioned: list[tuple[int, str]] = []
@@ -129,13 +147,43 @@ def parse_gcov_file(path: Path) -> tuple[str, dict[int, int]]:
     return source, hits
 
 
-def merge_dir(gcov_dir: Path, filter_sub: str, merged: dict[str, dict[int, int]]) -> None:
+def normalize_source(source: str, root: Path) -> str:
+    """Map a gcov Source: path to a repo-relative POSIX key under root.
+
+    Absolute paths that merely contain the checkout directory name (e.g.
+    …/slab-pool-allocator/test/…) must not pass a substring FILTER of
+    ``spallocator/``.
+    """
+    key = source.replace("\\", "/")
+    path = Path(key)
+    root_res = root.resolve()
+    try:
+        if not path.is_absolute():
+            path = (root_res / path).resolve()
+        else:
+            path = path.resolve()
+        return path.relative_to(root_res).as_posix()
+    except (OSError, ValueError):
+        # Outside root or unresolvable — keep cleaned absolute/relative form.
+        return key.lstrip("./") if not Path(key).is_absolute() else key
+
+
+def merge_dir(
+    gcov_dir: Path,
+    filter_sub: str,
+    merged: dict[str, dict[int, int]],
+    root: Path,
+) -> None:
     for gcov in gcov_dir.glob("*.gcov"):
         source, hits = parse_gcov_file(gcov)
         if not source or not hits:
             continue
-        key = source.replace("\\", "/")
-        if filter_sub not in key:
+        key = normalize_source(source, root)
+        if filter_sub.endswith("/"):
+            keep = key == filter_sub[:-1] or key.startswith(filter_sub)
+        else:
+            keep = key == filter_sub or key.startswith(filter_sub + "/")
+        if not keep:
             continue
         bucket = merged.setdefault(key, {})
         for line, count in hits.items():
@@ -246,10 +294,10 @@ def main() -> int:
         out = work / stem
         print(f"  GCOV    {stem}", flush=True)
         run_gcov(root, objdir, stem, out, is_clang=is_clang)
-        merge_dir(out, filter_sub, merged)
+        merge_dir(out, filter_sub, merged, root)
 
     if not merged:
-        print("No spallocator/ coverage lines found after merge", file=sys.stderr)
+        print(f"No {filter_sub} coverage lines found after merge", file=sys.stderr)
         return 1
     return summarize(merged)
 
