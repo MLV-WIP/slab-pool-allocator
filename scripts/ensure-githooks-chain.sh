@@ -49,8 +49,8 @@ get_configured_hooks_path() {
 set_configured_hooks_path() {
   local value="$1"
   enable_worktree_config
-  # Drop shared local hooksPath so other worktrees are not stuck on this value.
-  git config --local --unset-all core.hooksPath 2>/dev/null || true
+  # Worktree override only. Do NOT unset shared/local hooksPath — sibling
+  # linked worktrees may still inherit that Cursor wiring as a fallback.
   git config --worktree core.hooksPath "$value"
 }
 
@@ -70,22 +70,31 @@ abs_path_from_repo() {
 b64_std="$(printf '%s' "$root" | base64 | tr -d '\n=')"
 b64_url="$(printf '%s' "$root" | base64 | tr -d '\n=' | tr '+/' '-_')"
 
+is_this_repo_encoded_dir() {
+  local dir="$1"
+  [[ "$dir" == "$agent_hooks_root/$b64_url" || "$dir" == "$agent_hooks_root/$b64_std" ]]
+}
+
+# Marker must exist. Absolute $githooks always matches. Relative ".githooks"
+# (and prior .git/hooks) only match when dir is THIS checkout's encoded wrapper.
 cursor_dir_owned_by_this_repo() {
   local dir="$1" orig=""
   [[ -d "$dir" ]] || return 1
-  if [[ -f "$dir/.cursor-original-hooks-path" ]]; then
-    orig="$(tr -d '\n' <"$dir/.cursor-original-hooks-path")"
-    # Only absolute markers for THIS checkout; relative ".githooks" is ambiguous
-    # across repos and must not select a foreign wrapper.
-    [[ "$orig" == "$githooks" ]] || return 1
+  [[ -f "$dir/.cursor-original-hooks-path" ]] || return 1
+  orig="$(tr -d '\n' <"$dir/.cursor-original-hooks-path")"
+  [[ "$orig" == "$githooks" ]] && return 0
+  if is_this_repo_encoded_dir "$dir"; then
+    case "$orig" in
+      .githooks|.git/hooks|"$git_hooks"|"$root/.git/hooks") return 0 ;;
+    esac
   fi
-  return 0
+  return 1
 }
 
 resolve_cursor_dir() {
   local current abs candidate
 
-  # 1) Encoded dirs for THIS absolute root first (exact identity).
+  # 1) Encoded dirs for THIS absolute root first (path identity alone).
   for candidate in "$agent_hooks_root/$b64_url" "$agent_hooks_root/$b64_std"; do
     if [[ -d "$candidate" ]]; then
       printf '%s\n' "$candidate"
@@ -93,7 +102,7 @@ resolve_cursor_dir() {
     fi
   done
 
-  # 2) Current hooksPath only if under agent-hooks AND owned by this repo.
+  # 2) Current hooksPath only if under agent-hooks AND marker-owned by this repo.
   current="$(get_configured_hooks_path)"
   if [[ -n "$current" ]]; then
     abs="$(abs_path_from_repo "$current")"
@@ -103,7 +112,7 @@ resolve_cursor_dir() {
     fi
   fi
 
-  # 3) Scan only for an absolute original-hooks marker matching this checkout.
+  # 3) Scan requires a matching marker (never markerless dirs).
   if [[ -d "$agent_hooks_root" ]]; then
     for candidate in "$agent_hooks_root"/*; do
       [[ -d "$candidate" ]] || continue
@@ -159,13 +168,25 @@ heal_cursor_agent_hooks() {
     return 1
   fi
 
-  # Refuse to retarget a foreign checkout's wrapper (linked worktree / shared config).
+  # Refuse to retarget a foreign checkout's wrapper.
+  # Our encoded dir may still carry Cursor's relative ".githooks" (or .git/hooks)
+  # marker from before healing — that is healable, not foreign.
   if [[ -f "$cursor_dir/.cursor-original-hooks-path" ]]; then
     local orig
     orig="$(tr -d '\n' <"$cursor_dir/.cursor-original-hooks-path")"
-    if [[ -n "$orig" && "$orig" != "$githooks" ]]; then
-      echo "ensure-githooks-chain: refusing to heal foreign cursor dir $cursor_dir (original=$orig)" >&2
-      return 1
+    if [[ -n "$orig" ]]; then
+      if is_this_repo_encoded_dir "$cursor_dir"; then
+        case "$orig" in
+          "$githooks"|".githooks"|".git/hooks"|"$git_hooks"|"$root/.git/hooks") ;;
+          *)
+            echo "ensure-githooks-chain: refusing to heal foreign marker on encoded dir (original=$orig)" >&2
+            return 1
+            ;;
+        esac
+      elif [[ "$orig" != "$githooks" ]]; then
+        echo "ensure-githooks-chain: refusing to heal foreign cursor dir $cursor_dir (original=$orig)" >&2
+        return 1
+      fi
     fi
   fi
 
