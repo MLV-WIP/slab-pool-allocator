@@ -59,10 +59,6 @@ for _req in pre-push commit-msg; do
   fi
 done
 
-# Prefer simple so a wrong upstream cannot silently update origin/main.
-# Shared across worktrees is intentional.
-git config --local push.default simple
-
 # Normalize Git boolean config values (true/yes/on/1 vs false/no/off/0/empty).
 git_bool() {
   local v
@@ -83,7 +79,7 @@ is_linked_worktree() {
 # Returns 0 if present (even when value is empty), 1 if absent.
 # Refuses include-sourced keys that --local --unset-all cannot remove.
 get_local_config() {
-  local key="$1" out origin origin_path
+  local key="$1" out origin origin_path origin_resolved
   if ! out="$(git config --local --get "$key" 2>/dev/null)"; then
     return 1
   fi
@@ -108,11 +104,14 @@ get_local_config() {
 
 # Wipe dormant layout keys from config.worktree before enabling the extension
 # (that file is ignored until extensions.worktreeConfig is true).
+# Also clear dormant core.hooksPath — enabling the extension would otherwise
+# revive a stale hooksPath before we write the intended value.
 clear_dormant_worktree_layout_keys() {
   local wt_cfg="$git_common/config.worktree"
   [[ -f "$wt_cfg" ]] || return 0
   git config --file "$wt_cfg" --unset-all core.bare 2>/dev/null || true
   git config --file "$wt_cfg" --unset-all core.worktree 2>/dev/null || true
+  git config --file "$wt_cfg" --unset-all core.hooksPath 2>/dev/null || true
   return 0
 }
 
@@ -436,7 +435,8 @@ replace_prior_with() {
       return 1
     fi
   fi
-  rm -f "$prior"
+  # Same-dir mv replaces the destination atomically (file or symlink); do not
+  # rm first — that opens a window where the prior is missing.
   if ! mv -f "$tmp" "$prior"; then
     rm -f "$tmp"
     return 1
@@ -509,8 +509,9 @@ install_git_hooks_wrappers() {
 
   mkdir -p "$git_hooks" || return 1
   acquire_hooks_lock || return 1
-  # Always release on interrupt / set -e abort (mkdir locks do not auto-drop).
-  trap 'release_hooks_lock' EXIT INT TERM HUP
+  # Always release on function return, interrupt, or set -e abort (mkdir locks
+  # do not auto-drop). RETURN covers callers that wrap us in `if` / `||`.
+  trap 'release_hooks_lock' RETURN EXIT INT TERM HUP
 
   for hook in pre-push commit-msg; do
     dest="$git_hooks/$hook"
@@ -596,11 +597,11 @@ run_hook() {
   fi
 }
 
-# Only chain an executable prior (disabled hooks stay disabled).
+# Only chain an executable prior (disabled hooks / directories stay out).
 # Execute the prior (honor shebang) from the worktree cwd. Private run dir
 # named $hook_name preserves basename; sibling helpers are symlinked in so
 # dirname "$0" still finds them. Per-invocation dir avoids races.
-if [[ -x "$prior" ]]; then
+if [[ -x "$prior" && ! -d "$prior" ]]; then
   prior_abs="$(CDPATH= cd "$(dirname "$prior")" && pwd)/$(basename "$prior")"
   run_dir="$(mktemp -d "$hooks_dir/.ensure-run.XXXXXX")"
   cleanup_run_dir() { rm -rf "$run_dir"; }
@@ -642,7 +643,7 @@ EOF
   done
 
   release_hooks_lock
-  trap - EXIT INT TERM HUP
+  trap - RETURN EXIT INT TERM HUP
   return 0
 }
 
@@ -761,10 +762,15 @@ cursor_dir_exists=0
 
 if ! hooks_path_eligible_for_repair "$current_hooks_path"; then
   echo "ensure-githooks-chain: active hooksPath '$current_hooks_path' is foreign; leaving it unchanged (wrappers not installed)" >&2
-  echo "ensure-githooks-chain: push.default=$(git config --local --get push.default)"
+  echo "ensure-githooks-chain: push.default=$(git config --local --get push.default 2>/dev/null || echo '(none)')"
   echo "ensure-githooks-chain: core.hooksPath=$(git config --get --path core.hooksPath 2>/dev/null || echo '(none)')"
   exit 1
 fi
+
+# Prefer simple so a wrong upstream cannot silently update origin/main.
+# Shared across worktrees is intentional. Set only after eligibility so a
+# foreign hooksPath refusal does not mutate config.
+git config --local push.default simple
 
 # Call directly under set -e (not `if !`) so write failures abort the script.
 install_git_hooks_wrappers
