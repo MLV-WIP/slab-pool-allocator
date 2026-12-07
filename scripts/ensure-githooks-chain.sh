@@ -518,10 +518,13 @@ release_hooks_lock() {
   local cur
   # Only drop a lock we still own (pid == $$). Missing pid means either the
   # mkdir→pid write gap for a live holder, or already released — never rm then.
-  [[ -d "$LOCK_DIR" && -f "$LOCK_DIR/pid" ]] || return 0
-  cur="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
-  if [[ "$cur" == "$$" ]]; then
-    rm -rf "$LOCK_DIR"
+  # Never `return` here: EXIT/signal traps call this after RETURN may have
+  # already unlocked; a top-level `return` in a trap can wipe a failed status.
+  if [[ -d "$LOCK_DIR" && -f "$LOCK_DIR/pid" ]]; then
+    cur="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ "$cur" == "$$" ]]; then
+      rm -rf "$LOCK_DIR"
+    fi
   fi
 }
 
@@ -531,6 +534,15 @@ release_hooks_lock_preserving_status() {
   local rc=$?
   release_hooks_lock
   return "$rc"
+}
+
+# EXIT/signal helper: unlock then exit with the intended status. Clear traps
+# first so `exit` does not re-enter this handler.
+exit_releasing_hooks_lock() {
+  local rc=${1:-$?}
+  trap - RETURN EXIT INT TERM HUP
+  release_hooks_lock
+  exit "$rc"
 }
 
 # Refuse dangerous common-hooks layouts before writing.
@@ -550,13 +562,12 @@ install_git_hooks_wrappers() {
   acquire_hooks_lock || return 1
   # Release on function return / shell exit (mkdir locks do not auto-drop).
   # RETURN must preserve $? (Bash <4.4 overwrites `return 1` with trap status).
-  # Signals must unlock AND exit — otherwise Bash resumes the installer with
-  # the lock already dropped.
+  # EXIT/signals unlock then exit with intended status (no bare `return` in unlock).
   trap 'release_hooks_lock_preserving_status' RETURN
-  trap 'release_hooks_lock' EXIT
-  trap 'release_hooks_lock; exit 130' INT
-  trap 'release_hooks_lock; exit 143' TERM
-  trap 'release_hooks_lock; exit 129' HUP
+  trap 'exit_releasing_hooks_lock' EXIT
+  trap 'exit_releasing_hooks_lock 130' INT
+  trap 'exit_releasing_hooks_lock 143' TERM
+  trap 'exit_releasing_hooks_lock 129' HUP
 
   for hook in pre-push commit-msg; do
     dest="$git_hooks/$hook"
