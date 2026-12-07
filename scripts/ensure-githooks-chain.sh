@@ -516,16 +516,21 @@ acquire_hooks_lock() {
 
 release_hooks_lock() {
   local cur
-  # Never delete a lock held by another process (TOCTOU after our pid check).
-  if [[ -d "$LOCK_DIR" ]]; then
-    if [[ -f "$LOCK_DIR/pid" ]]; then
-      cur="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
-      if [[ -n "$cur" && "$cur" != "$$" ]]; then
-        return 0
-      fi
-    fi
+  # Only drop a lock we still own (pid == $$). Missing pid means either the
+  # mkdir→pid write gap for a live holder, or already released — never rm then.
+  [[ -d "$LOCK_DIR" && -f "$LOCK_DIR/pid" ]] || return 0
+  cur="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [[ "$cur" == "$$" ]]; then
     rm -rf "$LOCK_DIR"
   fi
+}
+
+# RETURN-trap helper: Bash 3.2 / <4.4 can replace a function's `return 1` with the
+# trap command's status; restore the saved rc after unlock.
+release_hooks_lock_preserving_status() {
+  local rc=$?
+  release_hooks_lock
+  return "$rc"
 }
 
 # Refuse dangerous common-hooks layouts before writing.
@@ -544,9 +549,11 @@ install_git_hooks_wrappers() {
   mkdir -p "$git_hooks" || return 1
   acquire_hooks_lock || return 1
   # Release on function return / shell exit (mkdir locks do not auto-drop).
+  # RETURN must preserve $? (Bash <4.4 overwrites `return 1` with trap status).
   # Signals must unlock AND exit — otherwise Bash resumes the installer with
   # the lock already dropped.
-  trap 'release_hooks_lock' RETURN EXIT
+  trap 'release_hooks_lock_preserving_status' RETURN
+  trap 'release_hooks_lock' EXIT
   trap 'release_hooks_lock; exit 130' INT
   trap 'release_hooks_lock; exit 143' TERM
   trap 'release_hooks_lock; exit 129' HUP
@@ -691,14 +698,17 @@ EOF
   return 0
 }
 
-# Standard Git hook names we may heal/link under Cursor. Unknown names refuse.
+# Hook names Git (or documented git-p4) may invoke — we forward these into Cursor.
+# Other executables in the common hooks dir (helpers, tooling) are skipped, not
+# a heal abort: aborting left wrappers installed while Cursor's marker/chain stayed stale.
 is_standard_git_hook_name() {
   case "$1" in
     applypatch-msg|pre-applypatch|post-applypatch|pre-commit|pre-merge-commit|\
     prepare-commit-msg|commit-msg|post-commit|pre-rebase|post-checkout|post-merge|\
     pre-push|pre-receive|update|post-receive|post-update|reference-transaction|\
     push-to-checkout|pre-auto-gc|post-rewrite|sendemail-validate|fsmonitor-watchman|\
-    post-index-change|proc-receive)
+    post-index-change|proc-receive|\
+    p4-changelist|p4-prepare-changelist|p4-post-changelist|p4-pre-submit)
       return 0
       ;;
     *)
@@ -763,21 +773,24 @@ heal_cursor_agent_hooks() {
     return 1
   fi
 
-  # Abort before ANY mutation when a non-dispatcher git hook would be clobbered,
-  # or when an active common-dir name is not a standard Git hook. Sidecars
-  # (e.g. commit-msg.cursor.co-author) are skipped — we never rewrite them.
+  # Abort before ANY mutation when a non-dispatcher *standard* git/p4 hook would
+  # be clobbered. Sidecars (e.g. commit-msg.cursor.co-author) are skipped.
+  # Non-hook executables in common-dir (helpers) are ignored — never abort heal.
   for hook in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
       prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
       pre-push pre-receive update post-receive post-update reference-transaction \
       push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman \
-      post-index-change proc-receive; do
+      post-index-change proc-receive \
+      p4-changelist p4-prepare-changelist p4-post-changelist p4-pre-submit; do
     if ! cursor_hook_is_dispatcher_or_absent "$hook"; then
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$hook" >&2
       return 1
     fi
   done
 
-  # Pre-validate common-dir actives (unknown names + clobber) before writing.
+  # Pre-validate common-dir actives we would forward (standard names only).
+  # Unknown/helper names: skip (do not abort — that left wrappers installed while
+  # Cursor marker/chain stayed unchanged and dropped *.ensure-prior from the path).
   if [[ -d "$git_hooks" ]]; then
     for entry in "$git_hooks"/*; do
       [[ -e "$entry" || -L "$entry" ]] || continue
@@ -786,10 +799,7 @@ heal_cursor_agent_hooks() {
         *.ensure-prior|.ensure-*|*.lock|.*ensure*|*.sample|*.cursor.*) continue ;;
       esac
       common_hook_is_active "$entry" || continue
-      if ! is_standard_git_hook_name "$base"; then
-        echo "ensure-githooks-chain: refusing to heal unknown hook name '$base' from $git_hooks" >&2
-        return 1
-      fi
+      is_standard_git_hook_name "$base" || continue
       if ! cursor_hook_is_dispatcher_or_absent "$base"; then
         echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$base" >&2
         return 1
@@ -803,8 +813,7 @@ heal_cursor_agent_hooks() {
   link_cursor_dispatcher() {
     local name="$1"
     if ! is_standard_git_hook_name "$name"; then
-      echo "ensure-githooks-chain: refusing to link unknown hook name '$name'" >&2
-      return 1
+      return 0
     fi
     if ! cursor_hook_is_dispatcher_or_absent "$name"; then
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$name" >&2
@@ -830,6 +839,7 @@ heal_cursor_agent_hooks() {
         *.ensure-prior|.ensure-*|*.lock|.*ensure*|*.sample|*.cursor.*) continue ;;
       esac
       common_hook_is_active "$entry" || continue
+      is_standard_git_hook_name "$base" || continue
       if ! link_cursor_dispatcher "$base"; then
         return 1
       fi
