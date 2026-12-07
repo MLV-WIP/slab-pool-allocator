@@ -464,29 +464,49 @@ prior_compatible_with_dest() {
 # Portable mkdir lock (Bash 3.2 / macOS; no flock / {fd} required).
 LOCK_DIR="$git_hooks/.ensure-githooks-chain.lock.d"
 acquire_hooks_lock() {
-  local i=0 oldpid
+  local i=0 oldpid reread no_pid_streak=0
   mkdir -p "$git_hooks" || return 1
   while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-    # Reclaim stale lock if holder pid is dead / missing.
-    if [[ -f "$LOCK_DIR/pid" ]]; then
-      oldpid="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
-      if [[ -n "$oldpid" ]] && ! kill -0 "$oldpid" 2>/dev/null; then
-        rm -rf "$LOCK_DIR"
-        continue
-      fi
-    elif [[ -d "$LOCK_DIR" ]]; then
-      # Empty/corrupt lock dir with no pid — reclaim.
-      rm -rf "$LOCK_DIR"
-      continue
-    fi
+    # Always count attempts (including reclaim retries) so we cannot spin forever.
     i=$((i + 1))
     if [[ "$i" -ge 100 ]]; then
       echo "ensure-githooks-chain: failed to acquire lock $LOCK_DIR" >&2
       return 1
     fi
+    if [[ -f "$LOCK_DIR/pid" ]]; then
+      no_pid_streak=0
+      oldpid="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+      if [[ -n "$oldpid" ]] && ! kill -0 "$oldpid" 2>/dev/null; then
+        # TOCTOU: a new holder may have reclaimed and rewritten pid since kill -0.
+        # Only rm if the lock still names the same dead pid.
+        reread="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [[ "$reread" == "$oldpid" ]]; then
+          rm -rf "$LOCK_DIR"
+          sleep 0.05
+          continue
+        fi
+      fi
+    else
+      # Missing pid is NOT immediately abandoned: holder does mkdir then writes
+      # pid. Wait through a short streak before reclaiming an empty/corrupt dir.
+      no_pid_streak=$((no_pid_streak + 1))
+      if [[ "$no_pid_streak" -ge 10 ]]; then
+        # Re-check absence — a holder may have written pid during the streak.
+        if [[ ! -f "$LOCK_DIR/pid" ]]; then
+          rm -rf "$LOCK_DIR"
+          no_pid_streak=0
+          sleep 0.05
+          continue
+        fi
+        no_pid_streak=0
+      fi
+    fi
     sleep 0.05
   done
-  printf '%s\n' "$$" >"$LOCK_DIR/pid" || true
+  if ! printf '%s\n' "$$" >"$LOCK_DIR/pid"; then
+    rm -rf "$LOCK_DIR"
+    return 1
+  fi
   return 0
 }
 
@@ -509,9 +529,13 @@ install_git_hooks_wrappers() {
 
   mkdir -p "$git_hooks" || return 1
   acquire_hooks_lock || return 1
-  # Always release on function return, interrupt, or set -e abort (mkdir locks
-  # do not auto-drop). RETURN covers callers that wrap us in `if` / `||`.
-  trap 'release_hooks_lock' RETURN EXIT INT TERM HUP
+  # Release on function return / shell exit (mkdir locks do not auto-drop).
+  # Signals must unlock AND exit — otherwise Bash resumes the installer with
+  # the lock already dropped.
+  trap 'release_hooks_lock' RETURN EXIT
+  trap 'release_hooks_lock; exit 130' INT
+  trap 'release_hooks_lock; exit 143' TERM
+  trap 'release_hooks_lock; exit 129' HUP
 
   for hook in pre-push commit-msg; do
     dest="$git_hooks/$hook"
@@ -647,6 +671,22 @@ EOF
   return 0
 }
 
+# Standard Git hook names we may heal/link under Cursor. Unknown names refuse.
+is_standard_git_hook_name() {
+  case "$1" in
+    applypatch-msg|pre-applypatch|post-applypatch|pre-commit|pre-merge-commit|\
+    prepare-commit-msg|commit-msg|post-commit|pre-rebase|post-checkout|post-merge|\
+    pre-push|pre-receive|update|post-receive|post-update|reference-transaction|\
+    push-to-checkout|pre-auto-gc|post-rewrite|sendemail-validate|fsmonitor-watchman|\
+    post-index-change|proc-receive)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 # True when $cursor_dir/$1 is already a dispatcher link (or absent).
 # Assign hook before entry — same-line local init reuses caller's $hook in Bash.
 cursor_hook_is_dispatcher_or_absent() {
@@ -703,8 +743,9 @@ heal_cursor_agent_hooks() {
     return 1
   fi
 
-  # Abort before mutating when a non-dispatcher *git hook* would be clobbered.
-  # Skip Cursor sidecars (e.g. commit-msg.cursor.co-author) — we never rewrite them.
+  # Abort before ANY mutation when a non-dispatcher git hook would be clobbered,
+  # or when an active common-dir name is not a standard Git hook. Sidecars
+  # (e.g. commit-msg.cursor.co-author) are skipped — we never rewrite them.
   for hook in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
       prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
       pre-push pre-receive update post-receive post-update reference-transaction \
@@ -716,17 +757,39 @@ heal_cursor_agent_hooks() {
     fi
   done
 
+  # Pre-validate common-dir actives (unknown names + clobber) before writing.
+  if [[ -d "$git_hooks" ]]; then
+    for entry in "$git_hooks"/*; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      base="$(basename "$entry")"
+      case "$base" in
+        *.ensure-prior|.ensure-*|*.lock|.*ensure*|*.sample|*.cursor.*) continue ;;
+      esac
+      common_hook_is_active "$entry" || continue
+      if ! is_standard_git_hook_name "$base"; then
+        echo "ensure-githooks-chain: refusing to heal unknown hook name '$base' from $git_hooks" >&2
+        return 1
+      fi
+      if ! cursor_hook_is_dispatcher_or_absent "$base"; then
+        echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$base" >&2
+        return 1
+      fi
+    done
+  fi
+
   # Point Cursor at the common-dir wrappers so *.ensure-prior still runs.
   if ! printf '%s\n' "$git_hooks" >"$cursor_dir/.cursor-original-hooks-path"; then
     echo "ensure-githooks-chain: failed to write $cursor_dir/.cursor-original-hooks-path" >&2
     return 1
   fi
 
-  # Link standard hooks plus any other *active* common-dir hooks so switching
-  # to Cursor does not drop e.g. pre-commit. Before each ln, refuse clobbering
-  # a non-dispatcher Cursor entry (covers names outside the fixed list too).
+  # Link only after validation. Re-check before each ln (TOCTOU).
   link_cursor_dispatcher() {
     local name="$1"
+    if ! is_standard_git_hook_name "$name"; then
+      echo "ensure-githooks-chain: refusing to link unknown hook name '$name'" >&2
+      return 1
+    fi
     if ! cursor_hook_is_dispatcher_or_absent "$name"; then
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$name" >&2
       return 1
