@@ -129,22 +129,65 @@ resolve_cursor_dir() {
 
 cursor_dir="$(resolve_cursor_dir)"
 
+# Marker identifying wrappers owned by this script (do not clobber foreign hooks).
+ENSURE_WRAPPER_MARKER='# @ensure-githooks-chain'
+
+is_ensure_wrapper() {
+  local f="$1"
+  [[ -f "$f" && ! -L "$f" ]] && grep -qF "$ENSURE_WRAPPER_MARKER" "$f"
+}
+
 install_git_hooks_wrappers() {
   mkdir -p "$git_hooks"
-  local hook dest tmp
+  local hook dest tmp prior
   for hook in pre-push commit-msg; do
     if [[ ! -x "$githooks/$hook" ]]; then
       continue
     fi
     dest="$git_hooks/$hook"
+    prior="$git_hooks/${hook}.ensure-prior"
+
+    # Preserve any pre-existing non-symlink hook that we do not own, then chain it.
+    # Symlinks (often into .githooks) are replaced safely — never follow them.
+    if [[ -L "$dest" ]]; then
+      rm -f "$dest"
+    elif [[ -f "$dest" ]] && ! is_ensure_wrapper "$dest"; then
+      # Foreign common-dir hook: keep a copy for chaining across worktrees.
+      cp -f "$dest" "$prior"
+      chmod +x "$prior"
+    fi
+    # If dest is already our wrapper, leave any existing .ensure-prior intact.
+
     # Write via temp + mv so we never follow a symlink into .githooks.
     # Resolve the invoking worktree at runtime (no embedded installer path).
+    # Chain: optional preserved prior, then this worktree's .githooks/$hook.
     tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")"
     cat >"$tmp" <<'EOF'
 #!/usr/bin/env bash
-# Thin wrapper: exec this worktree's .githooks hook (common-dir safe).
+# @ensure-githooks-chain
+# Chain preserved common-dir hook (if any), then this worktree's .githooks.
 set -euo pipefail
 hook_name="$(basename "$0")"
+hooks_dir="$(cd "$(dirname "$0")" && pwd)"
+prior="$hooks_dir/${hook_name}.ensure-prior"
+
+HOOK_STDIN=""
+if [[ "$hook_name" == "pre-push" ]]; then
+  HOOK_STDIN="$(cat || true)"
+fi
+
+run_hook() {
+  if [[ "$hook_name" == "pre-push" ]]; then
+    printf '%s\n' "$HOOK_STDIN" | "$@"
+  else
+    "$@"
+  fi
+}
+
+if [[ -x "$prior" ]]; then
+  run_hook "$prior" "$@"
+fi
+
 wt="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "ensure-githooks-chain wrapper: cannot resolve worktree root" >&2
   exit 1
@@ -154,7 +197,7 @@ if [[ ! -x "$target" ]]; then
   echo "ensure-githooks-chain wrapper: missing executable $target" >&2
   exit 1
 fi
-exec "$target" "$@"
+run_hook "$target" "$@"
 EOF
     chmod +x "$tmp"
     mv -f "$tmp" "$dest"
