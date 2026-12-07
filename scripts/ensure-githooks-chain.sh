@@ -31,12 +31,43 @@ fi
 git config --local push.default simple
 
 # Prefer worktree-scoped hooksPath so linked worktrees do not retarget each other.
+# Enabling extensions.worktreeConfig can break linked/bare worktrees if shared
+# core.bare / core.worktree remain in the common config — migrate or refuse.
 enable_worktree_config() {
-  local cur
+  local cur bare wtval
   cur="$(git config --local --get extensions.worktreeConfig || true)"
-  if [[ "$cur" != "true" ]]; then
-    git config --local extensions.worktreeConfig true
+  if [[ "$cur" == "true" ]]; then
+    return 0
   fi
+
+  bare="$(git config --local --get core.bare || true)"
+  wtval="$(git config --local --get core.worktree || true)"
+  if [[ "$bare" == "true" || -n "$wtval" ]]; then
+    # Migrate into this worktree's config.worktree before flipping the extension.
+    # Write the worktree file directly (extension not enabled yet), then unset
+    # the shared keys and enable the extension.
+    local wt_cfg="$git_common/config.worktree"
+    # Main worktree uses $GIT_DIR/config.worktree; linked worktrees use
+    # $GIT_DIR/worktrees/<id>/config.worktree — prefer git's path after enable.
+    # Before enable, only the main common dir path exists reliably; if linked,
+    # fall back to --local hooksPath instead of risking a bad enable.
+    local git_dir
+    git_dir="$(git -C "$root" rev-parse --git-dir)"
+    [[ "$git_dir" == /* ]] || git_dir="$root/$git_dir"
+    if [[ "$git_dir" == */worktrees/* ]]; then
+      echo "ensure-githooks-chain: refusing to enable worktreeConfig from a linked worktree while core.bare/core.worktree are shared" >&2
+      return 1
+    fi
+    {
+      echo "[core]"
+      [[ "$bare" == "true" ]] && echo "	bare = true"
+      [[ -n "$wtval" ]] && printf '\tworktree = %s\n' "$wtval"
+    } >>"$wt_cfg"
+    git config --local --unset-all core.bare 2>/dev/null || true
+    git config --local --unset-all core.worktree 2>/dev/null || true
+  fi
+
+  git config --local extensions.worktreeConfig true
 }
 
 get_configured_hooks_path() {
@@ -48,10 +79,13 @@ get_configured_hooks_path() {
 
 set_configured_hooks_path() {
   local value="$1"
-  enable_worktree_config
-  # Worktree override only. Do NOT unset shared/local hooksPath — sibling
-  # linked worktrees may still inherit that Cursor wiring as a fallback.
-  git config --worktree core.hooksPath "$value"
+  if enable_worktree_config; then
+    # Worktree override only. Do NOT unset shared/local hooksPath — sibling
+    # linked worktrees may still inherit that Cursor wiring as a fallback.
+    git config --worktree core.hooksPath "$value"
+  else
+    git config --local core.hooksPath "$value"
+  fi
 }
 
 abs_path_from_repo() {
@@ -134,7 +168,23 @@ ENSURE_WRAPPER_MARKER='# @ensure-githooks-chain'
 
 is_ensure_wrapper() {
   local f="$1"
-  [[ -f "$f" && ! -L "$f" ]] && grep -qF "$ENSURE_WRAPPER_MARKER" "$f"
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  grep -qF "$ENSURE_WRAPPER_MARKER" "$f" && return 0
+  # Older versions of this script's wrappers (before the marker existed).
+  grep -qE 'ensure-githooks-chain wrapper|Thin wrapper: (exec this worktree|keep \.githooks reachable)|Chain preserved common-dir hook' "$f" && return 0
+  grep -qF '.githooks/$hook_name' "$f" && grep -qF 'git rev-parse --show-toplevel' "$f" && return 0
+  return 1
+}
+
+symlink_targets_our_githooks() {
+  local link="$1" hook="$2" target resolved
+  target="$(readlink "$link")"
+  if [[ "$target" != /* ]]; then
+    resolved="$(cd "$(dirname "$link")" && realpath -m "$target" 2>/dev/null || true)"
+  else
+    resolved="$(realpath -m "$target" 2>/dev/null || true)"
+  fi
+  [[ -n "$resolved" && "$resolved" == "$githooks/$hook" ]]
 }
 
 install_git_hooks_wrappers() {
@@ -147,16 +197,32 @@ install_git_hooks_wrappers() {
     dest="$git_hooks/$hook"
     prior="$git_hooks/${hook}.ensure-prior"
 
-    # Preserve any pre-existing non-symlink hook that we do not own, then chain it.
-    # Symlinks (often into .githooks) are replaced safely — never follow them.
-    if [[ -L "$dest" ]]; then
-      rm -f "$dest"
-    elif [[ -f "$dest" ]] && ! is_ensure_wrapper "$dest"; then
-      # Foreign common-dir hook: keep a copy for chaining across worktrees.
-      cp -f "$dest" "$prior"
-      chmod +x "$prior"
+    # Drop priors that are actually our own wrappers (broken nested re-runs).
+    if [[ -e "$prior" ]]; then
+      if is_ensure_wrapper "$prior"; then
+        rm -f "$prior"
+      elif [[ -L "$prior" ]] && symlink_targets_our_githooks "$prior" "$hook"; then
+        rm -f "$prior"
+      fi
     fi
-    # If dest is already our wrapper, leave any existing .ensure-prior intact.
+
+    if [[ -L "$dest" ]]; then
+      if symlink_targets_our_githooks "$dest" "$hook"; then
+        # Link into this repo's .githooks — safe to discard (would recurse).
+        rm -f "$dest"
+      else
+        # Foreign symlink: preserve as prior without resolving/changing target.
+        cp -P "$dest" "$prior"
+        rm -f "$dest"
+      fi
+    elif [[ -f "$dest" ]] && ! is_ensure_wrapper "$dest"; then
+      if [[ -x "$dest" ]]; then
+        # Executable foreign hook: preserve mode exactly; chain later.
+        cp -a "$dest" "$prior"
+      fi
+      # Non-executable (disabled) foreign hooks are left unchained and replaced.
+    fi
+    # If dest is already our wrapper, leave any existing foreign .ensure-prior intact.
 
     # Write via temp + mv so we never follow a symlink into .githooks.
     # Resolve the invoking worktree at runtime (no embedded installer path).
@@ -178,12 +244,14 @@ fi
 
 run_hook() {
   if [[ "$hook_name" == "pre-push" ]]; then
-    printf '%s\n' "$HOOK_STDIN" | "$@"
+    # Here-string: prior hooks that close stdin early must not SIGPIPE us under pipefail.
+    "$@" <<<"$HOOK_STDIN"
   else
     "$@"
   fi
 }
 
+# Only chain an executable prior (disabled hooks stay disabled).
 if [[ -x "$prior" ]]; then
   run_hook "$prior" "$@"
 fi
