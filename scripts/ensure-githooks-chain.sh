@@ -352,7 +352,11 @@ set_configured_hooks_path() {
   fi
   # Worktree override only. Do NOT unset shared/local hooksPath — sibling
   # linked worktrees may still inherit that Cursor wiring as a fallback.
-  git config --worktree core.hooksPath "$value"
+  # Explicit status: callers may wrap us in `if` (errexit off in function body).
+  if ! git config --worktree core.hooksPath "$value"; then
+    echo "ensure-githooks-chain: failed to set worktree core.hooksPath=$value" >&2
+    return 1
+  fi
 }
 
 # Marker identifying wrappers owned by this script (do not clobber foreign hooks).
@@ -511,7 +515,17 @@ acquire_hooks_lock() {
 }
 
 release_hooks_lock() {
-  rm -rf "$LOCK_DIR"
+  local cur
+  # Never delete a lock held by another process (TOCTOU after our pid check).
+  if [[ -d "$LOCK_DIR" ]]; then
+    if [[ -f "$LOCK_DIR/pid" ]]; then
+      cur="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+      if [[ -n "$cur" && "$cur" != "$$" ]]; then
+        return 0
+      fi
+    fi
+    rm -rf "$LOCK_DIR"
+  fi
 }
 
 # Refuse dangerous common-hooks layouts before writing.
@@ -594,7 +608,8 @@ install_git_hooks_wrappers() {
 
     # Stage then atomic mv over dest — no unlink gap before replacement.
     tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")" || return 1
-    cat >"$tmp" <<'EOF'
+    # Explicit status: when install is called from `if`, errexit is off here.
+    if ! cat >"$tmp" <<'EOF'
 #!/usr/bin/env bash
 # @ensure-githooks-chain
 # Chain preserved common-dir hook (if any), then this worktree's .githooks.
@@ -656,6 +671,11 @@ if [[ ! -x "$target" ]]; then
 fi
 run_hook "$target" "$@"
 EOF
+    then
+      rm -f "$tmp"
+      echo "ensure-githooks-chain: failed to write wrapper staging file $tmp" >&2
+      return 1
+    fi
     chmod +x "$tmp" || {
       rm -f "$tmp"
       return 1
@@ -777,13 +797,9 @@ heal_cursor_agent_hooks() {
     done
   fi
 
-  # Point Cursor at the common-dir wrappers so *.ensure-prior still runs.
-  if ! printf '%s\n' "$git_hooks" >"$cursor_dir/.cursor-original-hooks-path"; then
-    echo "ensure-githooks-chain: failed to write $cursor_dir/.cursor-original-hooks-path" >&2
-    return 1
-  fi
-
   # Link only after validation. Re-check before each ln (TOCTOU).
+  # Write the marker *after* all links succeed so a mid-heal ln failure does not
+  # leave Cursor pointed at new wrappers with a partially updated link set.
   link_cursor_dispatcher() {
     local name="$1"
     if ! is_standard_git_hook_name "$name"; then
@@ -794,7 +810,11 @@ heal_cursor_agent_hooks() {
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$name" >&2
       return 1
     fi
-    ln -sfn .dispatcher "$cursor_dir/$name"
+    # Explicit status: called from `if !`, so errexit is off in this body.
+    if ! ln -sfn .dispatcher "$cursor_dir/$name"; then
+      echo "ensure-githooks-chain: failed to link $cursor_dir/$name -> .dispatcher" >&2
+      return 1
+    fi
   }
 
   for hook in pre-push commit-msg prepare-commit-msg; do
@@ -814,6 +834,12 @@ heal_cursor_agent_hooks() {
         return 1
       fi
     done
+  fi
+
+  # Point Cursor at the common-dir wrappers so *.ensure-prior still runs.
+  if ! printf '%s\n' "$git_hooks" >"$cursor_dir/.cursor-original-hooks-path"; then
+    echo "ensure-githooks-chain: failed to write $cursor_dir/.cursor-original-hooks-path" >&2
+    return 1
   fi
   return 0
 }
