@@ -5,17 +5,20 @@ set -euo pipefail
 
 # Drop inherited GIT_* so we cannot retarget another repo or inject config that
 # hides a foreign hooksPath (GIT_CONFIG_COUNT/KEY_*/VALUE_*/PARAMETERS, etc.).
-for _g in "${!GIT_@}"; do
+# Portable (Bash 3.2): do not rely on ${!GIT_@}.
+_git_vars="$(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p' || true)"
+for _g in $_git_vars; do
   unset "$_g" || true
 done
-unset _g
+unset _g _git_vars
 
 # Resolve the repo from this script's path so invocation cwd cannot retarget
-# another checkout (important under the mlv-wip umbrella).
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# another checkout (important under the mlv-wip umbrella). Clear CDPATH so a
+# relative cd cannot pick another scripts/ directory.
+script_dir="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Logical root for Cursor encoded-dir naming; physical for identity checks.
-root="$(cd "$script_dir/.." && pwd)"
-root_physical="$(cd "$script_dir/.." && pwd -P)"
+root="$(CDPATH= cd "$script_dir/.." && pwd)"
+root_physical="$(CDPATH= cd "$script_dir/.." && pwd -P)"
 if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "ensure-githooks-chain: $root is not a git work tree" >&2
   exit 1
@@ -25,12 +28,12 @@ if [[ -z "$toplevel" ]]; then
   echo "ensure-githooks-chain: refusing nested/unpacked copy (no show-toplevel; root='$root')" >&2
   exit 1
 fi
-toplevel_physical="$(cd "$toplevel" && pwd -P)"
+toplevel_physical="$(CDPATH= cd "$toplevel" && pwd -P)"
 if [[ "$toplevel_physical" != "$root_physical" ]]; then
   echo "ensure-githooks-chain: refusing nested/unpacked copy (toplevel='$toplevel' root='$root')" >&2
   exit 1
 fi
-cd "$root"
+CDPATH= cd "$root"
 
 githooks="$root/.githooks"
 # Use the common Git dir so linked worktrees (where .git is a file) still work.
@@ -41,6 +44,7 @@ git_dir="$(git -C "$root" rev-parse --git-dir)"
 [[ "$git_dir" == /* ]] || git_dir="$root/$git_dir"
 git_hooks="$git_common/hooks"
 agent_hooks_root="${CURSOR_AGENT_HOOKS_ROOT:-$HOME/.cursor/agent-hooks}"
+common_config="$git_common/config"
 
 if [[ ! -d "$githooks" ]]; then
   echo "ensure-githooks-chain: missing $githooks" >&2
@@ -75,44 +79,67 @@ is_linked_worktree() {
   [[ "$git_dir" != "$git_common" ]]
 }
 
-# Read a config key from the common/local file (not worktree scope). Returns
-# 0 if the key is present (even when value is empty), 1 if absent.
+# Read a key from local/common config only (never global/system/worktree-effective).
+# Returns 0 if present (even when value is empty), 1 if absent.
+# Refuses include-sourced keys that --local --unset-all cannot remove.
 get_local_config() {
-  local key="$1" out
-  if out="$(git config --local --get "$key" 2>/dev/null)"; then
-    printf '%s' "$out"
-    return 0
+  local key="$1" out origin origin_path
+  if ! out="$(git config --local --get "$key" 2>/dev/null)"; then
+    return 1
   fi
-  return 1
+  origin="$(git config --local --show-origin --get "$key" 2>/dev/null | head -1 | cut -f1)"
+  origin_path="${origin#file:}"
+  # Git often prints relative file:.git/config — normalize against $root.
+  if [[ "$origin_path" != /* ]]; then
+    origin_path="$root/$origin_path"
+  fi
+  origin_resolved="$(CDPATH= cd "$(dirname "$origin_path")" 2>/dev/null && pwd)/$(basename "$origin_path")"
+  case "$origin_resolved" in
+    "$common_config"|"$git_dir/config"|"$git_common/config")
+      printf '%s' "$out"
+      return 0
+      ;;
+    *)
+      echo "ensure-githooks-chain: refusing: $key comes from include/non-local file '$origin_path' (cannot safely unset)" >&2
+      return 2
+      ;;
+  esac
+}
+
+# Wipe dormant layout keys from config.worktree before enabling the extension
+# (that file is ignored until extensions.worktreeConfig is true).
+clear_dormant_worktree_layout_keys() {
+  local wt_cfg="$git_common/config.worktree"
+  [[ -f "$wt_cfg" ]] || return 0
+  git config --file "$wt_cfg" --unset-all core.bare 2>/dev/null || true
+  git config --file "$wt_cfg" --unset-all core.worktree 2>/dev/null || true
+  return 0
 }
 
 # Prefer worktree-scoped hooksPath so linked worktrees do not retarget each other.
-# Only migrate true-like core.bare and any shared core.worktree. Explicit
-# core.bare=false / empty is left in place (overrides a broader bare=true).
-# When enabling worktreeConfig, always overwrite stale keys in config.worktree
-# with the live shared values before unsetting shared keys.
+# Only migrate true-like core.bare and any shared core.worktree from local/common.
+# Explicit core.bare=false / empty stays put. Never treat global/system/worktree
+# effective values as shared.
 enable_worktree_config() {
   local cur bare_raw="" wtval="" bare_present=0 wt_present=0 bare_true=0 need_migrate=0
-  local wt_cfg
+  local wt_cfg rc
 
   cur="$(git config --local --get extensions.worktreeConfig 2>/dev/null || true)"
 
-  # Prefer local/common values; also catch shared keys only visible via includes
-  # by consulting effective config when local is absent.
-  if bare_raw="$(get_local_config core.bare)"; then
+  rc=0
+  bare_raw="$(get_local_config core.bare)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
     bare_present=1
-  elif bare_raw="$(git config --get core.bare 2>/dev/null)"; then
-    # Effective value from include — treat as shared needing care.
-    bare_present=1
-  else
-    bare_raw=""
+  elif [[ "$rc" -eq 2 ]]; then
+    return 1
   fi
-  if wtval="$(get_local_config core.worktree)"; then
+
+  rc=0
+  wtval="$(get_local_config core.worktree)" || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
     wt_present=1
-  elif wtval="$(git config --get core.worktree 2>/dev/null)"; then
-    wt_present=1
-  else
-    wtval=""
+  elif [[ "$rc" -eq 2 ]]; then
+    return 1
   fi
 
   if [[ "$bare_present" -eq 1 ]]; then
@@ -172,8 +199,9 @@ enable_worktree_config() {
       return 0
     fi
 
-    # Extension off: config.worktree is NOT live — always overwrite any stale
-    # keys there with the live shared values, then enable, then unset shared.
+    # Extension off: clear dormant layout keys, stage live shared values, enable,
+    # then unset shared. Never leave stale config.worktree as the only source.
+    clear_dormant_worktree_layout_keys
     wt_cfg="$git_common/config.worktree"
     touch "$wt_cfg"
     if [[ "$bare_true" -eq 1 ]]; then
@@ -210,6 +238,8 @@ enable_worktree_config() {
   if git_bool "${cur:-false}" || [[ "$cur" == "true" ]]; then
     return 0
   fi
+  # Enabling with no migration: still clear dormant layout keys first.
+  clear_dormant_worktree_layout_keys
   if ! git config --local extensions.worktreeConfig true; then
     echo "ensure-githooks-chain: failed to enable extensions.worktreeConfig" >&2
     return 1
@@ -358,6 +388,17 @@ same_file() {
   [[ "$(file_inode_id "$a")" == "$(file_inode_id "$b")" ]]
 }
 
+same_regular_content() {
+  local a="$1" b="$2"
+  [[ -f "$a" && ! -L "$a" && -f "$b" && ! -L "$b" ]] || return 1
+  cmp -s "$a" "$b"
+}
+
+# True when path exists as a filesystem entry (including dangling symlink).
+path_exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
 # True when link ultimately refers to this repo's .githooks/$hook.
 symlink_targets_our_githooks() {
   local link="$1" hook="$2" target expected="$githooks/$hook" joined
@@ -368,7 +409,7 @@ symlink_targets_our_githooks() {
   [[ "$target" == "$root/.githooks/$hook" ]] && return 0
 
   if [[ "$target" != /* ]]; then
-    joined="$(cd "$(dirname "$link")" && pwd)/$target"
+    joined="$(CDPATH= cd "$(dirname "$link")" && pwd)/$target"
   else
     joined="$target"
   fi
@@ -379,24 +420,65 @@ symlink_targets_our_githooks() {
 }
 
 # Replace $prior without following an existing prior symlink (cp -a would).
+# Does not remove prior until the copy succeeds into a temp name.
 replace_prior_with() {
-  local src="$1" preserve_symlink="${2:-0}"
-  rm -f "$prior"
+  local src="$1" preserve_symlink="${2:-0}" tmp
+  tmp="$(mktemp "$git_hooks/.${hook}.prior.XXXXXX")" || return 1
   if [[ "$preserve_symlink" == "1" ]]; then
-    cp -P "$src" "$prior"
+    if ! cp -P "$src" "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
   else
-    cp -a "$src" "$prior"
+    if ! cp -a "$src" "$tmp"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  fi
+  rm -f "$prior"
+  if ! mv -f "$tmp" "$prior"; then
+    rm -f "$tmp"
+    return 1
   fi
 }
 
 is_foreign_prior() {
   local f="$1" hook="$2"
-  [[ -e "$f" ]] || return 1
+  path_exists "$f" || return 1
   is_ensure_wrapper "$f" && return 1
   if [[ -L "$f" ]] && symlink_targets_our_githooks "$f" "$hook"; then
     return 1
   fi
   return 0
+}
+
+# Compatible when an existing foreign prior should be kept (not overwritten).
+prior_compatible_with_dest() {
+  local dest="$1" prior_path="$2"
+  same_file "$dest" "$prior_path" && return 0
+  same_regular_content "$dest" "$prior_path" && return 0
+  return 1
+}
+
+# Portable mkdir lock (Bash 3.2 / macOS; no flock / {fd} required).
+LOCK_DIR="$git_hooks/.ensure-githooks-chain.lock.d"
+acquire_hooks_lock() {
+  local i=0
+  mkdir -p "$git_hooks" || return 1
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    i=$((i + 1))
+    if [[ "$i" -ge 100 ]]; then
+      echo "ensure-githooks-chain: failed to acquire lock $LOCK_DIR" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+  printf '%s\n' "$$" >"$LOCK_DIR/pid" || true
+  return 0
+}
+
+release_hooks_lock() {
+  rm -rf "$LOCK_DIR"
 }
 
 # Refuse dangerous common-hooks layouts before writing.
@@ -410,27 +492,24 @@ if same_file "$git_hooks" "$githooks"; then
 fi
 
 install_git_hooks_wrappers() {
-  mkdir -p "$git_hooks"
-  local hook dest tmp prior lockfd
+  local hook dest tmp prior
 
-  # Serialize linked-worktree races on the shared hooks directory.
-  exec {lockfd}>"$git_hooks/.ensure-githooks-chain.lock"
-  if ! flock "$lockfd"; then
-    echo "ensure-githooks-chain: failed to lock $git_hooks" >&2
-    return 1
-  fi
+  mkdir -p "$git_hooks" || return 1
+  acquire_hooks_lock || return 1
 
   for hook in pre-push commit-msg; do
     dest="$git_hooks/$hook"
     prior="$git_hooks/${hook}.ensure-prior"
 
-    if [[ -d "$dest" && ! -L "$dest" ]]; then
-      echo "ensure-githooks-chain: refusing directory at $dest" >&2
+    # Refuse directory targets (including symlink-to-directory).
+    if [[ -d "$dest" ]]; then
+      echo "ensure-githooks-chain: refusing directory target at $dest" >&2
+      release_hooks_lock
       return 1
     fi
 
     # Drop priors that are actually our own wrappers (broken nested re-runs).
-    if [[ -e "$prior" ]]; then
+    if path_exists "$prior"; then
       if is_ensure_wrapper "$prior"; then
         rm -f "$prior"
       elif [[ -L "$prior" ]] && symlink_targets_our_githooks "$prior" "$hook"; then
@@ -442,31 +521,54 @@ install_git_hooks_wrappers() {
       if symlink_targets_our_githooks "$dest" "$hook"; then
         : # Will be replaced atomically by mv below (no early unlink).
       else
-        if is_foreign_prior "$prior" "$hook" && ! same_file "$dest" "$prior"; then
-          echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
-          return 1
+        if is_foreign_prior "$prior" "$hook"; then
+          if prior_compatible_with_dest "$dest" "$prior"; then
+            : # Keep existing prior; install wrapper over dest.
+          else
+            echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
+            release_hooks_lock
+            return 1
+          fi
+        else
+          replace_prior_with "$dest" 1 || {
+            echo "ensure-githooks-chain: failed to preserve foreign symlink $dest" >&2
+            release_hooks_lock
+            return 1
+          }
         fi
-        replace_prior_with "$dest" 1
       fi
     elif [[ -f "$dest" ]] && ! is_ensure_wrapper "$dest"; then
-      if is_foreign_prior "$prior" "$hook" && ! same_file "$dest" "$prior"; then
-        echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
-        return 1
+      if is_foreign_prior "$prior" "$hook"; then
+        if prior_compatible_with_dest "$dest" "$prior"; then
+          : # Keep existing prior.
+        else
+          echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
+          release_hooks_lock
+          return 1
+        fi
+      else
+        # Preserve foreign hooks (executable or disabled) with original mode.
+        replace_prior_with "$dest" 0 || {
+          echo "ensure-githooks-chain: failed to preserve foreign hook $dest" >&2
+          release_hooks_lock
+          return 1
+        }
       fi
-      # Preserve foreign hooks (executable or disabled) with original mode.
-      replace_prior_with "$dest" 0
     fi
     # If dest is already our wrapper, leave any existing foreign .ensure-prior intact.
 
     # Stage then atomic mv over dest — no unlink gap before replacement.
-    tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")"
+    tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")" || {
+      release_hooks_lock
+      return 1
+    }
     cat >"$tmp" <<'EOF'
 #!/usr/bin/env bash
 # @ensure-githooks-chain
 # Chain preserved common-dir hook (if any), then this worktree's .githooks.
 set -euo pipefail
 hook_name="$(basename "$0")"
-hooks_dir="$(cd "$(dirname "$0")" && pwd)"
+hooks_dir="$(CDPATH= cd "$(dirname "$0")" && pwd)"
 prior="$hooks_dir/${hook_name}.ensure-prior"
 
 HOOK_STDIN=""
@@ -488,13 +590,34 @@ run_hook() {
 }
 
 # Only chain an executable prior (disabled hooks stay disabled).
-# Invoke under the original hook basename so $0-based dispatchers keep working.
+# Run from hooks_dir via `bash -c` so $0 is ./$hook_name (basename + dirname
+# resolve next to sibling helpers). Per-invocation temp avoids races.
 if [[ -x "$prior" ]]; then
-  run_dir="$hooks_dir/.ensure-run"
-  mkdir -p "$run_dir"
-  rm -f "$run_dir/$hook_name"
-  ln -sfn "$prior" "$run_dir/$hook_name"
-  run_hook "$run_dir/$hook_name" "$@"
+  run_tmp="$hooks_dir/.${hook_name}.ensure-run.$$.$RANDOM"
+  cleanup_run_tmp() { rm -f "$run_tmp"; }
+  trap cleanup_run_tmp EXIT
+  if [[ -L "$prior" ]]; then
+    cp -P "$prior" "$run_tmp"
+  else
+    cp -a "$prior" "$run_tmp"
+  fi
+  chmod +x "$run_tmp" 2>/dev/null || true
+  (
+    CDPATH= cd "$hooks_dir"
+    script="./$(basename "$run_tmp")"
+    # $0 becomes ./$hook_name; source keeps dirname semantics under hooks_dir.
+    if [[ "$hook_name" == "pre-push" ]]; then
+      if [[ -n "$HOOK_STDIN" ]]; then
+        bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@" <<<"$HOOK_STDIN"
+      else
+        bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@" </dev/null
+      fi
+    else
+      bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@"
+    fi
+  )
+  cleanup_run_tmp
+  trap - EXIT
 fi
 
 wt="$(git rev-parse --show-toplevel 2>/dev/null)" || {
@@ -508,21 +631,41 @@ if [[ ! -x "$target" ]]; then
 fi
 run_hook "$target" "$@"
 EOF
-    chmod +x "$tmp"
-    mv -f "$tmp" "$dest"
+    chmod +x "$tmp" || {
+      rm -f "$tmp"
+      release_hooks_lock
+      return 1
+    }
+    mv -f "$tmp" "$dest" || {
+      rm -f "$tmp"
+      release_hooks_lock
+      return 1
+    }
   done
 
-  flock -u "$lockfd"
-  exec {lockfd}>&-
+  release_hooks_lock
+  return 0
 }
 
-# True when $cursor_dir/$hook is already a dispatcher link (or absent).
+# True when $cursor_dir/$1 is already a dispatcher link (or absent).
+# Assign hook before entry — same-line local init reuses caller's $hook in Bash.
 cursor_hook_is_dispatcher_or_absent() {
-  local hook="$1" entry="$cursor_dir/$hook" target
+  local hook
+  local entry
+  local target
+  hook="$1"
+  entry="$cursor_dir/$hook"
   [[ -e "$entry" || -L "$entry" ]] || return 0
   [[ -L "$entry" ]] || return 1
   target="$(readlink "$entry")"
   [[ "$target" == ".dispatcher" || "$target" == "$cursor_dir/.dispatcher" ]]
+}
+
+# True when a common-dir hook should be forwarded into Cursor (Git would run it).
+common_hook_is_active() {
+  local f="$1"
+  # Must exist and be executable after symlink resolution; dangling/non-exec skip.
+  [[ -e "$f" && -x "$f" && ! -d "$f" ]]
 }
 
 # Explicit status checks: when called from `if`, bash disables errexit for the
@@ -560,22 +703,14 @@ heal_cursor_agent_hooks() {
     return 1
   fi
 
-  # Abort before mutating when a non-dispatcher Cursor hook would be clobbered.
-  for hook in pre-push commit-msg prepare-commit-msg; do
+  # Abort before mutating when a non-dispatcher *git hook* would be clobbered.
+  # Skip Cursor sidecars (e.g. commit-msg.cursor.co-author) — we never rewrite them.
+  for hook in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
+      prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
+      pre-push pre-receive update post-receive post-update references-transaction \
+      push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman; do
     if ! cursor_hook_is_dispatcher_or_absent "$hook"; then
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$hook" >&2
-      return 1
-    fi
-  done
-  # Also refuse clobbering any other existing non-dispatcher entries.
-  for entry in "$cursor_dir"/*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    base="$(basename "$entry")"
-    case "$base" in
-      .dispatcher|.cursor-original-hooks-path) continue ;;
-    esac
-    if ! cursor_hook_is_dispatcher_or_absent "$base"; then
-      echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $entry" >&2
       return 1
     fi
   done
@@ -586,8 +721,8 @@ heal_cursor_agent_hooks() {
     return 1
   fi
 
-  # Link standard hooks plus any other executable hooks already in common-dir
-  # so switching to Cursor does not drop e.g. pre-commit.
+  # Link standard hooks plus any other *active* common-dir hooks so switching
+  # to Cursor does not drop e.g. pre-commit. Skip dangling/non-executable links.
   for hook in pre-push commit-msg prepare-commit-msg; do
     if ! ln -sfn .dispatcher "$cursor_dir/$hook"; then
       echo "ensure-githooks-chain: failed to link $cursor_dir/$hook" >&2
@@ -601,7 +736,7 @@ heal_cursor_agent_hooks() {
       case "$base" in
         *.ensure-prior|.ensure-*|*.lock|.*ensure*) continue ;;
       esac
-      [[ -x "$entry" || -L "$entry" ]] || continue
+      common_hook_is_active "$entry" || continue
       if ! ln -sfn .dispatcher "$cursor_dir/$base"; then
         echo "ensure-githooks-chain: failed to link $cursor_dir/$base" >&2
         return 1
@@ -620,28 +755,23 @@ if ! hooks_path_eligible_for_repair "$current_hooks_path"; then
   echo "ensure-githooks-chain: active hooksPath '$current_hooks_path' is foreign; leaving it unchanged (wrappers not installed)" >&2
   echo "ensure-githooks-chain: push.default=$(git config --local --get push.default)"
   echo "ensure-githooks-chain: core.hooksPath=$(git config --get --path core.hooksPath 2>/dev/null || echo '(none)')"
-  exit 0
-fi
-
-if ! install_git_hooks_wrappers; then
   exit 1
 fi
 
+# Call directly under set -e (not `if !`) so write failures abort the script.
+install_git_hooks_wrappers
+
 if [[ "$cursor_dir_exists" -eq 1 ]]; then
-  if heal_cursor_agent_hooks; then
-    if ! set_configured_hooks_path "$cursor_dir"; then
-      exit 1
-    fi
-  else
+  if ! heal_cursor_agent_hooks; then
     # Cursor dir exists but cannot be healed — do not bypass it via wrappers.
     echo "ensure-githooks-chain: Cursor heal failed; leaving core.hooksPath unchanged" >&2
     exit 1
   fi
+  # Outside `if` so set -e applies to hooksPath writes.
+  set_configured_hooks_path "$cursor_dir"
 else
   # No Cursor dir yet — point at common-dir wrappers (priors still chained).
-  if ! set_configured_hooks_path "$git_hooks"; then
-    exit 1
-  fi
+  set_configured_hooks_path "$git_hooks"
 fi
 
 echo "ensure-githooks-chain: push.default=$(git config --local --get push.default)"
