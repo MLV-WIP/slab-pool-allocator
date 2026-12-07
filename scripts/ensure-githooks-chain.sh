@@ -420,10 +420,11 @@ symlink_targets_our_githooks() {
 }
 
 # Replace $prior without following an existing prior symlink (cp -a would).
-# Does not remove prior until the copy succeeds into a temp name.
+# mktemp creates a regular file — remove it first so cp -P can write a symlink.
 replace_prior_with() {
   local src="$1" preserve_symlink="${2:-0}" tmp
   tmp="$(mktemp "$git_hooks/.${hook}.prior.XXXXXX")" || return 1
+  rm -f "$tmp"
   if [[ "$preserve_symlink" == "1" ]]; then
     if ! cp -P "$src" "$tmp"; then
       rm -f "$tmp"
@@ -463,9 +464,21 @@ prior_compatible_with_dest() {
 # Portable mkdir lock (Bash 3.2 / macOS; no flock / {fd} required).
 LOCK_DIR="$git_hooks/.ensure-githooks-chain.lock.d"
 acquire_hooks_lock() {
-  local i=0
+  local i=0 oldpid
   mkdir -p "$git_hooks" || return 1
   while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    # Reclaim stale lock if holder pid is dead / missing.
+    if [[ -f "$LOCK_DIR/pid" ]]; then
+      oldpid="$(tr -d ' \n' <"$LOCK_DIR/pid" 2>/dev/null || true)"
+      if [[ -n "$oldpid" ]] && ! kill -0 "$oldpid" 2>/dev/null; then
+        rm -rf "$LOCK_DIR"
+        continue
+      fi
+    elif [[ -d "$LOCK_DIR" ]]; then
+      # Empty/corrupt lock dir with no pid — reclaim.
+      rm -rf "$LOCK_DIR"
+      continue
+    fi
     i=$((i + 1))
     if [[ "$i" -ge 100 ]]; then
       echo "ensure-githooks-chain: failed to acquire lock $LOCK_DIR" >&2
@@ -496,6 +509,8 @@ install_git_hooks_wrappers() {
 
   mkdir -p "$git_hooks" || return 1
   acquire_hooks_lock || return 1
+  # Always release on interrupt / set -e abort (mkdir locks do not auto-drop).
+  trap 'release_hooks_lock' EXIT INT TERM HUP
 
   for hook in pre-push commit-msg; do
     dest="$git_hooks/$hook"
@@ -504,7 +519,6 @@ install_git_hooks_wrappers() {
     # Refuse directory targets (including symlink-to-directory).
     if [[ -d "$dest" ]]; then
       echo "ensure-githooks-chain: refusing directory target at $dest" >&2
-      release_hooks_lock
       return 1
     fi
 
@@ -526,13 +540,11 @@ install_git_hooks_wrappers() {
             : # Keep existing prior; install wrapper over dest.
           else
             echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
-            release_hooks_lock
             return 1
           fi
         else
           replace_prior_with "$dest" 1 || {
             echo "ensure-githooks-chain: failed to preserve foreign symlink $dest" >&2
-            release_hooks_lock
             return 1
           }
         fi
@@ -543,14 +555,12 @@ install_git_hooks_wrappers() {
           : # Keep existing prior.
         else
           echo "ensure-githooks-chain: refusing to replace existing foreign prior $prior" >&2
-          release_hooks_lock
           return 1
         fi
       else
         # Preserve foreign hooks (executable or disabled) with original mode.
         replace_prior_with "$dest" 0 || {
           echo "ensure-githooks-chain: failed to preserve foreign hook $dest" >&2
-          release_hooks_lock
           return 1
         }
       fi
@@ -558,10 +568,7 @@ install_git_hooks_wrappers() {
     # If dest is already our wrapper, leave any existing foreign .ensure-prior intact.
 
     # Stage then atomic mv over dest — no unlink gap before replacement.
-    tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")" || {
-      release_hooks_lock
-      return 1
-    }
+    tmp="$(mktemp "$git_hooks/.${hook}.ensure.XXXXXX")" || return 1
     cat >"$tmp" <<'EOF'
 #!/usr/bin/env bash
 # @ensure-githooks-chain
@@ -590,33 +597,26 @@ run_hook() {
 }
 
 # Only chain an executable prior (disabled hooks stay disabled).
-# Run from hooks_dir via `bash -c` so $0 is ./$hook_name (basename + dirname
-# resolve next to sibling helpers). Per-invocation temp avoids races.
+# Execute the prior (honor shebang) from the worktree cwd. Private run dir
+# named $hook_name preserves basename; sibling helpers are symlinked in so
+# dirname "$0" still finds them. Per-invocation dir avoids races.
 if [[ -x "$prior" ]]; then
-  run_tmp="$hooks_dir/.${hook_name}.ensure-run.$$.$RANDOM"
-  cleanup_run_tmp() { rm -f "$run_tmp"; }
-  trap cleanup_run_tmp EXIT
-  if [[ -L "$prior" ]]; then
-    cp -P "$prior" "$run_tmp"
-  else
-    cp -a "$prior" "$run_tmp"
-  fi
-  chmod +x "$run_tmp" 2>/dev/null || true
-  (
-    CDPATH= cd "$hooks_dir"
-    script="./$(basename "$run_tmp")"
-    # $0 becomes ./$hook_name; source keeps dirname semantics under hooks_dir.
-    if [[ "$hook_name" == "pre-push" ]]; then
-      if [[ -n "$HOOK_STDIN" ]]; then
-        bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@" <<<"$HOOK_STDIN"
-      else
-        bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@" </dev/null
-      fi
-    else
-      bash -c 'script="$1"; shift; source "$script"' "./$hook_name" "$script" "$@"
-    fi
-  )
-  cleanup_run_tmp
+  prior_abs="$(CDPATH= cd "$(dirname "$prior")" && pwd)/$(basename "$prior")"
+  run_dir="$(mktemp -d "$hooks_dir/.ensure-run.XXXXXX")"
+  cleanup_run_dir() { rm -rf "$run_dir"; }
+  trap cleanup_run_dir EXIT
+  # Symlink sibling helpers (not our wrappers / priors / locks).
+  for _sib in "$hooks_dir"/*; do
+    [[ -e "$_sib" || -L "$_sib" ]] || continue
+    _base="$(basename "$_sib")"
+    case "$_base" in
+      pre-push|commit-msg|*.ensure-prior|.ensure-*|*.lock|.*ensure*) continue ;;
+    esac
+    ln -s "$_sib" "$run_dir/$_base"
+  done
+  ln -sfn "$prior_abs" "$run_dir/$hook_name"
+  run_hook "$run_dir/$hook_name" "$@"
+  cleanup_run_dir
   trap - EXIT
 fi
 
@@ -633,17 +633,16 @@ run_hook "$target" "$@"
 EOF
     chmod +x "$tmp" || {
       rm -f "$tmp"
-      release_hooks_lock
       return 1
     }
     mv -f "$tmp" "$dest" || {
       rm -f "$tmp"
-      release_hooks_lock
       return 1
     }
   done
 
   release_hooks_lock
+  trap - EXIT INT TERM HUP
   return 0
 }
 
@@ -707,8 +706,9 @@ heal_cursor_agent_hooks() {
   # Skip Cursor sidecars (e.g. commit-msg.cursor.co-author) — we never rewrite them.
   for hook in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit \
       prepare-commit-msg commit-msg post-commit pre-rebase post-checkout post-merge \
-      pre-push pre-receive update post-receive post-update references-transaction \
-      push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman; do
+      pre-push pre-receive update post-receive post-update reference-transaction \
+      push-to-checkout pre-auto-gc post-rewrite sendemail-validate fsmonitor-watchman \
+      post-index-change proc-receive; do
     if ! cursor_hook_is_dispatcher_or_absent "$hook"; then
       echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$hook" >&2
       return 1
@@ -722,10 +722,19 @@ heal_cursor_agent_hooks() {
   fi
 
   # Link standard hooks plus any other *active* common-dir hooks so switching
-  # to Cursor does not drop e.g. pre-commit. Skip dangling/non-executable links.
+  # to Cursor does not drop e.g. pre-commit. Before each ln, refuse clobbering
+  # a non-dispatcher Cursor entry (covers names outside the fixed list too).
+  link_cursor_dispatcher() {
+    local name="$1"
+    if ! cursor_hook_is_dispatcher_or_absent "$name"; then
+      echo "ensure-githooks-chain: refusing to overwrite non-dispatcher Cursor hook $cursor_dir/$name" >&2
+      return 1
+    fi
+    ln -sfn .dispatcher "$cursor_dir/$name"
+  }
+
   for hook in pre-push commit-msg prepare-commit-msg; do
-    if ! ln -sfn .dispatcher "$cursor_dir/$hook"; then
-      echo "ensure-githooks-chain: failed to link $cursor_dir/$hook" >&2
+    if ! link_cursor_dispatcher "$hook"; then
       return 1
     fi
   done
@@ -734,11 +743,10 @@ heal_cursor_agent_hooks() {
       [[ -e "$entry" || -L "$entry" ]] || continue
       base="$(basename "$entry")"
       case "$base" in
-        *.ensure-prior|.ensure-*|*.lock|.*ensure*) continue ;;
+        *.ensure-prior|.ensure-*|*.lock|.*ensure*|*.sample|*.cursor.*) continue ;;
       esac
       common_hook_is_active "$entry" || continue
-      if ! ln -sfn .dispatcher "$cursor_dir/$base"; then
-        echo "ensure-githooks-chain: failed to link $cursor_dir/$base" >&2
+      if ! link_cursor_dispatcher "$base"; then
         return 1
       fi
     done
