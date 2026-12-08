@@ -27,6 +27,7 @@ to weaken them.
 ## Table of contents
 
 - [How to read this guide](#how-to-read-this-guide)
+  - [Reading path (short tour)](#reading-path-short-tour)
 - [What is a pool, and why use one?](#what-is-a-pool-and-why-use-one)
 - [What is a slab, and why use one?](#what-is-a-slab-and-why-use-one)
 - [How this library composes them](#how-this-library-composes-them)
@@ -58,6 +59,45 @@ Suggested path:
 You can also skim sections out of order. Each section tries to stand alone with
 a short “why it matters” and a pointer into API or IMPLEMENTATION when you want
 mechanics.
+
+### Reading path (short tour)
+
+A compact tour of the ideas that matter most in production use of this library
+(and as a checklist when auditing or teaching from the repo). Links stay inside
+spa/mlvlib docs and demos — not a separate course outline.
+
+1. [What is a pool, and why use one?](#what-is-a-pool-and-why-use-one) — named
+   lifetime / isolation domain  
+2. [What is a slab, and why use one?](#what-is-a-slab-and-why-use-one) — fixed-size
+   recycling (orthogonal to “pool”)  
+3. [How this library composes them](#how-this-library-composes-them) — hierarchy
+   Pool → Slab → Block → Slot; Item vs user pointer  
+4. [Size classes & fragmentation](#size-classes--fragmentation) — footprint +
+   alignment classes, not bare `sizeof(T)`  
+5. [Headers beside the payload](#headers-beside-the-payload) — free recovers
+   layout without a caller size  
+6. [Slots, bitsets, and growth](#slots-bitsets-and-growth) — freemaps, durable
+   Block indices, trim shells  
+7. [Finding a pointer’s owning Block](#finding-a-pointers-owning-block) — O(1)
+   verified hints vs cold fallback  
+8. [Locking & contention](#locking--contention) — lock-free Pool routing;
+   per-Shard locks; `SpinLock` lives in **mlvlib**  
+9. [RAII on a custom pool](#raii-on-a-custom-pool) — orderly vs arena;
+   `PoolLifetimeToken` vs `PoolHandle` ([API](API.md#poollifetimetoken-vs-poolhandle))  
+10. [Choosing a memory strategy](#choosing-a-memory-strategy) — when *not* to use
+    a pool; bump peer deferred  
+11. [IMPLEMENTATION — Future work](IMPLEMENTATION.md#future-work) — Done /
+    Deferred / Abandoned backlog (measure-gated)  
+
+**Runnable companions** (after `make demo`):
+
+| Demo | Illuminates |
+|------|-------------|
+| [`demo_hello_unique`](../demos/demo_hello_unique.cpp) | Minimal `Pool` + `make_pool_unique` |
+| [`demo_token_vs_handle`](../demos/demo_token_vs_handle.cpp) | Token vs handle pins / heap retire |
+| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly RAII vs arena `~Pool` |
+
+Vocabulary lock: [terminology-glossary.md](terminology-glossary.md).
 
 ---
 

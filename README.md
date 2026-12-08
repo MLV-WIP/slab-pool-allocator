@@ -160,6 +160,8 @@ int main() {
 [`demos/demo_token_vs_handle.cpp`](demos/demo_token_vs_handle.cpp),
 [`demos/demo_orderly_vs_arena.cpp`](demos/demo_orderly_vs_arena.cpp). Hierarchy:
 [CONCEPTS — How this library composes them](docs/CONCEPTS.md#how-this-library-composes-them).
+Short concept tour:
+[CONCEPTS — Reading path](docs/CONCEPTS.md#reading-path-short-tour).
 
 ### Basic Usage
 
