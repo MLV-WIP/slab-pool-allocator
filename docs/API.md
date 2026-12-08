@@ -278,9 +278,9 @@ One comparison — no new types. Prefer the row that matches your ownership stor
 
 | | **`PoolLifetimeToken`** | **`PoolHandle`** |
 |--|-------------------------|------------------|
-| **What it pins** | `block_refs` only | `handle_refs` (and can mint tokens) |
+| **What it pins** | `block_refs` only | **`block_refs` and `handle_refs`** (`PoolHandle::retain`); can also mint tokens |
 | **Typical source** | `pool.lifetime_token()` / factories & deleters | `pool.handle()` or `PoolHandle::create()` |
-| **Keeps empty heap pool alive?** | No | Yes (`create()` marks heap-owned) |
+| **Keeps empty heap pool alive?** | No | Yes — `handle_refs` (+ heap-owned from `create()`) |
 | **After arena `~Pool`** | Control block stays readable; `alive()` false; deleters no-op | `get()` nullptr once dead; drop handles after teardown |
 | **When to use** | Smart-pointer / `PoolAllocator` pin over a stack or handle-owned pool | Share a domain across APIs; optional heap domain that retires when idle |
 

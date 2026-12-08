@@ -147,9 +147,12 @@ Ten lines: a stack `Pool` and RAII via `make_pool_unique`. Prefer this over raw
 struct Widget { explicit Widget(int v) : value(v) {} int value; };
 
 int main() {
-    spallocator::Pool pool;  // DefaultSlabLock (thread-safe)
+    // DefaultSlabLock is thread-safe by default (spinlock/mutex).
+    // LOCK_POLICY=null / NullLock is single-threaded only.
+    spallocator::Pool pool;
     auto w = spallocator::make_pool_unique<Widget>(pool, 42);
-    return w->value;  // ~unique_pool_ptr → ~Widget → slot returned; then ~pool
+    (void)w->value;
+    return 0;  // ~unique_pool_ptr → ~Widget → slot returned; then ~pool
 }
 ```
 
