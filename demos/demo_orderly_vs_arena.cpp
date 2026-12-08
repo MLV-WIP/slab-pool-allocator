@@ -5,9 +5,9 @@
 using namespace spallocator;
 
 struct Tip {
-    explicit Tip(int tag) : tag(tag) { println("Tip({}) ctor", tag); }
+    explicit Tip(int t) : tag(t) { println("Tip({}) ctor", tag); }
     ~Tip() { println("Tip({}) dtor", tag); }
-    int tag;  // alignof >= 4 (Pool rejects weaker alignments)
+    int tag = 0;  // POD default; alignof >= 4 (Pool rejects weaker alignments)
 };
 
 int main() {
@@ -25,8 +25,12 @@ int main() {
             Pool pool;
             leak = make_pool_unique<Tip>(pool, 2);
         }  // ~pool first — Tip dtor skipped; deleter will no-op
-        println("after ~pool, pointer still held (arena); resetting");
+        // Deleter still holds a PoolLifetimeToken; alive() is false after ~pool.
+        // Do not dereference leak here — the Tip storage was reclaimed with ~pool.
+        println("after ~pool: unique still held; token.alive()={}",
+                leak.get_deleter().token.alive());
         leak.reset();  // no ~Tip; pool already dead
+        println("after reset: unique empty");
     }
     return 0;
 }

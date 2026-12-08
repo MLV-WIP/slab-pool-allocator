@@ -7,15 +7,20 @@ using namespace spallocator;
 struct Widget {
     explicit Widget(int v) : value(v) { println("Widget({}) constructed", value); }
     ~Widget() { println("Widget({}) destroyed", value); }
-    int value;
+    int value = 0;
 };
 
 int main() {
-    Pool pool;
+    PoolLifetimeToken observe;  // outlives the Pool so we can report dead after ~pool
     {
-        auto w = make_pool_unique<Widget>(pool, 42);
-        println("value={}", w->value);
-    }  // ~Widget → slot returned
-    println("pool still alive; exiting");
+        Pool pool;
+        observe = pool.lifetime_token();
+        {
+            auto w = make_pool_unique<Widget>(pool, 42);
+            println("value={}", w->value);
+        }  // ~Widget → slot returned
+        println("inner scope exited; pool still alive={}", observe.alive());
+    }  // ~pool
+    println("pool destructed; token.alive()={}", observe.alive());
     return 0;
 }
