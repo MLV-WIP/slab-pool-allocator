@@ -124,6 +124,9 @@ to `allocate` / `make_pool_*` / `PoolAllocator`, destroy it when the unit of
 work (or the service component) is done. What happens *inside* each size class
 is the slab story below.
 
+**Takeaway:** a pool names a *lifetime / isolation domain*; layout strategy is a
+separate choice inside that domain.
+
 API: [API.md — Pool](API.md#pool).
 
 ---
@@ -183,12 +186,23 @@ API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 ## How this library composes them
 
-```text
-  Pool                            ← lifetime / routing / isolation boundary (lock-free routing)
-    ├── Slab<16|32|64|128, Lock>  ← size-class engine per alignment ladder (runtime elem_size)
-    │     └── Block → Slot
-    └── SlabProxy                 ← oversized: system new[] / delete[] (no Block/Slot recycle)
+```mermaid
+flowchart TB
+  Pool["Pool — lifetime / routing / isolation"]
+  Slab["Slab&lt;Alignment, Lock&gt; — size-class engine"]
+  Proxy["SlabProxy — oversized new[] / delete[]"]
+  Block["Block — mapped chunk + freemap"]
+  Slot["Slot — fixed cell / slot base"]
+  User["user pointer = slot base + header"]
 
+  Pool --> Slab
+  Pool --> Proxy
+  Slab --> Block
+  Block --> Slot
+  Slot --> User
+```
+
+```text
   Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
   User pointer (Pool::allocate) = slot base + header.
 ```
@@ -208,6 +222,9 @@ memory for this request handler” is primarily a **pool** concern.
 The sections below (size classes, bitsets, address lookup) describe slab
 mechanics and how the pool *routes* into them — not a single blended “slab pool”
 abstraction.
+
+**Takeaway:** Pool → Slab → Block → Slot is the locked stack; Item is the slab
+slot base, not the pointer callers free.
 
 ---
 
@@ -271,7 +288,10 @@ Alignment is part of the size-class story:
   a stricter align while the header still fits in front.  
 - Higher alignment-class **engines** are installed with the Pool; **Blocks** on
   those ladders often map on first use (class 128 stays cold — no first-block
-  prealloc by default; prealloc knobs control warm start).  
+  prealloc by default; prealloc knobs control warm start).
+
+**Takeaway:** reason in *footprint* (user size + header) and alignment class —
+not bare `sizeof(T)` alone.  
 
 Contracts for `allocate(size, alignment)`: [API.md — Pool](API.md#pool).
 
@@ -359,6 +379,9 @@ Byte-level layout (including the align-128 `0x90` tag): [IMPLEMENTATION.md — M
 headers, network packet headers, and database row headers all trade a few hidden
 bytes for a simpler (and faster) public operation, and packing hints into
 existing alignment padding gets O(1) lookup with zero extra memory footprint.
+
+**Takeaway:** free recovers size and layout from bytes *beside* the user
+pointer — never trust the caller to pass size correctly.
 
 ---
 
@@ -448,6 +471,9 @@ Bitsets remain the occupancy source of truth; the cursor only changes where the
 search starts. A freelist is the usual next step if profiles still show scan
 cost — see IMPLEMENTATION Future Work.
 
+**Takeaway:** durable Block indices + per-Block freemaps keep free O(1) when
+headers carry verified routing hints; freelists stay measure-gated.
+
 ---
 
 ## Finding a pointer’s owning Block
@@ -480,6 +506,9 @@ flipping a neighboring object’s freemap bit.
 trade-off: get O(1) speed in the common case without losing full validation or
 forcing every caller (such as 8-byte-aligned allocations) to pay a bigger
 header.
+
+**Takeaway:** hints accelerate free; verification keeps them from becoming a
+forgery attack surface.
 
 ---
 
@@ -546,8 +575,16 @@ This project’s `SpinLock` escalates:
 **RAII:** prefer `std::scoped_lock` / `std::unique_lock` over bare `lock()` /
 `unlock()` so an exception cannot leave the lock held.
 
+`SpinLock` is provided by the **mlvlib** submodule — not under `spallocator::` —
+so the same primitive can be reused outside this allocator. Protocol details
+(including the 3-state futex redesign) live in mlvlib docs; this guide only
+covers *why* a short-section lock fits Pool/Slab critical sections.
+
 API: [mlvlib API — SpinLock](../mlvlib/docs/API.md#spinlock).  
 Correctness deep dive: [SpinLock Analysis](../mlvlib/docs/deepdive/SpinLock_Analysis.md).
+
+**Takeaway:** lock-free Pool routing + per-Shard locks (and optional shards /
+`try_lock` hopping) beat one big Pool mutex for mixed size-class traffic.
 
 ### Happens-before (intuition)
 
@@ -574,6 +611,9 @@ Widget* w = new (p) Widget(args...);
 Matching every `allocate` with a `deallocate`, and every placement `new` with a
 destructor call, is easy to get wrong once real control flow appears.
 
+Prefer [`demos/demo_hello_unique.cpp`](../demos/demo_hello_unique.cpp) over the
+raw path above for objects that need `~T()`.
+
 ### RAII restores the pairing
 
 **Resource Acquisition Is Initialization:** the object’s lifetime *is* the
@@ -594,6 +634,10 @@ stack arrays and `delete[]`, so dependents tear down safely.
 arena (pool first — bulk reclaim; documented destructor-skip for
 `unique_pool_ptr`). Details:
 [IMPLEMENTATION.md — Pool lifetime](IMPLEMENTATION.md#pool-lifetime-controlblock--poolhandle).
+Side-by-side demo: [`demos/demo_orderly_vs_arena.cpp`](../demos/demo_orderly_vs_arena.cpp).
+
+**Takeaway:** pair every pool allocation with RAII; pick orderly vs arena
+deliberately — arena skips `~T()` on leftover `unique_pool_ptr`s by design.
 
 ### Finalization vs reclamation
 
@@ -718,6 +762,9 @@ This is the same rule as any shared mutable object — not a gap in `isAlive()`.
    cross-thread member access without a protocol.  
 
 API contracts and snippets: [mlvlib API — LifetimeObserver](../mlvlib/docs/API.md#lifetimeobserver).
+
+**Takeaway:** `LifetimeObserver` answers liveness without ownership; it lives in
+**mlvlib**, not inside `Pool`.
 
 ---
 

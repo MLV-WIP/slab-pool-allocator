@@ -114,6 +114,9 @@ Sources live in `demos/`. After `make`:
 
 | Program | Source | What it shows |
 |---------|--------|----------------|
+| `demo_hello_unique` | `demos/demo_hello_unique.cpp` | Minimal `Pool` + `make_pool_unique` (≤30 lines) |
+| `demo_token_vs_handle` | `demos/demo_token_vs_handle.cpp` | `PoolLifetimeToken` vs `PoolHandle::create()` |
+| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly RAII vs arena `~Pool` side-by-side |
 | `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | `make_pool_shared`, sharing, `PoolAllocator` with `std::vector` |
 | `demo_pool_pmr` | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
 | `demo_tidy_surface` | `demos/demo_tidy_surface.cpp` | gtest-free API surface (clang-tidy TU + coverage companion) |
@@ -132,6 +135,29 @@ make demo
 ./obj/demo_pool_pmr
 ```
 
+### Hello (minimal)
+
+Ten lines: a stack `Pool` and RAII via `make_pool_unique`. Prefer this over raw
+`allocate` / `deallocate` for objects with destructors. Runnable twin:
+[`demos/demo_hello_unique.cpp`](demos/demo_hello_unique.cpp).
+
+```cpp
+#include "spallocator/spallocator.hpp"
+
+struct Widget { explicit Widget(int v) : value(v) {} int value; };
+
+int main() {
+    spallocator::Pool pool;  // DefaultSlabLock (thread-safe)
+    auto w = spallocator::make_pool_unique<Widget>(pool, 42);
+    return w->value;  // ~unique_pool_ptr → ~Widget → slot returned; then ~pool
+}
+```
+
+`PoolLifetimeToken` vs `PoolHandle`, and orderly vs arena teardown:
+[`demos/demo_token_vs_handle.cpp`](demos/demo_token_vs_handle.cpp),
+[`demos/demo_orderly_vs_arena.cpp`](demos/demo_orderly_vs_arena.cpp). Hierarchy:
+[CONCEPTS — How this library composes them](docs/CONCEPTS.md#how-this-library-composes-them).
+
 ### Basic Usage
 
 ```cpp
@@ -140,7 +166,7 @@ make demo
 int main() {
     spallocator::Pool pool;  // Thread-safe by default
 
-    // Raw allocation
+    // Raw allocation (user pointer — not a slot base; see docs/API.md)
     std::byte* ptr = pool.allocate(128);
     // ... use memory ...
     pool.deallocate(ptr);
@@ -162,6 +188,26 @@ int main() {
 ```
 
 ## Architecture
+
+### Hierarchy
+
+```mermaid
+flowchart TB
+  Pool["Pool — lifetime / routing / isolation domain"]
+  Slab["Slab&lt;Alignment, Lock&gt; — size-class engine"]
+  Proxy["SlabProxy — oversized new[] / delete[]"]
+  Block["Block — mapped chunk + SlotFreemap"]
+  Slot["Slot — fixed cell / slot base"]
+  User["user pointer = slot base + header"]
+
+  Pool --> Slab
+  Pool --> Proxy
+  Slab --> Block
+  Block --> Slot
+  Slot --> User
+```
+
+Locked vocabulary: [terminology-glossary.md](docs/terminology-glossary.md).
 
 ### Core Components
 
