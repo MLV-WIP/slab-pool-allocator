@@ -236,7 +236,8 @@ TESTER_SRC := $(TESTDIR)/tester.cpp
 TESTER_TARGET := tester
 TESTER_DEPFILE := $(OBJDIR)/$(TESTER_TARGET).d
 
-DEMO_NAMES := demo_hello_unique demo_token_vs_handle demo_orderly_vs_arena \
+DEMO_NAMES := demo_hello_unique demo_unique_move demo_shared_minimal \
+	demo_token_vs_handle demo_orderly_vs_arena demo_exception_array \
 	demo_spalloc_shared_ptr demo_pool_pmr demo_tidy_surface
 DEMO_TARGETS := $(addprefix $(OBJDIR)/,$(DEMO_NAMES))
 # Coverage + clang-tidy entry point (gtest-free feature surface).

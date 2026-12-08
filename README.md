@@ -114,10 +114,13 @@ Sources live in `demos/`. After `make`:
 
 | Program | Source | What it shows |
 |---------|--------|----------------|
-| `demo_hello_unique` | `demos/demo_hello_unique.cpp` | Minimal `Pool` + `make_pool_unique` (≤30 lines) |
+| `demo_hello_unique` | `demos/demo_hello_unique.cpp` | Minimal `Pool` + `make_pool_unique` (RAII pairing) |
+| `demo_unique_move` | `demos/demo_unique_move.cpp` | Exclusive ownership *moves* across a call boundary |
+| `demo_shared_minimal` | `demos/demo_shared_minimal.cpp` | `make_pool_shared` + `use_count` |
 | `demo_token_vs_handle` | `demos/demo_token_vs_handle.cpp` | `PoolLifetimeToken` vs `PoolHandle::create()` |
-| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly RAII vs arena `~Pool` side-by-side |
-| `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | `make_pool_shared`, sharing, `PoolAllocator` with `std::vector` |
+| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly RAII vs arena `~Pool` (deleter / liveness) |
+| `demo_exception_array` | `demos/demo_exception_array.cpp` | Array factory strong guarantee (throw mid-construct) |
+| `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | Longer shared + `PoolAllocator` / `vector` walkthrough |
 | `demo_pool_pmr` | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
 | `demo_tidy_surface` | `demos/demo_tidy_surface.cpp` | gtest-free API surface (clang-tidy TU + coverage companion) |
 

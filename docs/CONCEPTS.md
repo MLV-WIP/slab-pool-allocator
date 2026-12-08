@@ -93,9 +93,12 @@ spa/mlvlib docs and demos — not a separate course outline.
 
 | Demo | Illuminates |
 |------|-------------|
-| [`demo_hello_unique`](../demos/demo_hello_unique.cpp) | Minimal `Pool` + `make_pool_unique` |
+| [`demo_hello_unique`](../demos/demo_hello_unique.cpp) | Minimal `Pool` + `make_pool_unique` (RAII pairing) |
+| [`demo_unique_move`](../demos/demo_unique_move.cpp) | Exclusive ownership moves across a call |
+| [`demo_shared_minimal`](../demos/demo_shared_minimal.cpp) | Shared ownership / `use_count` |
 | [`demo_token_vs_handle`](../demos/demo_token_vs_handle.cpp) | Token vs handle pins / heap retire |
-| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly RAII vs arena `~Pool` |
+| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly vs arena; deleter observes liveness |
+| [`demo_exception_array`](../demos/demo_exception_array.cpp) | Array factory strong guarantee |
 
 Vocabulary lock: [terminology-glossary.md](terminology-glossary.md).
 
