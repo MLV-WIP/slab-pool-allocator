@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Enforce Conventional Commits via the shared release-tooling commitlint config.
 # Enable with: git config core.hooksPath .githooks
+# Cursor-safe path: ./scripts/ensure-githooks-chain.sh (chains through agent-hooks).
 #
 # Prefers a sibling checkout of MLV-WIP/release-tooling; otherwise uses npx
 # against the GitHub repo (requires network on first use).
@@ -20,12 +21,19 @@ if ! command -v npx >/dev/null 2>&1; then
   exit 1
 fi
 
-TOOLING_REF="${RELEASE_TOOLING_REF:-v1.0.0}"
+# Pin ≥21.2.1 so @commitlint/read uses @conventional-changelog/git-client
+# (drops deprecated git-raw-commits). Keep aligned with release-tooling.
+COMMITLINT_CLI_PKG="@commitlint/cli@^21.2.1"
+COMMITLINT_CONFIG_PKG="@commitlint/config-conventional@^21.2.1"
+
+# Cache fallback pin: published release-tooling tag. Bump to v1.4.0 after that
+# tag exists (push-range CI + commitlint 21.x). Sibling checkout always wins.
+TOOLING_REF="${RELEASE_TOOLING_REF:-v1.3.0}"
 SIBLING="$(dirname "$root")/release-tooling"
 CONFIG_FROM_SIBLING="$SIBLING/commitlint.config.cjs"
 
 if [[ -f "$CONFIG_FROM_SIBLING" ]]; then
-  npx --yes -p @commitlint/cli -p @commitlint/config-conventional \
+  npx --yes -p "$COMMITLINT_CLI_PKG" -p "$COMMITLINT_CONFIG_PKG" \
     commitlint --config "$CONFIG_FROM_SIBLING" --edit "$msg_file"
   exit 0
 fi
@@ -55,5 +63,5 @@ EOF
   exit 1
 fi
 
-npx --yes -p @commitlint/cli -p @commitlint/config-conventional \
+npx --yes -p "$COMMITLINT_CLI_PKG" -p "$COMMITLINT_CONFIG_PKG" \
   commitlint --config "$CACHE/commitlint.config.cjs" --edit "$msg_file"
