@@ -14,7 +14,7 @@ A memory **pool** (disposable / isolatable allocation domain) backed by **slabs*
 ```
 spallocator/          # header-only allocator library
 mlvlib/               # git submodule — general utils (SpinLock, NullLock, lock_traits, LifetimeObserver, helpers)
-docs/                 # API.md, CONCEPTS.md, IMPLEMENTATION.md, terminology-glossary.md
+docs/                 # API.md, CONCEPTS.md, IMPLEMENTATION.md, terminology-glossary.md, allocator-comparison-matrix.md
 test/                 # Google Test suite (tester.cpp)
 demos/                # example programs
 bench/                # on-demand allocator comparison (`make bench`)
@@ -281,6 +281,7 @@ header. Details in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#memory-layout
 | **[docs/CONCEPTS.md](docs/CONCEPTS.md)** | Conceptual / learning-oriented guide (pools, slabs, lifetime patterns, teaching path) |
 | **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)** | Architecture, design trade-offs, and production readiness |
 | **[docs/terminology-glossary.md](docs/terminology-glossary.md)** | Locked Pool / Slab / Block / Slot vocabulary |
+| **[docs/allocator-comparison-matrix.md](docs/allocator-comparison-matrix.md)** | Research note: libc / drop-in heaps / bump arenas vs this Pool/Slab domain |
 | **[SpinLock Analysis](mlvlib/docs/deepdive/SpinLock_Analysis.md)** | SpinLock correctness and performance deep dive (linked from IMPLEMENTATION) |
 
 The repo-root [`IMPLEMENTATION.md`](IMPLEMENTATION.md) redirects here. Source headers also carry design comments.

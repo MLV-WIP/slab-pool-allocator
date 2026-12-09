@@ -901,6 +901,10 @@ that meets the workload; re-check after compiler or standard-library upgrades.
 If profiling cannot show a win over the standard library (or over `std::pmr`
 pool resources) for your sizes and thread model, stay with the standard tools.
 
+For a side-by-side landscape (libc / jemalloc / mimalloc / snmalloc / bump
+arenas and peers vs this Pool/Slab domain), see
+[allocator-comparison-matrix.md](allocator-comparison-matrix.md).
+
 ### How this library maps to common teaching patterns
 
 Patrice Roy's *C++ Memory Management* (Packt, 2025) walks several patterns that
@@ -946,6 +950,7 @@ Locked stack: **Pool** → **Slab** (size-class engine) → **Block** (mapped ch
 ## Further reading
 
 - [terminology-glossary.md](terminology-glossary.md) — locked Pool / Slab / Block / Slot vocabulary  
+- [allocator-comparison-matrix.md](allocator-comparison-matrix.md) — GP heaps / bump arenas vs Pool/Slab domain (research note)  
 - Patrice Roy - *C++ Memory Management* (Packt, 2025), especially Ch. 10
   (arenas / chunked pools), Ch. 11 (deferred reclamation), and Ch. 14
   (traditional allocators and PMR). Sample code:
