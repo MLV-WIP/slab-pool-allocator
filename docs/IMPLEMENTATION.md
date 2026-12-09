@@ -8,6 +8,7 @@ engineers integrating or extending the allocator.
 | [API.md](API.md) | Contracts, parameters, snippets |
 | [CONCEPTS.md](CONCEPTS.md) | Learning / conceptual narrative (pool ≠ slab) |
 | [terminology-glossary.md](terminology-glossary.md) | Locked Pool → Slab → Block → Slot vocabulary |
+| [allocator-comparison-matrix.md](allocator-comparison-matrix.md) | Research note: landscape features / techniques / fit (not a backlog) |
 | This file | How the pieces are built and why |
 | [README](../README.md) | Build, test, demos |
 | [SpinLock Analysis](../mlvlib/docs/deepdive/SpinLock_Analysis.md) | Lock correctness deep dive (mlvlib) |
