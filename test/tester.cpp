@@ -4791,6 +4791,258 @@ TEST(PoolApiBoundaryTest, ConcurrentTrimWhileAllocating)
 }
 
 
+// MWL-16 Scenario A: ≥2 shared domains under concurrent cross-thread traffic.
+// Four adjacent stack Pools + N workers rotating/randomizing pool_id; sentinel
+// integrity; wrong-pool try_deallocate must fail closed; rotating trim.
+TEST(PoolApiBoundaryTest, FourPoolMultiThreadDomainIsolation)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    constexpr std::size_t kPools = 4;
+    Pool pools[kPools];
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+    constexpr int kOps = 1200;
+
+    struct LiveAcrossPool
+    {
+        std::size_t pool_id{0};
+        std::byte* ptr{nullptr};
+        std::size_t size{0};
+        std::uint8_t tag{0};
+    };
+
+    FailState fail;
+    std::atomic<bool> stop_trim{false};
+    std::thread trimmer([&]() {
+        std::size_t rotating = 0;
+        while (!stop_trim.load(std::memory_order_relaxed) && fail.ok())
+        {
+            (void)pools[rotating % kPools].trim(1);
+            ++rotating;
+            std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0x4F001u));
+                std::uniform_int_distribution<std::size_t> size_dist(1, 2048);
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(0x10 + t);
+
+                std::vector<LiveAcrossPool> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps && fail.ok(); ++i)
+                {
+                    // Mix rotating affinity with RNG so every pool sees many threads.
+                    const std::size_t pool_id =
+                        ((gen() & 1u) != 0u) ? ((t + static_cast<std::size_t>(i)) % kPools)
+                                             : (gen() % kPools);
+
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = pools[pool_id].allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("multi-pool allocate null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveAcrossPool{pool_id, p, size, tag});
+
+                        // Occasional deliberate wrong-pool free while owner still holds.
+                        if (!live.empty() && (gen() % 17u) == 0u)
+                        {
+                            const LiveAcrossPool& probe = live[gen() % live.size()];
+                            const std::size_t wrong =
+                                (probe.pool_id + 1u + (gen() % (kPools - 1u))) % kPools;
+                            if (pools[wrong].try_deallocate(probe.ptr))
+                            {
+                                fail.record("wrong-pool try_deallocate unexpectedly succeeded");
+                                break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveAcrossPool item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("multi-pool sentinel mismatch before free");
+                            break;
+                        }
+                        if (!pools[item.pool_id].try_deallocate(item.ptr))
+                        {
+                            fail.record("matching-pool try_deallocate failed");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+                }
+                for (const LiveAcrossPool& item : live)
+                {
+                    if (!checkSentinel(item.ptr, item.size, item.tag))
+                    {
+                        fail.record("multi-pool sentinel mismatch on drain");
+                        break;
+                    }
+                    if (!pools[item.pool_id].try_deallocate(item.ptr))
+                    {
+                        fail.record("multi-pool drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    stop_trim.store(true, std::memory_order_relaxed);
+    trimmer.join();
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    for (std::size_t i = 0; i < kPools; ++i)
+    {
+        EXPECT_EQ(pools[i].live_allocation_count(), 0u) << "pool " << i;
+    }
+}
+
+
+// MWL-16 Scenario B: N NullLock private domains — thread i only touches pools[i],
+// all concurrent. Catches global/static crosstalk / freemap isolation without
+// shared-pool locking (NullLock is not thread-safe; domains must stay private).
+TEST(PoolApiBoundaryTest, NullLockPrivatePoolPerThreadIsolation)
+{
+    using namespace spa_mt_torture;
+    const std::size_t n = configuredTestThreads();
+    ASSERT_GT(n, 0u);
+    constexpr int kOps = 1500;
+
+    std::vector<std::unique_ptr<Pool>> pools;
+    pools.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        pools.push_back(std::make_unique<Pool>(std::in_place_type<mlvlib::NullLock>));
+        ASSERT_FALSE(pools.back()->isThreadSafe());
+        EXPECT_EQ(pools.back()->lockPolicyName(), mlvlib::lock_traits<mlvlib::NullLock>::name);
+    }
+
+    FailState fail;
+    std::vector<std::thread> threads;
+    threads.reserve(n);
+    for (std::size_t t = 0; t < n; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                Pool& pool = *pools[t];
+                std::mt19937 gen(threadSeed(t, 0xA011u));
+                std::uniform_int_distribution<std::size_t> size_dist(1, 1024);
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(0x80 + (t & 0x7Fu));
+
+                std::vector<LiveTagged> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps && fail.ok(); ++i)
+                {
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = pool.allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("NullLock private allocate null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveTagged{p, size, tag});
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveTagged item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("NullLock private sentinel mismatch before free");
+                            break;
+                        }
+                        if (!pool.try_deallocate(item.ptr))
+                        {
+                            fail.record("NullLock private try_deallocate failed");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+
+                    if ((i % 64) == 0)
+                    {
+                        (void)pool.trim(1);
+                    }
+                }
+                for (const LiveTagged& item : live)
+                {
+                    if (!checkSentinel(item.ptr, item.size, item.tag))
+                    {
+                        fail.record("NullLock private sentinel mismatch on drain");
+                        break;
+                    }
+                    if (!pool.try_deallocate(item.ptr))
+                    {
+                        fail.record("NullLock private drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        EXPECT_EQ(pools[i]->live_allocation_count(), 0u) << "pool " << i;
+    }
+}
+
+
 void pre_test()
 {
     println("Running pre-test setup...");
