@@ -15,7 +15,7 @@ Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory 
 | Rule | Meaning |
 |------|---------|
 | **Research, not roadmap** | Techniques and tradeoffs across the field. spallocator is one data point in the Pool/Slab domain column — not the narrative spine. |
-| **Honest sources** | Prefer primary docs / source / papers. Tertiary blog absolute ns are illustrative only. |
+| **Honest sources** | Prefer primary docs / source / papers. Absolute-ns figures from tertiary blogs are illustrative only. |
 | **No fake ns** | Qualitative techniques; portable latency claims avoided. Where this library’s benches informed a contrast, say “measured,” not a universal number. Prefer same-run ratios (e.g. vs `::operator new`) on **Linux/x86-64** and **macOS/Apple Silicon** when comparing hosts. |
 | **Domain mismatch** | spallocator is a typed Pool / size-class domain with lifetime tokens — not a drop-in global `malloc`. Fit is by problem class. |
 | **Secondary sources** | Apple nanozone / magazine details from published `libmalloc` and summaries; Darwin shipping can diverge (NanoV2 / xzone). Architectural, not pinned to one OS release. |
@@ -154,7 +154,7 @@ glibc’s top-chunk / mmap-threshold behavior is the cautionary tale for “free
 | **Over-align in-ladder vs huge path** | most GP → large/huge | **Y/P** — over-align ladders when in range; else `SlabProxy` | Keep density for `alignas(N)` clients; Proxy for oversized footprints |
 | **Header width tied to alignment** | uncommon in libc | **Y** — `header_size = max(8, alignment)` (incl. align-128 path) | Free recovers alignment class from header |
 
-**Measured contrast:** header-encoding choices for align-128 were A/B’d on Linux and macOS; unpacked encoding + sentinel kept after compare. Heavy hot-path de-virtualization of the slab backend regresssed on Apple clang — the library kept a runtime-`elem_size` `Slab` shape that measured cleanly. Technique lessons: encoding cost, and virtual-call / abstraction cost on a given toolchain.
+**Measured contrast:** header-encoding choices for align-128 were A/B’d on Linux and macOS; unpacked encoding + sentinel kept after compare. Heavy hot-path de-virtualization of the slab backend regressed on Apple clang — the library kept a runtime-`elem_size` `Slab` shape that measured cleanly. Technique lessons: encoding cost, and virtual-call / abstraction cost on a given toolchain.
 
 ---
 
