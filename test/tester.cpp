@@ -4875,8 +4875,10 @@ TEST(PoolApiBoundaryTest, FourPoolMultiThreadDomainIsolation)
                                 (probe.pool_id + 1u + (gen() % (kPools - 1u))) % kPools;
                             if (pools[wrong].try_deallocate(probe.ptr))
                             {
+                                // Regression path: pointer may already be freed. Do not
+                                // fall through to drain (sentinel / second free = UAF).
                                 fail.record("wrong-pool try_deallocate unexpectedly succeeded");
-                                break;
+                                return;
                             }
                         }
                     }
@@ -4926,9 +4928,14 @@ TEST(PoolApiBoundaryTest, FourPoolMultiThreadDomainIsolation)
     trimmer.join();
 
     EXPECT_TRUE(fail.ok()) << fail.msg;
-    for (std::size_t i = 0; i < kPools; ++i)
+    // Skip live-count asserts when a worker aborted after a wrong-pool free:
+    // remaining owned allocs are reclaimed by ~Pool, not drained by that worker.
+    if (fail.ok())
     {
-        EXPECT_EQ(pools[i].live_allocation_count(), 0u) << "pool " << i;
+        for (std::size_t i = 0; i < kPools; ++i)
+        {
+            EXPECT_EQ(pools[i].live_allocation_count(), 0u) << "pool " << i;
+        }
     }
 }
 
