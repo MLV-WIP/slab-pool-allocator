@@ -21,11 +21,13 @@ convenience and defines allocator-only size caps.
 ## Table of contents
 
 - [Headers & namespace](#headers--namespace)
+  - [Item vs Slot vs user pointer](#item-vs-slot-vs-user-pointer)
 - [Pool](#pool)
   - [Constants](#constants)
   - [Construction](#construction)
   - [`PoolHandle`](#poolhandle)
   - [`PoolLifetimeToken`](#poollifetimetoken)
+  - [`PoolLifetimeToken` vs `PoolHandle`](#poollifetimetoken-vs-poolhandle)
   - [`allocate`](#allocate)
   - [`deallocate` / `try_deallocate`](#deallocate--try_deallocate)
   - [`trim`](#trim)
@@ -81,6 +83,22 @@ convenience and defines allocator-only size caps.
          └── Block<Alignment> → Slot (cell)
   Smart pointers / PoolAllocator / PoolMemoryResource ──► PoolLifetimeToken / PoolHandle
   mlvlib lock primitives / helpers (submodule; DefaultSlabLock = SpinLock|mutex|NullLock)
+```
+
+### Item vs Slot vs user pointer
+
+Do not conflate these three names — free paths and debugging depend on them:
+
+```text
+  Slot / Item (slab layer)     Pool header              Caller
+  ┌──────────────────────┬──────────────────┬─────────────────────────┐
+  │ slot base (= Item)   │ hidden header    │ user pointer            │
+  │ ISlab::allocateItem  │ magic, tag, …    │ Pool::allocate returns  │
+  └──────────────────────┴──────────────────┴─────────────────────────┘
+  ▲                      ▲                  ▲
+  │                      │                  └── free / deallocate this
+  │                      └── Pool owns; Slab never interprets
+  └── exact cell base; freemap bit / geometry keyed here
 ```
 
 **Stack:** Pool → `Slab` → Block → Slot. **Item** (`allocateItem` /
@@ -253,6 +271,20 @@ public:
 Deleter/allocator pin: bumps **`block_refs` only** (not `handle_refs`). Obtained
 via `pool.lifetime_token()` or `handle.lifetime_token()`. Keeps the control block
 readable after arena `~Pool` so free paths can no-op when `!alive`.
+
+### `PoolLifetimeToken` vs `PoolHandle`
+
+One comparison — no new types. Prefer the row that matches your ownership story:
+
+| | **`PoolLifetimeToken`** | **`PoolHandle`** |
+|--|-------------------------|------------------|
+| **What it pins** | `block_refs` only | **`block_refs` and `handle_refs`** (`PoolHandle::retain`); can also mint tokens |
+| **Typical source** | `pool.lifetime_token()` / factories & deleters | `pool.handle()` or `PoolHandle::create()` |
+| **Keeps empty heap pool alive?** | No | Yes — `handle_refs` (+ heap-owned from `create()`) |
+| **After arena `~Pool`** | Control block stays readable; `alive()` false; deleters no-op | `get()` nullptr once dead; drop handles after teardown |
+| **When to use** | Smart-pointer / `PoolAllocator` pin over a stack or handle-owned pool | Share a domain across APIs; optional heap domain that retires when idle |
+
+Runnable sketch: [`demos/demo_token_vs_handle.cpp`](../demos/demo_token_vs_handle.cpp).
 
 ### Lifetime models
 

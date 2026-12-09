@@ -48,3 +48,10 @@ noExplicitConstructor:spallocator/spallocator.hpp
 # FP: restoreAllocHeaderOnFailure writes header bytes via reinterpret_cast;
 # cppcheck still wants const std::byte* on user_ptr.
 constParameterPointer:spallocator/impl/alloc_header.hpp
+
+# Demo TUs are separate programs (never linked). CTU ODR on repeated teaching
+# type names (Widget, Tip, …) across demos/*.cpp is a false positive.
+ctuOneDefinitionRuleViolation:demos/*
+
+# demo_unique_move: intentional post-move emptiness check (!w after std::move).
+accessMoved:demos/demo_unique_move.cpp
