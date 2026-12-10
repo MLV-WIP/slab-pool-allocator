@@ -374,7 +374,7 @@ Production quality and clarity are the same bar. Contributions should:
 
 ### Git / releases
 
-- Prefer **rebase merge** into `main` so each landed commit stays a Conventional Commit (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, …). CI runs commitlint on PRs.
+- Prefer **rebase merge** into `main` so each landed commit stays a Conventional Commit (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`, …). CI runs commitlint on PRs and on pushes to any branch (tag pushes skipped).
 - Do **not** push from `main`/`master`, and do not push updates to `refs/heads/main`. Trunk advances via pull request only.
 - Canonical SemVer is cut by **semantic-release** on `main` only (GitHub Release + `v*` tag + `spallocator/version.hpp`). Dev/PR identity: `git describe --tags --match 'v*' --always`.
 - Node / semantic-release / commitlint live in the shared **[MLV-WIP/release-tooling](https://github.com/MLV-WIP/release-tooling)** repo; this project only has thin workflow wrappers and project-specific `scripts/set-version.py`.
@@ -382,13 +382,18 @@ Production quality and clarity are the same bar. Contributions should:
 Enable local hooks:
 
 ```bash
-git config core.hooksPath .githooks
+# Cursor-safe (recommended): chain .githooks through Cursor agent-hooks
+./scripts/ensure-githooks-chain.sh
+
+# Or point hooksPath at .githooks directly (fine outside Cursor):
+# git config core.hooksPath .githooks
+
 # Optional: clone release-tooling next to this repo for offline commitlint config
 # git clone git@github.com:MLV-WIP/release-tooling.git ../release-tooling
 ```
 
 `.githooks/pre-push` aborts if `HEAD` is trunk or if the push destination is trunk (including when a feature branch’s upstream is wrongly `origin/main`).  
-`.githooks/commit-msg` runs commitlint using the shared release-tooling config.
+`.githooks/commit-msg` runs commitlint (`@commitlint/cli@^21.2.1`; requires **Node ≥ 22.12**) using the shared release-tooling config (`RELEASE_TOOLING_REF` default `v1.4.0`).
 
 ## AI Assistance Declaration
 
