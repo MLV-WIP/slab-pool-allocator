@@ -1,8 +1,5 @@
 # Thin wrapper: Conventional Commits via shared MLV-WIP/release-tooling.
-# Pin `uses:` to v1.4.0 after release-tooling merges and tags that SemVer
-# (push-range auto-resolve + @commitlint ≥21.2.1). Until then keep @v1.3.0
-# for PR-only CI, or leave this file targeting @v1.4.0 and land the consumer
-# PR after the RT tag exists.
+# Pin matches release-tooling@v1.4.0 (push-range auto-resolve + @commitlint ≥21.2.1).
 name: Commitlint
 
 on:
@@ -21,7 +18,6 @@ permissions:
 jobs:
   commitlint:
     name: Conventional Commits
-    # TODO(MWL-3): requires MLV-WIP/release-tooling@v1.4.0 (not published yet).
     uses: MLV-WIP/release-tooling/.github/workflows/commitlint.yml@v1.4.0
     with:
       print-git-describe: true

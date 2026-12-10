@@ -393,7 +393,7 @@ Enable local hooks:
 ```
 
 `.githooks/pre-push` aborts if `HEAD` is trunk or if the push destination is trunk (including when a feature branch’s upstream is wrongly `origin/main`).  
-`.githooks/commit-msg` runs commitlint (`@commitlint/cli@^21.2.1`) using the shared release-tooling config.
+`.githooks/commit-msg` runs commitlint (`@commitlint/cli@^21.2.1`; requires **Node ≥ 22.12**) using the shared release-tooling config (`RELEASE_TOOLING_REF` default `v1.4.0`).
 
 ## AI Assistance Declaration
 
