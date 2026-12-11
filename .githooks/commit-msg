@@ -29,9 +29,10 @@ else
 fi
 
 # Relative PATH entries make `command -v` return a relative path; the temp-dir
-# shim symlink would then dangle. Absolutize before linking.
+# shim symlink would then dangle. Absolutize before linking. Clear CDPATH so
+# `cd` cannot print a destination path into NODE_BIN (see ensure-githooks-chain).
 if [[ "$NODE_BIN" != /* ]]; then
-  NODE_BIN="$(cd -- "$(dirname -- "$NODE_BIN")" && pwd)/$(basename -- "$NODE_BIN")"
+  NODE_BIN="$(CDPATH= cd -- "$(dirname -- "$NODE_BIN")" && pwd)/$(basename -- "$NODE_BIN")"
 fi
 
 # npx's shebang is usually `#!/usr/bin/env node`. When only `nodejs` is installed,
