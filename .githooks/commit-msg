@@ -17,12 +17,38 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
 # @commitlint/cli 21.x / release-tooling engines: Node >= 22.12.0
-if ! command -v node >/dev/null 2>&1 || ! command -v npx >/dev/null 2>&1; then
-  echo "commit-msg: Node.js >= 22.12.0 required (node/npx not found)" >&2
+# Prefer `node`; fall back to Ubuntu's `nodejs` when the `node` name is absent.
+NODE_BIN=""
+if command -v node >/dev/null 2>&1; then
+  NODE_BIN="$(command -v node)"
+elif command -v nodejs >/dev/null 2>&1; then
+  NODE_BIN="$(command -v nodejs)"
+else
+  echo "commit-msg: Node.js >= 22.12.0 required (node/nodejs not found)" >&2
   exit 1
 fi
-if ! node -e 'const [M,m]=process.versions.node.split(".").map(Number); if (M<22||(M===22&&m<12)) process.exit(1)'; then
-  echo "commit-msg: Node >= 22.12.0 required for @commitlint/cli@^21.2.1 (found $(node -v))" >&2
+
+# npx's shebang is usually `#!/usr/bin/env node`. When only `nodejs` is installed,
+# shim `node` onto PATH for this hook so existing npx still works.
+_node_shim_dir=""
+_cleanup_node_shim() {
+  if [[ -n "${_node_shim_dir}" && -d "${_node_shim_dir}" ]]; then
+    rm -rf "${_node_shim_dir}"
+  fi
+}
+if ! command -v node >/dev/null 2>&1; then
+  _node_shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/commit-msg-node.XXXXXX")"
+  ln -sf "$NODE_BIN" "${_node_shim_dir}/node"
+  export PATH="${_node_shim_dir}:${PATH}"
+  trap _cleanup_node_shim EXIT
+fi
+
+if ! command -v npx >/dev/null 2>&1; then
+  echo "commit-msg: Node.js >= 22.12.0 required (npx not found; install npm)" >&2
+  exit 1
+fi
+if ! "$NODE_BIN" -e 'const [M,m]=process.versions.node.split(".").map(Number); if (M<22||(M===22&&m<12)) process.exit(1)'; then
+  echo "commit-msg: Node >= 22.12.0 required for @commitlint/cli@^21.2.1 (found $("$NODE_BIN" -v))" >&2
   exit 1
 fi
 
