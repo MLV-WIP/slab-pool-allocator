@@ -28,6 +28,12 @@ else
   exit 1
 fi
 
+# Relative PATH entries make `command -v` return a relative path; the temp-dir
+# shim symlink would then dangle. Absolutize before linking.
+if [[ "$NODE_BIN" != /* ]]; then
+  NODE_BIN="$(cd -- "$(dirname -- "$NODE_BIN")" && pwd)/$(basename -- "$NODE_BIN")"
+fi
+
 # npx's shebang is usually `#!/usr/bin/env node`. When only `nodejs` is installed,
 # shim `node` onto PATH for this hook so existing npx still works.
 _node_shim_dir=""
