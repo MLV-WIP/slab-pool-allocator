@@ -647,6 +647,34 @@ TEST(PoolTest, ArenaDestroySkipsTypedDestructorInDeleter)
 }
 
 
+// API.md scratch_phase: one sibling frees while Pool alive; the other escapes
+// ~Pool and resets as an arena no-op (no second ~T, no freemap abort).
+TEST(PoolTest, ArenaTwoUniquePtrsOrderlySiblingThenLeak)
+{
+    ArenaDtorProbe::destructions = 0;
+    // Same default-empty unique pattern as ArenaDestroySkipsTypedDestructorInDeleter
+    // (avoid optional wrapping for GCC maybe-uninitialized).
+    unique_pool_ptr<ArenaDtorProbe> kept;
+    {
+        Pool pool;
+        kept = make_pool_unique<ArenaDtorProbe>(pool);
+        auto sibling = make_pool_unique<ArenaDtorProbe>(pool);
+        ASSERT_NE(kept.get(), nullptr);
+        ASSERT_NE(sibling.get(), nullptr);
+        EXPECT_EQ(pool.live_allocation_count(), 2u);
+
+        sibling.reset(); // orderly free while arena alive → ~T + reclaim
+        EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+        EXPECT_EQ(pool.live_allocation_count(), 1u);
+        EXPECT_TRUE(kept.get_deleter().token.alive());
+    } // ~Pool: mark_dead + free slabs (storage for *kept); ~T not run for kept
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_FALSE(kept.get_deleter().token.alive());
+    kept.reset(); // !alive → skip ~T and free
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+}
+
+
 TEST(PoolTest, OrderlyUniquePtrRunsDestructor)
 {
     ArenaDtorProbe::destructions = 0;
