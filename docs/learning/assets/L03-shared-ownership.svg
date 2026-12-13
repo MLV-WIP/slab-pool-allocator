@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L03 — Shared ownership</title>
+  <desc id="desc">Three owners share one ledger (control block); object bytes live separately in pool storage. Labels fully visible.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .amber { fill: #e0b03c; }
+      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .ledger { fill: #2c3c52; stroke: #e0b03c; stroke-width: 3; }
+      .obj { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 3; }
+      .owner { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="48" font-size="26" font-weight="600">L03 · Shared ownership</text>
+  <text class="muted" x="48" y="78" font-size="16">Sharing isn’t free — someone counts; someone destroys exactly once</text>
+
+  <!-- Layer 1: owners -->
+  <g>
+    <circle class="accent" cx="56" cy="120" r="15"/>
+    <text class="num" x="56" y="125" text-anchor="middle" font-size="13">1</text>
+    <text class="ink" x="82" y="125" font-size="17" font-weight="600">Owners — shared responsibility (not “forever”)</text>
+  </g>
+
+  <rect class="owner" x="100" y="145" width="140" height="54" rx="27"/>
+  <text class="ink mono" x="170" y="178" text-anchor="middle" font-size="14">shared_ptr</text>
+  <rect class="owner" x="280" y="145" width="140" height="54" rx="27"/>
+  <text class="ink mono" x="350" y="178" text-anchor="middle" font-size="14">shared_ptr</text>
+  <rect class="owner" x="460" y="145" width="140" height="54" rx="27"/>
+  <text class="ink mono" x="530" y="178" text-anchor="middle" font-size="14">shared_ptr</text>
+
+  <path d="M170 199 V230 H530 V199" fill="none" stroke="#9aabc2" stroke-width="2"/>
+  <path d="M350 230 V255" stroke="#e0b03c" stroke-width="3"/>
+
+  <!-- Layer 2: control block — label ABOVE the box so nothing clips -->
+  <g>
+    <circle class="amber" cx="56" cy="280" r="15"/>
+    <text class="num" x="56" y="285" text-anchor="middle" font-size="13">2</text>
+    <text class="ink" x="82" y="285" font-size="17" font-weight="600">Control block (heap) — the shared ledger</text>
+  </g>
+
+  <rect class="ledger" x="100" y="300" width="500" height="100" rx="12"/>
+  <text class="ink" x="350" y="340" text-anchor="middle" font-size="17" font-weight="600">refcount · weakcount · deleter</text>
+  <text class="muted" x="350" y="372" text-anchor="middle" font-size="14">Tracks liveness — not the object bytes</text>
+
+  <path d="M350 400 V430" stroke="#2bb8a6" stroke-width="3"/>
+
+  <!-- Layer 3: object — label ABOVE the box -->
+  <g>
+    <circle class="accent" cx="56" cy="455" r="15"/>
+    <text class="num" x="56" y="460" text-anchor="middle" font-size="13">3</text>
+    <text class="ink" x="82" y="460" font-size="17" font-weight="600">Object storage (pool slot) — the bytes</text>
+  </g>
+
+  <rect class="obj" x="100" y="475" width="500" height="72" rx="12"/>
+  <text class="ink" x="350" y="518" text-anchor="middle" font-size="18" font-weight="600">T lives here · pool storage</text>
+
+  <!-- Side: optional application note (light) -->
+  <rect class="panel" x="680" y="145" width="470" height="400" rx="14"/>
+  <text class="ink" x="915" y="190" text-anchor="middle" font-size="18" font-weight="600">Mental model</text>
+  <text class="muted" x="915" y="230" text-anchor="middle" font-size="15">Many tickets → one ledger</text>
+  <text class="muted" x="915" y="255" text-anchor="middle" font-size="15">Ledger → one object</text>
+
+  <text class="ink" x="915" y="310" text-anchor="middle" font-size="15" font-weight="600">Last owner drops → destroy once</text>
+
+  <text class="accent" x="915" y="370" text-anchor="middle" font-size="15" font-weight="600">Prefer unique until fan-out is real</text>
+  <text class="muted" x="915" y="410" text-anchor="middle" font-size="14">Shared is a protocol:</text>
+  <text class="muted" x="915" y="435" text-anchor="middle" font-size="14">name who the last owner</text>
+  <text class="muted" x="915" y="460" text-anchor="middle" font-size="14">is supposed to be</text>
+
+  <text class="muted" x="915" y="510" text-anchor="middle" font-size="13">Often: object in pool storage,</text>
+  <text class="muted" x="915" y="530" text-anchor="middle" font-size="13">control block on the heap</text>
+</svg>

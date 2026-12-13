@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L00 — Series prologue</title>
+  <desc id="desc">A production pool/slab library as the running example for a C++ principles series.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .amber { fill: #e0b03c; }
+      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .domain { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 3; }
+      .slab { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="52" font-size="28" font-weight="600">L00 · A real pool/slab library as the teaching vehicle</text>
+  <text class="muted" x="48" y="86" font-size="17">C++ principles from production design — concrete examples, not toy slides</text>
+
+  <!-- What it is -->
+  <circle class="accent" cx="64" cy="140" r="16"/>
+  <text class="num" x="64" y="146" text-anchor="middle" font-size="14">1</text>
+  <text class="ink" x="92" y="146" font-size="18" font-weight="600">What it is</text>
+
+  <rect class="domain" x="80" y="175" width="480" height="120" rx="14"/>
+  <text class="ink" x="320" y="220" text-anchor="middle" font-size="20" font-weight="600">Pool = lifetime / ownership domain</text>
+  <text class="muted" x="320" y="252" text-anchor="middle" font-size="15">isolate · dispose · route</text>
+
+  <rect class="slab" x="120" y="320" width="120" height="70" rx="10"/>
+  <text class="ink" x="180" y="360" text-anchor="middle" font-size="14">Slab</text>
+  <rect class="slab" x="260" y="320" width="120" height="70" rx="10"/>
+  <text class="ink" x="320" y="360" text-anchor="middle" font-size="14">Slab</text>
+  <rect class="slab" x="400" y="320" width="120" height="70" rx="10"/>
+  <text class="ink" x="460" y="360" text-anchor="middle" font-size="14">Slab</text>
+  <text class="muted" x="320" y="420" text-anchor="middle" font-size="14">Slabs = fixed-size layout &amp; recycling (orthogonal)</text>
+
+  <!-- How we use it -->
+  <circle class="amber" cx="640" cy="140" r="16"/>
+  <text class="num" x="640" y="146" text-anchor="middle" font-size="14">2</text>
+  <text class="ink" x="668" y="146" font-size="18" font-weight="600">How the series uses it</text>
+
+  <rect class="panel" x="620" y="175" width="530" height="320" rx="14"/>
+  <text class="ink" x="885" y="220" text-anchor="middle" font-size="16" font-weight="600">Running example for best-practice lessons</text>
+
+  <text class="muted" x="660" y="265" font-size="15">Ownership (RAII → factories)</text>
+  <text class="muted" x="660" y="295" font-size="15">Composition &amp; layout</text>
+  <text class="muted" x="660" y="325" font-size="15">Lifetime domains</text>
+  <text class="muted" x="660" y="355" font-size="15">Locks &amp; measure-gated design</text>
+  <text class="muted" x="660" y="385" font-size="15">CI · perf habits · judgment</text>
+
+  <text class="accent" x="885" y="450" text-anchor="middle" font-size="15" font-weight="600">Principles travel — the library is the lab</text>
+
+  <text class="muted" x="48" y="580" font-size="14">Production design first · teaching is a byproduct of the same choices</text>
+</svg>

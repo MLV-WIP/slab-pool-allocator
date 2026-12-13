@@ -43,6 +43,7 @@ to weaken them.
 - [Choosing a memory strategy](#choosing-a-memory-strategy)
 - [Terminology](#terminology)
 - [Further reading](#further-reading)
+- Short ownership path: [learning/](learning/) (L01–L05)
 
 ---
 
@@ -52,8 +53,11 @@ Suggested path:
 
 1. [Root README](../README.md) — build, test, demos; get something running  
 2. **This doc** — build intuition for the moving parts  
-3. [API.md](API.md) — call the types correctly  
-4. [IMPLEMENTATION.md](IMPLEMENTATION.md) — invariants and trade-offs when you
+3. Optional short tour: [learning/](learning/) — prologue + ownership
+   foundations (L00, then RAII → unique → shared → deleters → throw-safe
+   factories) with diagrams  
+4. [API.md](API.md) — call the types correctly  
+5. [IMPLEMENTATION.md](IMPLEMENTATION.md) — invariants and trade-offs when you
    change or audit the code  
 
 You can also skim sections out of order. Each section tries to stand alone with
@@ -949,6 +953,7 @@ Locked stack: **Pool** → **Slab** (size-class engine) → **Block** (mapped ch
 
 ## Further reading
 
+- [learning/](learning/) — short ownership path (L01–L05) with diagrams  
 - [terminology-glossary.md](terminology-glossary.md) — locked Pool / Slab / Block / Slot vocabulary  
 - [allocator-comparison-matrix.md](allocator-comparison-matrix.md) — GP heaps / bump arenas vs Pool/Slab domain (research note)  
 - Patrice Roy - *C++ Memory Management* (Packt, 2025), especially Ch. 10

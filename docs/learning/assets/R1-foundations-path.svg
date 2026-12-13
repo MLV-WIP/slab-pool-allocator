@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">R1 — Foundations path</title>
+  <desc id="desc">Five-step ownership path from RAII pairing through exception-safe factories.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .card { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="56" font-size="28" font-weight="600">R1 · Foundations path (G1)</text>
+  <text class="muted" x="48" y="92" font-size="18">Five posts, one path — stop shipping the pairing problem to every caller</text>
+
+  <!-- Five cards -->
+  <rect class="card" x="48" y="160" width="200" height="280" rx="12"/>
+  <circle class="accent" cx="148" cy="220" r="28"/>
+  <text class="num" x="148" y="228" text-anchor="middle" font-size="22">1</text>
+  <text class="ink" x="148" y="290" text-anchor="middle" font-size="18" font-weight="600">RAII</text>
+  <text class="muted" x="148" y="330" text-anchor="middle" font-size="14">pairing</text>
+  <text class="muted" x="148" y="360" text-anchor="middle" font-size="13">lifetime = resource</text>
+
+  <rect class="card" x="272" y="160" width="200" height="280" rx="12"/>
+  <circle class="accent" cx="372" cy="220" r="28"/>
+  <text class="num" x="372" y="228" text-anchor="middle" font-size="22">2</text>
+  <text class="ink" x="372" y="290" text-anchor="middle" font-size="18" font-weight="600">Unique</text>
+  <text class="muted" x="372" y="330" text-anchor="middle" font-size="14">one owner</text>
+  <text class="muted" x="372" y="360" text-anchor="middle" font-size="13">move transfers</text>
+
+  <rect class="card" x="496" y="160" width="200" height="280" rx="12"/>
+  <circle class="accent" cx="596" cy="220" r="28"/>
+  <text class="num" x="596" y="228" text-anchor="middle" font-size="22">3</text>
+  <text class="ink" x="596" y="290" text-anchor="middle" font-size="18" font-weight="600">Shared</text>
+  <text class="muted" x="596" y="330" text-anchor="middle" font-size="14">opt-in tax</text>
+  <text class="muted" x="596" y="360" text-anchor="middle" font-size="13">control block</text>
+
+  <rect class="card" x="720" y="160" width="200" height="280" rx="12"/>
+  <circle class="accent" cx="820" cy="220" r="28"/>
+  <text class="num" x="820" y="228" text-anchor="middle" font-size="22">4</text>
+  <text class="ink" x="820" y="290" text-anchor="middle" font-size="18" font-weight="600">Deleter</text>
+  <text class="muted" x="820" y="330" text-anchor="middle" font-size="14">last rite</text>
+  <text class="muted" x="820" y="360" text-anchor="middle" font-size="13">finalize → reclaim</text>
+
+  <rect class="card" x="944" y="160" width="200" height="280" rx="12"/>
+  <circle class="accent" cx="1044" cy="220" r="28"/>
+  <text class="num" x="1044" y="228" text-anchor="middle" font-size="22">5</text>
+  <text class="ink" x="1044" y="290" text-anchor="middle" font-size="18" font-weight="600">Throw-safe</text>
+  <text class="muted" x="1044" y="330" text-anchor="middle" font-size="14">factories</text>
+  <text class="muted" x="1044" y="360" text-anchor="middle" font-size="13">strong guarantee</text>
+
+  <!-- Path line -->
+  <path d="M148 480 H1044" stroke="#2bb8a6" stroke-width="3" fill="none"/>
+  <circle class="accent" cx="148" cy="480" r="8"/>
+  <circle class="accent" cx="372" cy="480" r="8"/>
+  <circle class="accent" cx="596" cy="480" r="8"/>
+  <circle class="accent" cx="820" cy="480" r="8"/>
+  <circle class="accent" cx="1044" cy="480" r="8"/>
+
+  <text class="ink" x="600" y="540" text-anchor="middle" font-size="18" font-weight="600">If the happy path is a raw pointer, every caller reinvents all five.</text>
+  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Next: G2 Composition &amp; layout · spallocator</text>
+</svg>
