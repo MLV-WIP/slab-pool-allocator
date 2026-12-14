@@ -43,8 +43,9 @@ control block** with `PoolDeleter`. Why that split?
 
 - Arena teardown can retire the pool domain without pretending the control
   block lived in a slab slot.
-- You can pin domain liveness via the deleter’s lifetime token while the object
-  bytes follow pool layout rules.
+- The deleter’s `PoolLifetimeToken` keeps the *control block* readable after
+  `~Pool` and reports `!alive` — it does **not** pin the pool the way a
+  `PoolHandle` does. Object bytes still follow pool layout rules.
 - The control block’s allocator is independent of the size-class ladder.
 
 Same `shared_ptr` protocol; the library chooses where the ledger and the bytes

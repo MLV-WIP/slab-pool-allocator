@@ -30,18 +30,18 @@ finalization — there is no destruction order.
 whether the pool is still alive.
 
 - Empty-base / EBO-friendly deleters are preferable when size matters.
-- Observing domain liveness often means you **can’t** be empty — the token *is*
-  the pin. That size cost is intentional.
+- Observing domain liveness often means you **can’t** be empty — the token is a
+  `block_refs` pin on the control block (readable after `~Pool`), not a
+  `PoolHandle` that keeps the domain alive. That size cost is intentional.
 
-On arena path, when `!alive`, reclaim (and sometimes finalize) becomes a
-deliberate no-op. Orderly teardown still does both steps per object under
-smart-pointer lifetime.
+On arena path, when `!alive`, `PoolDeleter` returns before **both** `~T()` and
+per-object reclaim — a deliberate no-op of the whole last rite. Orderly
+teardown still does both steps per object under smart-pointer lifetime.
 
 ```text
 handle dies → PoolDeleter
-            → finalize ~T
-            → token alive? → reclaim slot
-                           → else deliberate no-op
+            → token alive? → finalize ~T → reclaim slot
+                           → else no-op (skip both; arena already reclaimed)
 ```
 
 ## Takeaways
