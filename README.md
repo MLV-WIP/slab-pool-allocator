@@ -14,7 +14,7 @@ A memory **pool** (disposable / isolatable allocation domain) backed by **slabs*
 ```
 spallocator/          # header-only allocator library
 mlvlib/               # git submodule — general utils (SpinLock, NullLock, lock_traits, LifetimeObserver, helpers)
-docs/                 # API.md, CONCEPTS.md, IMPLEMENTATION.md, terminology-glossary.md, allocator-comparison-matrix.md
+docs/                 # API, CONCEPTS, IMPLEMENTATION, learning/, glossary, comparison matrix
 test/                 # Google Test suite (tester.cpp)
 demos/                # example programs
 bench/                # on-demand allocator comparison (`make bench`)
@@ -279,6 +279,7 @@ header. Details in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#memory-layout
 |-----|------|
 | **[docs/API.md](docs/API.md)** | Public API reference: contracts, thread-safety, short usage snippets (including helpers) |
 | **[docs/CONCEPTS.md](docs/CONCEPTS.md)** | Conceptual / learning-oriented guide (pools, slabs, lifetime patterns, teaching path) |
+| **[docs/learning/](docs/learning/)** | Short ownership path (L01–L05) with diagrams — complements CONCEPTS |
 | **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)** | Architecture, design trade-offs, and production readiness |
 | **[docs/terminology-glossary.md](docs/terminology-glossary.md)** | Locked Pool / Slab / Block / Slot vocabulary |
 | **[docs/allocator-comparison-matrix.md](docs/allocator-comparison-matrix.md)** | Research note: libc / drop-in heaps / bump arenas vs this Pool/Slab domain |
@@ -397,11 +398,48 @@ Enable local hooks:
 
 ## AI Assistance Declaration
 
-README and documentation generated with AI assistance (Claude Code, Grok, Cursor, GitHub Copilot).
+Full initial implementation developed with light AI assistance (tab complete and documentation).
+Initial implementation designed and coded exclusively by Michael VanLoon.
 
-Architecture, design, and core implementation are human-generated. Initial
-implementation exclusively by Michael VanLoon. Standard library
-adaptations (make_unique and make_shared support, along with standard allocator
-support) also developed with AI assistance, but in all cases, all code has
-been validated, reviewed, and forged by human hands and inspired by human
-software development experience.
+Standard library adaptations (make_unique and make_shared support, standard allocator support,
+traits) developed with AI assistance, but in all cases, all code has been validated, reviewed, and
+forged by human hands, and inspired by human software development experience.
+
+Later iterations, including deep dives into micro-performance optimizations, expanding test
+coverage, doing A/B tradeoff testing, driven heavily with AI assistance, guided by
+my goals and intuition. AI used extensively to implement CI automation, with goals and
+direction driven by me.
+
+AI systems used during development: Cursor/Grok Build, Claude Code, Grok, GitHub Copilot.
+
+The current AI-assisted workflow often looks like this:
+- Describe idea, design goal, or problem area
+- Iterate with AI, sometimes taking multiple iterations to plan and improve
+  - Allow AI to write code for one step of the specific goal
+  - Read, verify, and iterate over the code changes
+  - When ready, allow targeted commit for this specific step
+  - No merge and no PR without my explicit consent
+  - Move on to the next step only when I give consent
+- When a string of small, targeted commits is deemed ready
+  - Run unit tests, sometimes on both Linux and macOS
+  - Run A/B performance comparisons if appropriate
+  - If investigating prospective development direction
+    - Evaluate acceptance criteria (performance, complexity, adherence to goal)
+    - If all criteria met, move on to merge steps
+    - If work fails to meet criteria, abandon branch
+  - When ready for merge
+    - If working on sub-branch, allow merge up to dev branch
+    - If working on dev branch, allow PR and review CI results
+    - Iterate on CI code review feedback if necessary before PR is accepted
+  - GitHub CI undergoes full validation
+    - Multiple CI validation phases are built into the pipeline
+      - Multi-config builds (release, addrsan, threadsan, coverage) with unit tests; local dual-host checks on Linux and macOS when relevant
+      - Cursor bugbot (bug analysis)
+      - Copilot analysis (bug and security analysis)
+      - cppcheck (bug analysis)
+      - clang tidy (syntax and language usage)
+    - Pushes to origin for dev branches receive full CI validation pass
+      - All CI validation issues must be addressed before proceeding with further development
+    - PRs for merge to main receive full CI validation pass
+      - All CI validation issues must be addressed before PR merge to main
+- At no point is AI allowed to do development, commit, push, merge steps unsupervised.
