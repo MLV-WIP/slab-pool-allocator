@@ -1,4 +1,4 @@
-# Every allocate is a promise
+# Every allocate is a promise to deallocate
 
 ![RAII pairing — trap vs handle](assets/L01-raii-pairing.svg)
 

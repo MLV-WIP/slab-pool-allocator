@@ -1,4 +1,4 @@
-# One owner at a time
+# One owner at a time — start with unique_ptr
 
 ![Exclusive ownership — move transfers](assets/L02-unique-ownership.svg)
 

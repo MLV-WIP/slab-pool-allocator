@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L09 — Alignment as a design constraint</title>
+  <desc id="desc">Hot alignment ladders 16/32/64; request 4/8 over-align into class 16; cold class 128 marked spike knowledge.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .amber { fill: #e0b03c; }
+      .warn { fill: #e08a3c; }
+      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .hot { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
+      .step { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
+      .cold { fill: #2a2228; stroke: #e08a3c; stroke-width: 2; stroke-dasharray: 6 4; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+    </style>
+    <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+    </marker>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="52" font-size="28" font-weight="600">L09 · Alignment as a design constraint</text>
+  <text class="muted" x="48" y="86" font-size="17">Alignment is part of the allocation key — each class is its own ladder.</text>
+
+  <!-- Platform floor -->
+  <rect class="panel" x="48" y="118" width="1104" height="100" rx="12"/>
+  <circle class="accent" cx="88" cy="168" r="18"/>
+  <text class="num" x="88" y="174" text-anchor="middle" font-size="16">1</text>
+  <text class="ink" x="118" y="160" font-size="17" font-weight="600">Platform floor</text>
+  <text class="muted" x="118" y="188" font-size="15">On Linux, new/malloc typically give 16-byte alignment — your type may ask for more</text>
+
+  <!-- Hot ladders -->
+  <rect class="panel" x="48" y="244" width="720" height="280" rx="12"/>
+  <circle class="accent" cx="88" cy="288" r="18"/>
+  <text class="num" x="88" y="294" text-anchor="middle" font-size="16">2</text>
+  <text class="ink" x="118" y="294" font-size="18" font-weight="600">Eager ladders</text>
+
+  <rect class="hot" x="90" y="330" width="180" height="100" rx="10"/>
+  <text class="ink mono" x="180" y="378" text-anchor="middle" font-size="28" font-weight="600">16</text>
+  <text class="muted" x="180" y="410" text-anchor="middle" font-size="13">align class</text>
+
+  <rect class="hot" x="300" y="330" width="180" height="100" rx="10"/>
+  <text class="ink mono" x="390" y="378" text-anchor="middle" font-size="28" font-weight="600">32</text>
+  <text class="muted" x="390" y="410" text-anchor="middle" font-size="13">align class</text>
+
+  <rect class="hot" x="510" y="330" width="180" height="100" rx="10"/>
+  <text class="ink mono" x="600" y="378" text-anchor="middle" font-size="28" font-weight="600">64</text>
+  <text class="muted" x="600" y="410" text-anchor="middle" font-size="13">align class</text>
+
+  <text class="muted mono" x="390" y="480" text-anchor="middle" font-size="14">Slab&lt;Alignment, Lock&gt; · runtime elem_size per rung</text>
+
+  <!-- Policy + cold -->
+  <rect class="panel" x="800" y="244" width="352" height="280" rx="12"/>
+  <circle class="amber" cx="840" cy="288" r="18"/>
+  <text class="num" x="840" y="294" text-anchor="middle" font-size="16">3</text>
+  <text class="ink" x="870" y="294" font-size="17" font-weight="600">Policy</text>
+
+  <rect class="step" x="832" y="330" width="288" height="80" rx="10"/>
+  <text class="ink" x="976" y="362" text-anchor="middle" font-size="15" font-weight="600">4 / 8 → class 16</text>
+  <text class="muted" x="976" y="390" text-anchor="middle" font-size="13">deliberate over-align</text>
+
+  <rect class="cold" x="832" y="430" width="288" height="70" rx="10"/>
+  <text class="warn" x="976" y="462" text-anchor="middle" font-size="15" font-weight="600">128 = cold-start peer</text>
+  <text class="muted" x="976" y="486" text-anchor="middle" font-size="12">no first-Block prealloc</text>
+
+  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Eager = prealloc warm path · cold-start = peer class, quiet until asked</text>
+</svg>

@@ -1,4 +1,4 @@
-# delete is just the default last rite
+# delete is just the default last rite for memory
 
 ![Custom deleters — finalize then reclaim](assets/L04-custom-deleters.svg)
 

@@ -1,4 +1,4 @@
-# What must already be gone?
+# What must already be gone when construction throws?
 
 ![Exception safety — reverse-destroy on throw](assets/L05-exception-safety.svg)
 
