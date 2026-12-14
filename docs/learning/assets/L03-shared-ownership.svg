@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
   <title id="title">L03 — Shared ownership</title>
-  <desc id="desc">Three owners share one ledger (control block); object bytes live separately in pool storage. Labels fully visible.</desc>
+  <desc id="desc">Three owners share one ledger (control block); object bytes live separately. Labels fully visible.</desc>
   <defs>
     <style>
       .bg { fill: #1a2332; }
@@ -34,7 +34,7 @@
   <rect class="owner" x="460" y="145" width="140" height="54" rx="27"/>
   <text class="ink mono" x="530" y="178" text-anchor="middle" font-size="14">shared_ptr</text>
 
-  <path d="M170 199 V230 H530 V199" fill="none" stroke="#9aabc2" stroke-width="2"/>
+  <path d="M170 199 V230 H530 V199 M350 199 V230" fill="none" stroke="#9aabc2" stroke-width="2"/>
   <path d="M350 230 V255" stroke="#e0b03c" stroke-width="3"/>
 
   <!-- Layer 2: control block — label ABOVE the box so nothing clips -->
@@ -54,11 +54,11 @@
   <g>
     <circle class="accent" cx="56" cy="455" r="15"/>
     <text class="num" x="56" y="460" text-anchor="middle" font-size="13">3</text>
-    <text class="ink" x="82" y="460" font-size="17" font-weight="600">Object storage (pool slot) — the bytes</text>
+    <text class="ink" x="82" y="460" font-size="17" font-weight="600">Object storage — the bytes</text>
   </g>
 
   <rect class="obj" x="100" y="475" width="500" height="72" rx="12"/>
-  <text class="ink" x="350" y="518" text-anchor="middle" font-size="18" font-weight="600">T lives here · pool storage</text>
+  <text class="ink" x="350" y="518" text-anchor="middle" font-size="18" font-weight="600">T lives here</text>
 
   <!-- Side: optional application note (light) -->
   <rect class="panel" x="680" y="145" width="470" height="400" rx="14"/>
@@ -73,6 +73,6 @@
   <text class="muted" x="915" y="435" text-anchor="middle" font-size="14">name who the last owner</text>
   <text class="muted" x="915" y="460" text-anchor="middle" font-size="14">is supposed to be</text>
 
-  <text class="muted" x="915" y="510" text-anchor="middle" font-size="13">Often: object in pool storage,</text>
-  <text class="muted" x="915" y="530" text-anchor="middle" font-size="13">control block on the heap</text>
+  <text class="muted" x="915" y="510" text-anchor="middle" font-size="13">Often: object bytes and control</text>
+  <text class="muted" x="915" y="530" text-anchor="middle" font-size="13">block live in different places</text>
 </svg>
