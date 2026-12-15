@@ -10,7 +10,7 @@ Vocabulary **spallocator** uses today:
 | Term | Meaning |
 |------|---------|
 | **Slot** | One fixed-size cell inside a Block — the unit a size class recycles |
-| **Block** | One mapped memory chunk that holds many equal Slots for a size class; its index stays stable across trim |
+| **Block** | One mapped memory chunk that holds many equal Slots for a size class; **live** Blocks keep a durable index (trim may pop trailing empty shells, never shuffle survivors) |
 | **Slab** | The size-class engine that owns Blocks (across shards) and their freemaps |
 
 ## How free slots are tracked

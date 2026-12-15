@@ -12,7 +12,7 @@ so debates stop collapsing levels.
 | 1 | [L06 — A pool is not a slab](L06-pool-vs-slab.md) | Two jobs: domain vs fixed-size recycling |
 | 2 | [L07 — Fragmentation is a budget](L07-size-classes.md) | Size classes; reason in footprint |
 | 3 | [L08 — Free shouldn’t ask the caller](L08-headers-beside-payload.md) | Header beside payload; O(1) free |
-| 4 | [L09 — Alignment is part of the key](L09-alignment.md) | Eager 16/32/64; 128 cold-start peer |
+| 4 | [L09 — Alignment belongs in the allocation key](L09-alignment.md) | All engines install; default first-Block warm-start is class ≤16 |
 | 5 | [L10 — Bitmaps beat freelist folklore](L10-freemap-slots.md) | SlotFreemap + next-fit + CTZ |
 
 ## How the path compounds
@@ -21,8 +21,8 @@ so debates stop collapsing levels.
 2. **Budget the waste** — ladders are policy; footprint (user + header) is the key.
 3. **Put truth where free can find it** — metadata beside the payload; density-first
    alternatives closed after A/B and complexity checks.
-4. **Key on alignment** — eager ladders for ordinary traffic; 128 as cold-start peer;
-   over-align small asks on purpose.
+4. **Key on alignment** — all ladders install with the Pool; default first-Block
+   prealloc warms class ≤16 / small rungs only; over-align small asks on purpose.
 5. **Track free with bitmaps** — SlotFreemap + next-fit + count trailing zeros; freelist
    waits until a profile says scan dominates.
 

@@ -1,6 +1,6 @@
 # Alignment belongs in the allocation key
 
-![Alignment classes — eager 16/32/64, cold-start 128](assets/L09-alignment.svg)
+![Alignment classes — installed ladders; default warm-start class ≤16](assets/L09-alignment.svg)
 
 On Linux, `new`/`malloc` typically give you 16-byte alignment. Your type may ask
 for more — and free still has to recover the story. (macOS has its own defaults;
@@ -16,21 +16,22 @@ Each alignment class is its own size-class **ladder**: a discrete set of slot
 sizes (rungs) served by a `Slab<Alignment, Lock>` engine with runtime
 `elem_size` per rung. The compound key is roughly *(footprint, alignment class)*.
 
-**Eager ladders (16 / 32 / 64).** These are the alignments most call sites use.
-They install with the Pool and commonly **preallocate** a first Block on the
-small end of the ladder so the common path is warm. Call them *eager* (or “hot”
-in the sense of ready for ordinary traffic) — not marketing.
+**Engine install vs Block prealloc.** Every alignment-class ladder
+(**16 / 32 / 64 / 128**) installs its `Slab` engines with the Pool — immutable
+routing, not a “later add-on.” That is separate from whether a first **Block**
+is mapped up front.
 
-**Cold-start ladder (128).** Align-128 is a peer alignment class with the same
-kind of engine and rung table. It stays **cold-start** by default: no first-Block
-prealloc, so RSS stays quiet until something actually asks for 128-byte
-alignment.
+Default **first-Block prealloc** warms only the common small end: alignment
+class **≤16** and `ElemSize` **≤256**. Classes **32 / 64 / 128** stay mapped
+cold until first use (no default first-Block), so high-align RSS stays quiet.
+Knobs can raise the prealloc ceiling; the teaching default does not.
 
-| Request align | What happens |
-|---------------|--------------|
-| **4 or 8** | Over-align into class **16** (slots ≥16-aligned) — deliberate policy |
-| **16 / 32 / 64** | Own eager ladder |
-| **128** | Peer ladder; cold-start (no default first-Block prealloc) |
+| Request align | Ladder | Default first-Block |
+|---------------|--------|---------------------|
+| **4 or 8** | Over-align into class **16** (slots ≥16-aligned) — deliberate policy | Same as class 16 |
+| **16** | Own ladder (16 rungs) | Prealloc when rung ≤256 |
+| **32 / 64** | Own ladder (16 rungs each) | No default first-Block |
+| **128** | Peer ladder (15 rungs) | No default first-Block |
 
 Request align **4/8 → class 16** keeps the header + user-pointer contract simple.
 It is intentional policy, not a missing 8-byte ladder.
@@ -47,8 +48,8 @@ family as its peers, still without default first-Block prealloc.
 
 - Treat alignment as a first-class axis of the size-class key.
 - Platform defaults explain the floor; your policy explains everything above it.
-- Eager vs cold-start is about prealloc / RSS, not about whether 128 “counts” as
-  a real alignment class.
+- “Engine installed” ≠ “Block preallocated” — default warm-start is class ≤16 and
+  small rungs only.
 
 ## Classic references
 

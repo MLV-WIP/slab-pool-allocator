@@ -36,10 +36,10 @@ mis-estimate waste.
 
 ## How spallocator applies
 
-Ladders are a *policy*, not a law of nature: **16 rungs** per alignment class on
-the hot path; over-max goes through `SlabProxy` (`new[]` / `delete[]`). Intermediate
-classes (48, 96, 192, …) cut pure power-of-two waste while keeping the table
-manageable.
+Ladders are a *policy*, not a law of nature. Alignment classes **16 / 32 / 64**
+each ship **16 rungs**; class **128** ships **15** (stops at 24576). Over-max
+goes through `SlabProxy` (`new[]` / `delete[]`). Intermediate classes (48, 96,
+192, …) cut pure power-of-two waste while keeping the table manageable.
 
 ## History / path chosen
 

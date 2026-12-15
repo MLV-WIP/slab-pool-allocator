@@ -35,7 +35,7 @@
   <rect class="panel" x="48" y="244" width="720" height="280" rx="12"/>
   <circle class="accent" cx="88" cy="288" r="18"/>
   <text class="num" x="88" y="294" text-anchor="middle" font-size="16">2</text>
-  <text class="ink" x="118" y="294" font-size="18" font-weight="600">Eager ladders</text>
+  <text class="ink" x="118" y="294" font-size="18" font-weight="600">Installed ladders</text>
 
   <rect class="hot" x="90" y="330" width="180" height="100" rx="10"/>
   <text class="ink mono" x="180" y="378" text-anchor="middle" font-size="28" font-weight="600">16</text>
@@ -55,15 +55,15 @@
   <rect class="panel" x="800" y="244" width="352" height="280" rx="12"/>
   <circle class="amber" cx="840" cy="288" r="18"/>
   <text class="num" x="840" y="294" text-anchor="middle" font-size="16">3</text>
-  <text class="ink" x="870" y="294" font-size="17" font-weight="600">Policy</text>
+  <text class="ink" x="870" y="294" font-size="17" font-weight="600">Warm-start</text>
 
   <rect class="step" x="832" y="330" width="288" height="80" rx="10"/>
   <text class="ink" x="976" y="362" text-anchor="middle" font-size="15" font-weight="600">4 / 8 → class 16</text>
   <text class="muted" x="976" y="390" text-anchor="middle" font-size="13">deliberate over-align</text>
 
   <rect class="cold" x="832" y="430" width="288" height="70" rx="10"/>
-  <text class="warn" x="976" y="462" text-anchor="middle" font-size="15" font-weight="600">128 = cold-start peer</text>
-  <text class="muted" x="976" y="486" text-anchor="middle" font-size="12">no first-Block prealloc</text>
+  <text class="warn" x="976" y="462" text-anchor="middle" font-size="15" font-weight="600">prealloc ≤16 / ≤256</text>
+  <text class="muted" x="976" y="486" text-anchor="middle" font-size="12">32/64/128: Block on first use</text>
 
-  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Eager = prealloc warm path · cold-start = peer class, quiet until asked</text>
+  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Engines install for all classes · default first-Block warm-start is class ≤16 only</text>
 </svg>
