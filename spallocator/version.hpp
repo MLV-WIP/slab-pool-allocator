@@ -18,8 +18,8 @@
 // rewrites this block during a release.
 #define SPALLOCATOR_VERSION_MAJOR 2
 #define SPALLOCATOR_VERSION_MINOR 3
-#define SPALLOCATOR_VERSION_PATCH 18
-#define SPALLOCATOR_VERSION_STRING "2.3.18"
+#define SPALLOCATOR_VERSION_PATCH 19
+#define SPALLOCATOR_VERSION_STRING "2.3.19"
 
 namespace spallocator
 {
