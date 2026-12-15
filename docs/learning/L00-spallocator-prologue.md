@@ -1,4 +1,4 @@
-# Teach from a library you ship
+# Teach C++ from a library you actually ship
 
 ![Series prologue — pool and slab as teaching vehicle](assets/L00-spallocator-prologue.svg)
 

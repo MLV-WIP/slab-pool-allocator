@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L07 — Size classes &amp; fragmentation</title>
+  <desc id="desc">Ladder rungs with internal waste shaded; footprint equals user plus header; over-max goes to proxy.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .amber { fill: #e0b03c; }
+      .warn { fill: #e08a3c; }
+      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .rung { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
+      .rung-on { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
+      .waste { fill: #e08a3c; opacity: 0.55; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+    </style>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="52" font-size="28" font-weight="600">L07 · Size classes</text>
+  <text class="muted" x="48" y="86" font-size="17">Rounding up wastes space. Not rounding up fragments the heap.</text>
+
+  <!-- Ladder -->
+  <rect class="panel" x="48" y="118" width="700" height="420" rx="12"/>
+  <circle class="accent" cx="88" cy="162" r="18"/>
+  <text class="num" x="88" y="168" text-anchor="middle" font-size="16">1</text>
+  <text class="ink" x="118" y="168" font-size="18" font-weight="600">Deliberate waste budget (ladder)</text>
+
+  <!-- rungs visual -->
+  <rect class="rung" x="100" y="210" width="120" height="44" rx="8"/>
+  <text class="ink mono" x="160" y="238" text-anchor="middle" font-size="15">16</text>
+  <rect class="rung" x="240" y="210" width="120" height="44" rx="8"/>
+  <text class="ink mono" x="300" y="238" text-anchor="middle" font-size="15">32</text>
+  <rect class="rung-on" x="380" y="210" width="140" height="44" rx="8"/>
+  <text class="ink mono" x="450" y="238" text-anchor="middle" font-size="15">48</text>
+  <rect class="rung" x="540" y="210" width="140" height="44" rx="8"/>
+  <text class="ink mono" x="610" y="238" text-anchor="middle" font-size="15">64 …</text>
+
+  <text class="muted" x="400" y="290" text-anchor="middle" font-size="14">16 rungs per alignment class · policy, not a law of nature</text>
+
+  <!-- footprint example -->
+  <text class="ink" x="100" y="340" font-size="16" font-weight="600">Footprint = user + header</text>
+  <rect class="rung" x="100" y="360" width="520" height="70" rx="10"/>
+  <rect x="110" y="372" width="280" height="46" rx="6" fill="#2bb8a6" opacity="0.85"/>
+  <text class="num" x="250" y="402" text-anchor="middle" font-size="15">user 100</text>
+  <rect x="390" y="372" width="80" height="46" rx="6" fill="#e0b03c" opacity="0.9"/>
+  <text class="num" x="430" y="402" text-anchor="middle" font-size="13">hdr</text>
+  <rect class="waste" x="470" y="372" width="140" height="46" rx="6"/>
+  <text class="num" x="540" y="402" text-anchor="middle" font-size="13">internal</text>
+  <text class="muted mono" x="360" y="460" text-anchor="middle" font-size="14">100 + 16 → footprint 116 → lands in 128B class</text>
+
+  <!-- Right panel -->
+  <rect class="panel" x="780" y="118" width="372" height="420" rx="12"/>
+  <circle class="amber" cx="820" cy="162" r="18"/>
+  <text class="num" x="820" y="168" text-anchor="middle" font-size="16">2</text>
+  <text class="ink" x="850" y="168" font-size="18" font-weight="600">Trade-off</text>
+
+  <rect class="rung-on" x="812" y="210" width="308" height="90" rx="10"/>
+  <text class="ink" x="966" y="248" text-anchor="middle" font-size="16" font-weight="600">Internal waste</text>
+  <text class="muted" x="966" y="276" text-anchor="middle" font-size="14">simple recycling · O(1)-ish</text>
+
+  <rect class="rung" x="812" y="322" width="308" height="90" rx="10" stroke="#e08a3c"/>
+  <text class="warn" x="966" y="360" text-anchor="middle" font-size="16" font-weight="600">External fragment</text>
+  <text class="muted" x="966" y="388" text-anchor="middle" font-size="14">exact-fit heap search tax</text>
+
+  <rect class="rung" x="812" y="434" width="308" height="70" rx="10"/>
+  <text class="ink mono" x="966" y="462" text-anchor="middle" font-size="14">over-max → SlabProxy</text>
+  <text class="muted" x="966" y="486" text-anchor="middle" font-size="13">new[] / delete[] fallback</text>
+
+  <text class="muted" x="600" y="580" text-anchor="middle" font-size="15">Never quote bare user size when the hot path pays for headers and alignment</text>
+</svg>

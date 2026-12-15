@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L10 — Slots, Blocks, freemaps</title>
+  <desc id="desc">Block with SlotFreemap bit grid; O(1) header-index free path; freelist deferred tomb; growth and trim shells.</desc>
+  <defs>
+    <style>
+      .bg { fill: #1a2332; }
+      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
+      .accent { fill: #2bb8a6; }
+      .amber { fill: #e0b03c; }
+      .warn { fill: #e08a3c; }
+      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
+      .free { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 1.5; }
+      .used { fill: #2c3c52; stroke: #4a6280; stroke-width: 1.5; }
+      .step { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
+      .step-on { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
+      .tomb { fill: #2a2228; stroke: #c45c3a; stroke-width: 2; stroke-dasharray: 6 4; }
+      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+    </style>
+    <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+    </marker>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="52" font-size="28" font-weight="600">L10 · Slots, Blocks, freemaps</text>
+  <text class="muted" x="48" y="86" font-size="17">A free list is not the only way to remember which slots are free.</text>
+
+  <!-- Block + freemap -->
+  <rect class="panel" x="48" y="118" width="560" height="400" rx="12"/>
+  <circle class="accent" cx="88" cy="162" r="18"/>
+  <text class="num" x="88" y="168" text-anchor="middle" font-size="16">1</text>
+  <text class="ink" x="118" y="168" font-size="18" font-weight="600">Block + freemap</text>
+  <text class="muted mono" x="118" y="196" font-size="13">SlotFreemap · next-fit + CTZ</text>
+
+  <!-- bit grid 8x4 -->
+  <g transform="translate(100,230)">
+    <rect class="used" x="0" y="0" width="44" height="36" rx="4"/>
+    <rect class="free" x="52" y="0" width="44" height="36" rx="4"/>
+    <rect class="used" x="104" y="0" width="44" height="36" rx="4"/>
+    <rect class="free" x="156" y="0" width="44" height="36" rx="4"/>
+    <rect class="free" x="208" y="0" width="44" height="36" rx="4"/>
+    <rect class="used" x="260" y="0" width="44" height="36" rx="4"/>
+    <rect class="used" x="312" y="0" width="44" height="36" rx="4"/>
+    <rect class="free" x="364" y="0" width="44" height="36" rx="4"/>
+
+    <rect class="free" x="0" y="48" width="44" height="36" rx="4"/>
+    <rect class="used" x="52" y="48" width="44" height="36" rx="4"/>
+    <rect class="free" x="104" y="48" width="44" height="36" rx="4"/>
+    <rect class="used" x="156" y="48" width="44" height="36" rx="4"/>
+    <rect class="used" x="208" y="48" width="44" height="36" rx="4"/>
+    <rect class="free" x="260" y="48" width="44" height="36" rx="4"/>
+    <rect class="free" x="312" y="48" width="44" height="36" rx="4"/>
+    <rect class="used" x="364" y="48" width="44" height="36" rx="4"/>
+
+    <rect class="used" x="0" y="96" width="44" height="36" rx="4"/>
+    <rect class="free" x="52" y="96" width="44" height="36" rx="4"/>
+    <rect class="free" x="104" y="96" width="44" height="36" rx="4"/>
+    <rect class="used" x="156" y="96" width="44" height="36" rx="4"/>
+    <rect class="free" x="208" y="96" width="44" height="36" rx="4"/>
+    <rect class="used" x="260" y="96" width="44" height="36" rx="4"/>
+    <rect class="used" x="312" y="96" width="44" height="36" rx="4"/>
+    <rect class="free" x="364" y="96" width="44" height="36" rx="4"/>
+
+    <rect class="free" x="0" y="144" width="44" height="36" rx="4"/>
+    <rect class="used" x="52" y="144" width="44" height="36" rx="4"/>
+    <rect class="used" x="104" y="144" width="44" height="36" rx="4"/>
+    <rect class="free" x="156" y="144" width="44" height="36" rx="4"/>
+    <rect class="used" x="208" y="144" width="44" height="36" rx="4"/>
+    <rect class="free" x="260" y="144" width="44" height="36" rx="4"/>
+    <rect class="free" x="312" y="144" width="44" height="36" rx="4"/>
+    <rect class="used" x="364" y="144" width="44" height="36" rx="4"/>
+  </g>
+  <text class="muted" x="328" y="450" text-anchor="middle" font-size="13">teal = free bit · slate = in use</text>
+  <text class="ink" x="328" y="486" text-anchor="middle" font-size="14">Slab owns Blocks across shards · DynBitset coarse filter</text>
+
+  <!-- Free path -->
+  <rect class="panel" x="640" y="118" width="512" height="220" rx="12"/>
+  <circle class="accent" cx="680" cy="162" r="18"/>
+  <text class="num" x="680" y="168" text-anchor="middle" font-size="16">2</text>
+  <text class="ink" x="710" y="168" font-size="18" font-weight="600">Hot free path</text>
+  <rect class="step-on" x="672" y="200" width="448" height="100" rx="10"/>
+  <text class="ink" x="896" y="240" text-anchor="middle" font-size="16" font-weight="600">O(1) header-index decode</text>
+  <text class="muted mono" x="896" y="270" text-anchor="middle" font-size="13">block + slot + generation verify</text>
+  <text class="muted" x="896" y="310" text-anchor="middle" font-size="13">not a map / parallel-vector walk</text>
+
+  <!-- Deferred -->
+  <rect class="tomb" x="640" y="360" width="512" height="158" rx="12"/>
+  <circle cx="680" cy="404" r="18" fill="#c45c3a"/>
+  <text class="num" x="680" y="410" text-anchor="middle" font-size="16">×</text>
+  <text class="warn" x="710" y="410" font-size="17" font-weight="600">Intrusive freelist deferred</text>
+  <text class="muted" x="710" y="448" font-size="14">Profile: uncontended SpinLock TAS,</text>
+  <text class="muted" x="710" y="474" font-size="14">not freemap scan — revive if CTZ dominates</text>
+
+  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Growth adds Blocks · trim detaches buffers · durable indices stay</text>
+</svg>

@@ -1,4 +1,4 @@
-# Sharing isn’t free
+# Sharing isn’t free — shared_ptr has a tax
 
 ![Shared ownership — control block vs object storage](assets/L03-shared-ownership.svg)
 
