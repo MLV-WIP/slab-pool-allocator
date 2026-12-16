@@ -2,7 +2,8 @@
 
 **Status:** canonical vocabulary for code and docs.
 
-**Scope:** this repository’s Pool / Slab / Shard / Block / Slot language.  
+**Scope:** this repository’s Pool / Arena / Slab / Shard / Block / Slot language
+(plus secondary Domain / DomainEngine wording).  
 **mlvlib:** submodule (SpinLock, LifetimeObserver, helpers) — allocator-adjacent only; no storage vocabulary to rename.
 
 ---
@@ -22,26 +23,31 @@ Secondary collisions: **“block”** also appears in lifetime metadata (`PoolCo
 
 ## 2. Canonical vocabulary
 
-Canonical stack (top → bottom):
+Canonical stack (top → bottom). Lead with the **public** types:
 
 ```text
-Pool
-  └── Slab<Alignment, Lock>   (size-class engine; runtime elem_size)
-        └── Shard             (per-lock partition; 1 inline shard for NullLock, K lazy shards when thread-safe)
-              └── Block       (one mapped chunk: fixed count of slots)
-                    └── Slot  (one allocatable cell of the slab’s elem_size)
+Pool / Arena   (first-class public APIs — production peers)
+  └── DomainEngine (impl/, shared) — ladders, routing, headers glue, ISlab registries
+        └── Slab<Alignment, Lock>   (size-class engine; runtime elem_size)
+              └── Shard             (per-lock partition; 1 inline shard for NullLock, K lazy shards when thread-safe)
+                    └── Block       (one mapped chunk: fixed count of slots)
+                          └── Slot  (one allocatable cell of the slab’s elem_size)
 ```
 
-Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling).
+Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling).  
+**Domain** is optional prose for “a Pool or an Arena” — not a public type and not above Pool/Arena.
 
 ### Glossary
 
 | Term | Canonical definition | Rationale |
 |------|----------------------|-----------|
-| **Pool** | Named allocation **domain**: lifetime / ownership / isolation boundary; routes by footprint + alignment; owns the header protocol; owns size-class engines (+ SlabProxy). | Matches public API and CONCEPTS framing. Not a layout strategy. |
+| **Pool** | First-class, production-ready long-lived allocator: many independent namespaces; size-class recycle; **orderly free** (owners die before the Pool). | Primary public API. Not a bump allocator; do **not** call Pool an “arena.” |
+| **Arena** | First-class, production-ready dispose/reset peer: same `DomainEngine` substrate; **`dispose` / `reset` / `~Arena`** with tracked `ArenaDeleter`s that may outlive dispose (`!alive` / stale epoch → skip `~T` and free). | Peer to Pool; not BumpArena (deferred). |
+| **Domain** | Optional docs shorthand for “a Pool or an Arena.” Not a public C++ type. | Umbrella wording only — do not elevate above Pool/Arena. |
+| **DomainEngine** | Shared `impl/` engine under Pool and Arena: ladders, class selection, header protocol, `ISlab` registries (`Slab` / `SlabProxy`). | Callers construct **Pool** or **Arena**, not `DomainEngine`. |
 | **Slab** | Size-class **engine**: growable container of fixed-size, fixed-alignment **Slots**, partitioned across one or more **Shards** owning **Blocks**. Type: `Slab<Alignment, Lock>` with **runtime** `elem_size` (constructor argument) so each alignment ladder shares one concrete type / vtable. Implements `ISlab`. | Matches Bonwick/kernel “slab cache” sense (the cache, not one page of objects). Do **not** use “slab” for a single mapped chunk. |
 | **Shard** | Independent cache-line-aligned lock/Block partition inside a thread-safe `Slab` (`primary_shard_` inline + lazily allocated secondary shards). | Reduces contention within a hot size class; compiles to 1 shard for `NullLock`. |
-| **Block** | One contiguous mapped allocation owned by a Shard, divided into a fixed number of Slots. Type: `Block<Alignment>` (runtime `elem_size` / slot count; freemap capacity sized for worst-case slots at that alignment). Growth adds Blocks; `trim` / reclaim detaches empty Blocks. | Short, clear in APIs (`getBlockCount`, `reclaimEmptyBlocks`), and pairs cleanly as Pool → Slab → Shard → Block → Slot. |
+| **Block** | One contiguous mapped allocation owned by a Shard, divided into a fixed number of Slots. Type: `Block<Alignment>` (runtime `elem_size` / slot count; freemap capacity sized for worst-case slots at that alignment). Growth adds Blocks; `trim` / reclaim detaches empty Blocks. | Short, clear in APIs (`getBlockCount`, `reclaimEmptyBlocks`); stack reads Pool\|Arena → Slab → Shard → Block → Slot. |
 | **Slot** | One allocatable cell inside a Block (exact base required on free). Size is the owning Slab’s runtime `elem_size`. Pool places a hidden header at the slot base and returns `base + header_size` to the user. | Single unambiguous name for the cell unit. |
 | **Item** | Backend allocation returned by `ISlab::allocateItem` / freed by `deallocateItem`. For `Slab`, the Item **is** the **slot base**; for `SlabProxy`, a standalone `new[]` base. Not the Pool **user pointer**. | Keeps the `ISlab` Item API clear; use Slot/slot base in slab-layer prose and user pointer at Pool. |
 | **SlabProxy** | Backend for large / overflow footprints: each allocate is a standalone system `new[]` (no Block/Slot freemap). Implements `ISlab`. | Clear overflow backend name. |
@@ -65,8 +71,8 @@ Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling
 Disambiguation rule when both appear in one paragraph:
 
 - **Block** (capital B when first introduced) = storage chunk inside a Slab (`Block<Alignment>`).  
-- **control block** / `PoolControlBlock` = lifetime metadata for a Pool (standard `shared_ptr`-style jargon).  
-- **`PoolLifetimeToken`** = pin on that control block (`block_refs`) — *not* a storage Block.
+- **control block** / `PoolControlBlock` / `ArenaControlBlock` = lifetime metadata for a Pool or Arena (standard `shared_ptr`-style jargon).  
+- **`PoolLifetimeToken`** / **`ArenaLifetimeToken`** = pin on that control block (`block_refs`; Arena also captures **epoch**) — *not* a storage Block.
 
 ---
 
@@ -75,7 +81,8 @@ Disambiguation rule when both appear in one paragraph:
 | Term | Location | Convention |
 |------|----------|------------|
 | **registry index / class index** | `Pool` (`slabs16[i]`, `selectClassIndex`) | Never say “registry slot” (collides with allocatable **Slot**). |
-| **arena teardown / arena path** | `Pool` lifetime docs | Means destroying `Pool` before handles/tokens for bulk reclaim; never call `Pool` itself an “arena” (it is not a bump allocator). |
+| **arena teardown / dispose** | `Arena` (not Pool) | Bulk reclaim via `dispose` / `~Arena` / `reset`+epoch; outstanding `ArenaDeleter`s no-op. Prefer **Arena** in new prose; transitional Pool pool-first path is being retired (Phase 2). Never call `Pool` itself an “arena.” |
+| **BumpArena** | Deferred peer | Monotonic cursor / region (solver need B); **not** this slab-backed `Arena`. |
 | **`ISlab`** | `spallocator/impl/islab.hpp` | Narrow virtual backend interface (`Slab` / `SlabProxy`). |
 | **`Slab`** | `spallocator/impl/slab.hpp` | Runtime-`elem_size` size-class engine (`Slab<Alignment, Lock>`); all three Pool ladders. |
 | **`retained_mapped_bytes`** | `PoolStats` | Mapped **Block** bytes across size-class Slabs (not live client use; not `SlabProxy`). |
