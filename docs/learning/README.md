@@ -35,7 +35,9 @@ social-media post draft.
 | 10 | [Bitmaps can beat freelist folklore](L10-freemap-slots.md) | Bitmaps / freemaps for fixed cells |
 | — | [Name every layer — or you mix the design](R2-composition-layout-path.md) | How L06→L10 fit together |
 
-Hero diagrams live under [assets/](assets/).
+Hero diagrams live under [assets/](assets/) (Cool Plate SVG; matching JPG
+rasters beside each SVG for convenience). These notes are **self-contained
+library lessons** — not LinkedIn article/post kits.
 
 ## How to read
 

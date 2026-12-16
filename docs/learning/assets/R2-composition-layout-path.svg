@@ -3,12 +3,12 @@
   <desc id="desc">Five-step composition path: pool vs slab, size classes, headers, alignment, freemap.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .card { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .card { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
     </style>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -50,7 +50,7 @@
   <text class="muted" x="1044" y="320" text-anchor="middle" font-size="14">bits per Slot</text>
   <text class="muted" x="1044" y="350" text-anchor="middle" font-size="13">next-fit + CTZ</text>
 
-  <path d="M148 480 H1044" stroke="#2bb8a6" stroke-width="3" fill="none"/>
+  <path d="M148 480 H1044" stroke="#0A7A6C" stroke-width="3" fill="none"/>
   <circle class="accent" cx="148" cy="480" r="8"/>
   <circle class="accent" cx="372" cy="480" r="8"/>
   <circle class="accent" cx="596" cy="480" r="8"/>

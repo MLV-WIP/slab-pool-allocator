@@ -3,20 +3,20 @@
   <desc id="desc">Story: a broken chain (allocate vs deallocate) vs a closed clasp (handle owns the pairing).</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .warn { fill: #e08a3c; }
-      .bad { fill: #c45c3a; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; fill: #e8eef6; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .warn { fill: #A67C1A; }
+      .bad { fill: #A34A2C; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; fill: #0E1820; }
     </style>
     <marker id="arrWarn" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6 Z" fill="#e08a3c"/>
+      <path d="M0,0 L8,3 L0,6 Z" fill="#A67C1A"/>
     </marker>
     <marker id="arrOk" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+      <path d="M0,0 L8,3 L0,6 Z" fill="#0A7A6C"/>
     </marker>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -29,30 +29,30 @@
   <text class="ink" x="92" y="136" font-size="19" font-weight="600">Trap — the chain snaps</text>
 
   <!-- Chain link: allocate -->
-  <ellipse cx="200" cy="240" rx="70" ry="42" fill="none" stroke="#e08a3c" stroke-width="8"/>
+  <ellipse cx="200" cy="240" rx="70" ry="42" fill="none" stroke="#A67C1A" stroke-width="8"/>
   <text class="mono" x="200" y="246" text-anchor="middle" font-size="14">allocate</text>
 
   <!-- Broken gap with jagged break -->
-  <path d="M270 240 H330" stroke="#c45c3a" stroke-width="5" stroke-dasharray="10 8"/>
-  <path d="M300 210 L310 250 L295 270" fill="none" stroke="#c45c3a" stroke-width="3"/>
+  <path d="M270 240 H330" stroke="#A34A2C" stroke-width="5" stroke-dasharray="10 8"/>
+  <path d="M300 210 L310 250 L295 270" fill="none" stroke="#A34A2C" stroke-width="3"/>
   <text class="bad" x="300" y="200" text-anchor="middle" font-size="13" font-weight="700">SNAP</text>
 
   <!-- Falling / dangling deallocate -->
-  <ellipse cx="420" cy="320" rx="78" ry="42" fill="none" stroke="#c45c3a" stroke-width="6" stroke-dasharray="8 6" opacity="0.55" transform="rotate(18 420 320)"/>
+  <ellipse cx="420" cy="320" rx="78" ry="42" fill="none" stroke="#A34A2C" stroke-width="6" stroke-dasharray="8 6" opacity="0.55" transform="rotate(18 420 320)"/>
   <text class="muted mono" x="420" y="326" text-anchor="middle" font-size="13" transform="rotate(18 420 320)">deallocate?</text>
 
   <!-- Motion: early exit lightning -->
-  <path d="M300 280 L280 340 L310 330 L290 400" fill="none" stroke="#e08a3c" stroke-width="3"/>
+  <path d="M300 280 L280 340 L310 330 L290 400" fill="none" stroke="#A67C1A" stroke-width="3"/>
   <text class="warn" x="340" y="380" font-size="14" font-weight="600">early return / throw</text>
   <text class="muted" x="340" y="402" font-size="13">promise never kept</text>
 
   <!-- Object left stranded -->
-  <circle cx="200" cy="400" r="36" fill="#3a2a28" stroke="#c45c3a" stroke-width="3"/>
+  <circle cx="200" cy="400" r="36" fill="#F7EBE7" stroke="#A34A2C" stroke-width="3"/>
   <text class="ink" x="200" y="406" text-anchor="middle" font-size="16" font-weight="600">T*</text>
   <text class="muted" x="200" y="460" text-anchor="middle" font-size="13">stranded raw pointer</text>
 
   <!-- Divider -->
-  <path d="M580 120 V520" stroke="#3a4d66" stroke-width="2" stroke-dasharray="4 8"/>
+  <path d="M580 120 V520" stroke="#B8C4D0" stroke-width="2" stroke-dasharray="4 8"/>
 
   <!-- RIGHT: closed clasp / handle -->
   <circle class="accent" cx="640" cy="130" r="16"/>
@@ -63,24 +63,24 @@
   <path d="M720 220
            C720 160, 900 160, 900 220
            C900 280, 720 280, 720 220 Z"
-        fill="none" stroke="#2bb8a6" stroke-width="10"/>
+        fill="none" stroke="#0A7A6C" stroke-width="10"/>
   <text class="mono" x="810" y="200" text-anchor="middle" font-size="13">allocate</text>
   <text class="mono" x="810" y="248" text-anchor="middle" font-size="13">deallocate</text>
 
   <!-- Handle as clasp at bottom of loop -->
-  <rect x="760" y="300" width="100" height="56" rx="28" fill="#1f3a38" stroke="#2bb8a6" stroke-width="3"/>
+  <rect x="760" y="300" width="100" height="56" rx="28" fill="#E8F5F2" stroke="#0A7A6C" stroke-width="3"/>
   <text class="ink" x="810" y="334" text-anchor="middle" font-size="15" font-weight="600">handle</text>
 
   <!-- Arrow down from clasp -->
-  <path d="M810 356 V400" stroke="#2bb8a6" stroke-width="3" marker-end="url(#arrOk)"/>
+  <path d="M810 356 V400" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrOk)"/>
 
   <!-- Paired outcomes -->
   <text class="accent" x="810" y="430" text-anchor="middle" font-size="15" font-weight="600">object lifetime = resource lifetime</text>
   <text class="muted" x="700" y="470" text-anchor="middle" font-size="14">finalize ~T</text>
   <text class="muted" x="920" y="470" text-anchor="middle" font-size="14">reclaim slot</text>
-  <circle cx="700" cy="500" r="8" fill="#2bb8a6"/>
-  <circle cx="920" cy="500" r="8" fill="#2bb8a6"/>
-  <path d="M708 500 H912" stroke="#2bb8a6" stroke-width="2"/>
+  <circle cx="700" cy="500" r="8" fill="#0A7A6C"/>
+  <circle cx="920" cy="500" r="8" fill="#0A7A6C"/>
+  <path d="M708 500 H912" stroke="#0A7A6C" stroke-width="2"/>
 
   <text class="muted" x="48" y="580" font-size="14">Factories hold the clasp so app code rarely touches std::byte*</text>
 </svg>

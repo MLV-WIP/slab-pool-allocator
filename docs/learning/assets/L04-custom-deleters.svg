@@ -3,20 +3,20 @@
   <desc id="desc">Numbered last-rite anatomy: finalize then reclaim, gated by lifetime token.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .amber { fill: #e0b03c; }
-      .warn { fill: #e08a3c; }
-      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .step { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
-      .step-on { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .warn { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step-on { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 2; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
     <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+      <path d="M0,0 L8,3 L0,6 Z" fill="#0A7A6C"/>
     </marker>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -31,7 +31,7 @@
   <rect class="step" x="80" y="230" width="270" height="80" rx="10"/>
   <text class="ink mono" x="215" y="278" text-anchor="middle" font-size="16">unique / shared_ptr</text>
   <text class="muted" x="215" y="360" text-anchor="middle" font-size="15">destructor → deleter()</text>
-  <path d="M215 390 V480" stroke="#2bb8a6" stroke-width="3" marker-end="url(#arrT)"/>
+  <path d="M215 390 V480" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
   <text class="muted" x="215" y="510" text-anchor="middle" font-size="14">runs the policy</text>
 
   <!-- Deleter steps -->
@@ -44,7 +44,7 @@
   <text class="ink" x="600" y="270" text-anchor="middle" font-size="18" font-weight="600">Finalize</text>
   <text class="muted mono" x="600" y="298" text-anchor="middle" font-size="15">run ~T</text>
 
-  <path d="M600 320 V350" stroke="#2bb8a6" stroke-width="3" marker-end="url(#arrT)"/>
+  <path d="M600 320 V350" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
 
   <rect class="step-on" x="470" y="360" width="260" height="90" rx="10"/>
   <text class="ink" x="600" y="400" text-anchor="middle" font-size="18" font-weight="600">Reclaim</text>
@@ -63,7 +63,7 @@
   <rect class="step-on" x="850" y="360" width="260" height="70" rx="10"/>
   <text class="ink" x="980" y="402" text-anchor="middle" font-size="16">alive → reclaim</text>
 
-  <rect class="step" x="850" y="450" width="260" height="50" rx="10" stroke="#e08a3c"/>
+  <rect class="step" x="850" y="450" width="260" height="50" rx="10" stroke="#A67C1A"/>
   <text class="warn" x="980" y="482" text-anchor="middle" font-size="15" font-weight="600">!alive → deliberate no-op</text>
 
   <text class="muted" x="48" y="590" font-size="15">Stateful deleter costs size — often intentional: the token is the pin</text>

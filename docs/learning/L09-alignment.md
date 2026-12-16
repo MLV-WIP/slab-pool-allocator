@@ -1,6 +1,6 @@
 # Alignment belongs in the allocation key
 
-![Alignment classes — installed ladders; default warm-start class ≤16](assets/L09-alignment.svg)
+![Alignment classes — installed ladders 16/32/64/128; 4/8 over-align into class 16](assets/L09-alignment.svg)
 
 On Linux, `new`/`malloc` typically give you 16-byte alignment. Your type may ask
 for more — and free still has to recover the story. (macOS has its own defaults;

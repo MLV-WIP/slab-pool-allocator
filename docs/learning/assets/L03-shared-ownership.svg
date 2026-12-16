@@ -3,17 +3,17 @@
   <desc id="desc">Three owners share one ledger (control block); object bytes live separately. Labels fully visible.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .amber { fill: #e0b03c; }
-      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .ledger { fill: #2c3c52; stroke: #e0b03c; stroke-width: 3; }
-      .obj { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 3; }
-      .owner { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .ledger { fill: #FFFFFF; stroke: #A67C1A; stroke-width: 3; }
+      .obj { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 3; }
+      .owner { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -34,8 +34,8 @@
   <rect class="owner" x="460" y="145" width="140" height="54" rx="27"/>
   <text class="ink mono" x="530" y="178" text-anchor="middle" font-size="14">shared_ptr</text>
 
-  <path d="M170 199 V230 H530 V199 M350 199 V230" fill="none" stroke="#9aabc2" stroke-width="2"/>
-  <path d="M350 230 V255" stroke="#e0b03c" stroke-width="3"/>
+  <path d="M170 199 V230 H530 V199 M350 199 V230" fill="none" stroke="#5C6D7C" stroke-width="2"/>
+  <path d="M350 230 V255" stroke="#A67C1A" stroke-width="3"/>
 
   <!-- Layer 2: control block — label ABOVE the box so nothing clips -->
   <g>
@@ -48,7 +48,7 @@
   <text class="ink" x="350" y="340" text-anchor="middle" font-size="17" font-weight="600">refcount · weakcount · deleter</text>
   <text class="muted" x="350" y="372" text-anchor="middle" font-size="14">Tracks liveness — not the object bytes</text>
 
-  <path d="M350 400 V430" stroke="#2bb8a6" stroke-width="3"/>
+  <path d="M350 400 V430" stroke="#0A7A6C" stroke-width="3"/>
 
   <!-- Layer 3: object — label ABOVE the box -->
   <g>

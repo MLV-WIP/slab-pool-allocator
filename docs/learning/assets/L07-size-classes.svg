@@ -3,18 +3,18 @@
   <desc id="desc">Ladder rungs with internal waste shaded; footprint equals user plus header; over-max goes to proxy.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .amber { fill: #e0b03c; }
-      .warn { fill: #e08a3c; }
-      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .rung { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
-      .rung-on { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
-      .waste { fill: #e08a3c; opacity: 0.55; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .warn { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .rung { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .rung-on { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 2; }
+      .waste { fill: #A67C1A; opacity: 0.55; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -27,24 +27,29 @@
   <text class="num" x="88" y="168" text-anchor="middle" font-size="16">1</text>
   <text class="ink" x="118" y="168" font-size="18" font-weight="600">Deliberate waste budget (ladder)</text>
 
-  <!-- rungs visual -->
-  <rect class="rung" x="100" y="210" width="120" height="44" rx="8"/>
-  <text class="ink mono" x="160" y="238" text-anchor="middle" font-size="15">16</text>
-  <rect class="rung" x="240" y="210" width="120" height="44" rx="8"/>
-  <text class="ink mono" x="300" y="238" text-anchor="middle" font-size="15">32</text>
-  <rect class="rung-on" x="380" y="210" width="140" height="44" rx="8"/>
-  <text class="ink mono" x="450" y="238" text-anchor="middle" font-size="15">48</text>
-  <rect class="rung" x="540" y="210" width="140" height="44" rx="8"/>
-  <text class="ink mono" x="610" y="238" text-anchor="middle" font-size="15">64 …</text>
+  <!-- rungs: 16…128 with 128 highlighted (matches 116 → 128 example) -->
+  <rect class="rung" x="100" y="210" width="68" height="44" rx="8"/>
+  <text class="ink mono" x="134" y="238" text-anchor="middle" font-size="14">16</text>
+  <rect class="rung" x="176" y="210" width="68" height="44" rx="8"/>
+  <text class="ink mono" x="210" y="238" text-anchor="middle" font-size="14">32</text>
+  <rect class="rung" x="252" y="210" width="68" height="44" rx="8"/>
+  <text class="ink mono" x="286" y="238" text-anchor="middle" font-size="14">48</text>
+  <rect class="rung" x="328" y="210" width="68" height="44" rx="8"/>
+  <text class="ink mono" x="362" y="238" text-anchor="middle" font-size="14">64</text>
+  <rect class="rung" x="404" y="210" width="68" height="44" rx="8"/>
+  <text class="ink mono" x="438" y="238" text-anchor="middle" font-size="14">96</text>
+  <rect class="rung-on" x="480" y="210" width="88" height="44" rx="8"/>
+  <text class="ink mono" x="524" y="238" text-anchor="middle" font-size="14" font-weight="700">128</text>
+  <text class="muted mono" x="600" y="238" text-anchor="middle" font-size="18">…</text>
 
   <text class="muted" x="400" y="290" text-anchor="middle" font-size="14">16 rungs per alignment class · policy, not a law of nature</text>
 
   <!-- footprint example -->
   <text class="ink" x="100" y="340" font-size="16" font-weight="600">Footprint = user + header</text>
   <rect class="rung" x="100" y="360" width="520" height="70" rx="10"/>
-  <rect x="110" y="372" width="280" height="46" rx="6" fill="#2bb8a6" opacity="0.85"/>
+  <rect x="110" y="372" width="280" height="46" rx="6" fill="#0A7A6C" opacity="0.85"/>
   <text class="num" x="250" y="402" text-anchor="middle" font-size="15">user 100</text>
-  <rect x="390" y="372" width="80" height="46" rx="6" fill="#e0b03c" opacity="0.9"/>
+  <rect x="390" y="372" width="80" height="46" rx="6" fill="#A67C1A" opacity="0.9"/>
   <text class="num" x="430" y="402" text-anchor="middle" font-size="13">hdr</text>
   <rect class="waste" x="470" y="372" width="140" height="46" rx="6"/>
   <text class="num" x="540" y="402" text-anchor="middle" font-size="13">internal</text>
@@ -60,7 +65,7 @@
   <text class="ink" x="966" y="248" text-anchor="middle" font-size="16" font-weight="600">Internal waste</text>
   <text class="muted" x="966" y="276" text-anchor="middle" font-size="14">simple recycling · O(1)-ish</text>
 
-  <rect class="rung" x="812" y="322" width="308" height="90" rx="10" stroke="#e08a3c"/>
+  <rect class="rung" x="812" y="322" width="308" height="90" rx="10" stroke="#A67C1A"/>
   <text class="warn" x="966" y="360" text-anchor="middle" font-size="16" font-weight="600">External fragment</text>
   <text class="muted" x="966" y="388" text-anchor="middle" font-size="14">exact-fit heap search tax</text>
 

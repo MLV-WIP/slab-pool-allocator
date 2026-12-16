@@ -3,22 +3,22 @@
   <desc id="desc">Slot base, hidden header with routing hints, user pointer; O(1) free decode versus abandoned side-table path.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .amber { fill: #e0b03c; }
-      .warn { fill: #e08a3c; }
-      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .hdr { fill: #e0b03c; }
-      .pay { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
-      .base { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
-      .tomb { fill: #2a2228; stroke: #c45c3a; stroke-width: 2; stroke-dasharray: 6 4; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .warn { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .hdr { fill: #A67C1A; }
+      .pay { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 2; }
+      .base { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .tomb { fill: #FFFFFF; stroke: #A34A2C; stroke-width: 2; stroke-dasharray: 6 4; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
     <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+      <path d="M0,0 L8,3 L0,6 Z" fill="#0A7A6C"/>
     </marker>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -43,7 +43,7 @@
   <text class="ink" x="760" y="240" text-anchor="middle" font-size="16" font-weight="600">#### user payload ####</text>
   <text class="muted mono" x="760" y="268" text-anchor="middle" font-size="13">pointer returned to you</text>
 
-  <path d="M760 190 V170" stroke="#2bb8a6" stroke-width="3" marker-end="url(#arrT)"/>
+  <path d="M760 190 V170" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
   <text class="accent" x="760" y="160" text-anchor="middle" font-size="13" font-weight="600">user ptr</text>
 
   <!-- Bottom panels -->
@@ -56,7 +56,7 @@
   <text class="muted" x="118" y="516" font-size="14">Slab never interprets the pool header</text>
 
   <rect class="tomb" x="620" y="370" width="532" height="180" rx="12"/>
-  <circle cx="660" cy="412" r="18" fill="#c45c3a"/>
+  <circle cx="660" cy="412" r="18" fill="#A34A2C"/>
   <text class="num" x="660" y="418" text-anchor="middle" font-size="16">×</text>
   <text class="warn" x="690" y="418" font-size="17" font-weight="600">Walked away</text>
   <text class="muted" x="690" y="456" font-size="14">trailer / slot-end · side tables</text>
