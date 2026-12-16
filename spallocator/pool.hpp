@@ -1062,3 +1062,8 @@ namespace spallocator
 } // namespace spallocator
 
 #endif // POOL_HPP_
+
+// Ownership helpers (PoolDeleter, make_pool_*, PoolAllocator). Included after
+// the Pool guard so a standalone #include "pool_helpers.hpp" still works via
+// pool.hpp, and #include "pool.hpp" pulls the helpers for convenience.
+#include "pool_helpers.hpp"

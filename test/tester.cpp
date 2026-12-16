@@ -1080,6 +1080,168 @@ TEST(PoolTest, OrderlySharedPtrRunsDestructor)
 }
 
 
+// =============================================================================
+// Arena peer (Phase 1 slice) — tracked deleters; dispose / reset with owners
+// =============================================================================
+
+TEST(ArenaTest, DisposeSkipsTypedDestructorInDeleter)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    } // ~Arena → dispose; ~T not run
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+    ptr.reset(); // !alive → no-op
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+}
+
+
+TEST(ArenaTest, DisposeThenUniquePtrNoop)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> ptr;
+    Arena arena;
+    ptr = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(ptr.get_deleter().token.alive());
+    arena.dispose();
+    EXPECT_FALSE(ptr.get_deleter().token.alive());
+    EXPECT_FALSE(arena.is_alive());
+    ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+}
+
+
+TEST(ArenaTest, TwoUniquePtrsOrderlySiblingThenDispose)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> kept;
+    {
+        Arena arena;
+        kept = make_arena_unique<ArenaDtorProbe>(arena);
+        auto sibling = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(kept.get(), nullptr);
+        ASSERT_NE(sibling.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 2u);
+
+        sibling.reset(); // orderly free while alive → ~T
+        EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+        EXPECT_TRUE(kept.get_deleter().token.alive());
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_FALSE(kept.get_deleter().token.alive());
+    kept.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+}
+
+
+TEST(ArenaTest, OrderlyUniquePtrRunsDestructor)
+{
+    ArenaDtorProbe::destructions = 0;
+    Arena arena;
+    {
+        auto ptr = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, FreemapFreeWhileAlive)
+{
+    Arena arena;
+    auto* a = arena.allocate(32);
+    auto* b = arena.allocate(32);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 2u);
+    arena.deallocate(a);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    EXPECT_TRUE(arena.try_deallocate(b));
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ResetStalesPriorTokensAndAllowsNewAllocs)
+{
+    ArenaDtorProbe::destructions = 0;
+    Arena arena;
+    unique_arena_ptr<ArenaDtorProbe> stale = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(stale.get_deleter().token.alive());
+    const std::uint64_t epoch0 = stale.get_deleter().token.epoch();
+
+    arena.reset();
+    EXPECT_TRUE(arena.is_alive());
+    EXPECT_FALSE(stale.get_deleter().token.alive());
+    EXPECT_EQ(stale.get_deleter().token.epoch(), epoch0);
+
+    stale.reset(); // stale epoch → no-op
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+
+    auto fresh = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(fresh.get_deleter().token.alive());
+    EXPECT_NE(fresh.get_deleter().token.epoch(), epoch0);
+    fresh.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, DisposeSharedPtrSkipsTypedDestructor)
+{
+    ArenaDtorProbe::destructions = 0;
+    std::shared_ptr<ArenaDtorProbe> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_shared<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+    ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+}
+
+
+TEST(ArenaTest, MultiArenaIndependentDispose)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> a_ptr;
+    unique_arena_ptr<ArenaDtorProbe> b_ptr;
+    {
+        Arena a;
+        Arena b;
+        a_ptr = make_arena_unique<ArenaDtorProbe>(a);
+        b_ptr = make_arena_unique<ArenaDtorProbe>(b);
+        a.dispose();
+        EXPECT_FALSE(a_ptr.get_deleter().token.alive());
+        EXPECT_TRUE(b_ptr.get_deleter().token.alive());
+    }
+    a_ptr.reset();
+    b_ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
+}
+
+
+TEST(ArenaTest, LockPolicyParityWithPool)
+{
+    Arena arena_default;
+    Pool pool_default;
+    EXPECT_EQ(arena_default.lockPolicyName(), pool_default.lockPolicyName());
+    EXPECT_EQ(arena_default.isThreadSafe(), pool_default.isThreadSafe());
+
+    Arena arena_null(std::in_place_type<mlvlib::NullLock>);
+    Pool pool_null(std::in_place_type<mlvlib::NullLock>);
+    EXPECT_EQ(arena_null.lockPolicyName(), pool_null.lockPolicyName());
+    EXPECT_FALSE(arena_null.isThreadSafe());
+}
+
+
 TEST(PoolTest, MakePoolSharedFromHandle)
 {
     auto h = PoolHandle::create();
