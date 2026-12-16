@@ -72,7 +72,7 @@ namespace spallocator
         // Mark dead + drop DomainEngine storage. Outstanding ArenaDeleters no-op.
         void dispose();
 
-        // Bump epoch + rebuild DomainEngine (no retain-capacity yet; see 1.5).
+        // Bump epoch + retain-capacity reclaim (warm Blocks/freemaps; bump gens).
         // Prior tokens become stale and no-op; Arena stays alive for new allocs.
         void reset();
 
@@ -170,9 +170,10 @@ namespace spallocator
     inline void Arena::reset()
     {
         require_live_engine();
-        // Invalidate prior tokens before reclaiming storage.
+        // Invalidate prior tokens before freemap recycle so stale deleters
+        // no-op instead of freeing into reused Slots.
         control_->bump_epoch();
-        engine_->reinitialize();
+        engine_->reset_retain_capacity();
     }
 
     inline std::size_t Arena::trim(std::size_t keep_min)

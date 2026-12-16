@@ -200,6 +200,11 @@ namespace spallocator
         // (typically after releasing the slab lock).
         std::byte* detachBuffer() noexcept;
 
+        // Arena retain-capacity reset: keep the mapped buffer, mint a new
+        // generation, and mark every slot free. Caller must hold the shard lock
+        // and supply a non-zero generation from nextBlockGenerationLocked.
+        void resetRetainCapacity(std::uint16_t new_gen) noexcept;
+
         // Next-fit slot allocation starting at slot_start (wraps within this Block).
         // Fast path checks slot_start directly; cold word scan is split out.
         // Returns slots_per_block_ if full or not live.
@@ -466,6 +471,16 @@ namespace spallocator
         live_count_ = 0;
         freemap_.clear();
         return doomed;
+    }
+
+    template<std::size_t Alignment>
+    inline void
+    Block<Alignment>::resetRetainCapacity(std::uint16_t new_gen) noexcept
+    {
+        // Caller guarantees isLive() and new_gen != 0.
+        generation_ = new_gen;
+        live_count_ = 0;
+        freemap_.clear();
     }
 
     template<std::size_t Alignment>

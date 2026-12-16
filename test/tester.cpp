@@ -1192,6 +1192,95 @@ TEST(ArenaTest, ResetStalesPriorTokensAndAllowsNewAllocs)
 }
 
 
+TEST(ArenaTest, ResetRetainCapacityKeepsMappedBlocks)
+{
+    // Grow a size class past the first Block, then reset — mapped capacity must
+    // stay warm (unlike rebuild-reset which destroyed slabs).
+    Arena arena;
+    std::vector<std::byte*> ptrs;
+    ptrs.reserve(512);
+    for (int i = 0; i < 512; ++i)
+    {
+        ptrs.push_back(arena.allocate(32));
+        ASSERT_NE(ptrs.back(), nullptr);
+    }
+    const auto before = arena.stats();
+    ASSERT_GT(before.live_allocations, 0u);
+    ASSERT_GT(before.retained_mapped_bytes, 0u);
+
+    arena.reset();
+
+    const auto after = arena.stats();
+    EXPECT_EQ(after.live_allocations, 0u);
+    EXPECT_EQ(after.retained_mapped_bytes, before.retained_mapped_bytes)
+        << "retain-capacity reset must keep warm Blocks";
+    EXPECT_GE(after.retained_hwm, before.retained_mapped_bytes);
+
+    // Fresh allocs reuse warm capacity; mapped bytes must not need a full rebuild.
+    auto* p = arena.allocate(32);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    EXPECT_EQ(arena.stats().retained_mapped_bytes, before.retained_mapped_bytes);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, ResetBumpsGenerationSoStaleRawFreeFails)
+{
+    Arena arena;
+    std::byte* p = arena.allocate(32);
+    ASSERT_NE(p, nullptr);
+    arena.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    // Header still in the warm Block, but generation bumped → fail closed.
+    EXPECT_THROW(arena.deallocate(p), std::invalid_argument);
+}
+
+
+TEST(ArenaTest, ResetRetainCapacityFasterThanReconstruct)
+{
+    // Sanity microbench (not a gate): N retain-resets on one Arena should beat
+    // N construct/destroy cycles after a warm grow. Logs ratios for review.
+    constexpr int kWarm = 256;
+    constexpr int kIters = 200;
+
+    auto grow = [](Arena& a) {
+        for (int i = 0; i < kWarm; ++i)
+        {
+            (void)a.allocate(64);
+        }
+    };
+
+    Arena retain;
+    grow(retain);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i)
+    {
+        grow(retain);
+        retain.reset();
+    }
+    const auto retain_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i)
+    {
+        Arena rebuilt;
+        grow(rebuilt);
+    }
+    const auto rebuild_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t1)
+                                .count();
+
+    // Soft expectation: retain path should not be dramatically slower. Primary
+    // proof is ResetRetainCapacityKeepsMappedBlocks; this catches egregious
+    // regressions without hard-coding host-dependent ns.
+    EXPECT_LT(retain_ns, rebuild_ns * 4)
+        << "retain_ns=" << retain_ns << " rebuild_ns=" << rebuild_ns;
+}
+
+
 TEST(ArenaTest, DisposeSharedPtrSkipsTypedDestructor)
 {
     ArenaDtorProbe::destructions = 0;

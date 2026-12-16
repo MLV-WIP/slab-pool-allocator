@@ -362,9 +362,9 @@ void scratch_phase() {
   Pool APIs; Pool must outlive containers (Phase 2 hardens that).
 - Do not park durable resources (fds, mutexes, owning pointers to non-Arena
   memory) only inside objects you might abandon on dispose.
-- `reset` invalidates prior tokens via **epoch** (rebuild engine today;
-  retain-capacity is a later step). Dispose is one-shot dead; reset keeps the
-  Arena object alive for a new phase.
+- `reset` invalidates prior tokens via **epoch** and **retain-capacity** reclaim
+  (warm Blocks/freemaps; Block generations bump). Dispose is one-shot dead;
+  reset keeps the Arena object alive for a new phase.
 
 #### Heap handle domain (optional)
 

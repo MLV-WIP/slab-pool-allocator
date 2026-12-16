@@ -267,6 +267,10 @@ namespace spallocator
         // to 0 Blocks while shard 0 retains the warm Block.
         std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1) override;
 
+        // Arena::reset: abandon live slots; keep mapped Blocks; bump generations
+        // so stale header hints fail closed if someone frees after reset.
+        void resetRetainCapacity() override;
+
         std::size_t getAllocatedMemory() const override { return getBlockCount() * block_bytes_; }
         std::uint64_t liveAllocationCount() const override;
 
@@ -440,6 +444,8 @@ namespace spallocator
         void reclaimShardLocked(Shard& shard,
                                 std::size_t keep_min,
                                 std::vector<std::byte*>& to_free);
+
+        void resetRetainCapacityShardLocked(Shard& shard);
 
         SPALLOCATOR_NOINLINE bool deallocateUnhinted(std::byte* item);
 
@@ -833,6 +839,56 @@ namespace spallocator
         }
 
         return to_free.size();
+    }
+
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<Alignment, Lock>::resetRetainCapacity()
+    {
+        if constexpr (kCanShard)
+        {
+            if (Shard* const sec = shard_dir_.secondary_shards.load(std::memory_order_acquire);
+                sec != nullptr)
+            {
+                // secondary_shards[0 .. shard_mask) = shards 1..K-1 (same as trim).
+                for (std::size_t s = 0; s < shard_dir_.shard_mask; ++s)
+                {
+                    Shard& shard = sec[s];
+                    typename lock_traits::guard_type guard(shard.lock);
+                    resetRetainCapacityShardLocked(shard);
+                }
+            }
+        }
+
+        {
+            typename lock_traits::guard_type guard(primary_shard_.lock);
+            resetRetainCapacityShardLocked(primary_shard_);
+        }
+    }
+
+    template<std::size_t Alignment, mlvlib::BasicLockable Lock>
+    inline void Slab<Alignment, Lock>::resetRetainCapacityShardLocked(Shard& shard)
+    {
+        mlvlib::assert_lock_held(shard.lock);
+
+        const std::size_t nblocks = shard.blocks_.size();
+        for (std::size_t i = 0; i < nblocks; ++i)
+        {
+            block_type& blk = shard.blocks_[i];
+            if (!blk.isLive())
+            {
+                continue;
+            }
+            const std::uint16_t gen = nextBlockGenerationLocked(shard);
+            blk.resetRetainCapacity(gen);
+            // Full Blocks had their available bit cleared; restore after free-all.
+            if (i < shard.block_available_map_.size())
+            {
+                shard.block_available_map_.set(i);
+            }
+        }
+        shard.live_allocs_ = 0;
+        shard.alloc_cursor_block_ = 0;
+        shard.alloc_cursor_slot_ = 0;
     }
 
     template<std::size_t Alignment, mlvlib::BasicLockable Lock>

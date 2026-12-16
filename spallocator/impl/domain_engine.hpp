@@ -410,6 +410,9 @@ namespace impl
 
         void reinitialize();
 
+        // Arena::reset: abandon live items; keep warm size-class Blocks.
+        void reset_retain_capacity();
+
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
         void deallocate(std::byte* item);
@@ -511,6 +514,30 @@ namespace impl
     inline void DomainEngine::reinitialize()
     {
         reinitialize_();
+    }
+
+    inline void DomainEngine::reset_retain_capacity()
+    {
+        auto reset_ladder = [](auto& ladder) {
+            for (auto& slab : ladder)
+            {
+                if (slab)
+                {
+                    slab->resetRetainCapacity();
+                }
+            }
+        };
+        reset_ladder(slabs16);
+        reset_ladder(slabs32);
+        reset_ladder(slabs64);
+        reset_ladder(slabs128);
+        if (large_slab)
+        {
+            large_slab->resetRetainCapacity();
+        }
+        // Sticky non_empty_slabs_ bits stay latched (ever-used). Live counts are
+        // zeroed inside each slab so live_allocation_count() reads 0.
+        // Peak HWMs intentionally survive across Arena::reset phases.
     }
 
     inline SlabLifetimeHook DomainEngine::make_slab_hook(std::uint64_t bit) noexcept
