@@ -240,7 +240,7 @@ flowchart TB
   Arena["Arena — dispose / reset"]
   Engine["DomainEngine — shared impl"]
   Slab["Slab&lt;Alignment, Lock&gt; — size-class engine"]
-  Proxy["SlabProxy — oversized new[] / delete[]"]
+  Proxy["SlabProxy — Pool overflow only"]
   Block["Block — mapped chunk + freemap"]
   Slot["Slot — fixed cell / slot base"]
   User["user pointer = slot base + header"]
@@ -248,7 +248,7 @@ flowchart TB
   Pool --> Engine
   Arena --> Engine
   Engine --> Slab
-  Engine --> Proxy
+  Pool -.-> Proxy
   Slab --> Block
   Block --> Slot
   Slot --> User
@@ -257,18 +257,20 @@ flowchart TB
 ```text
   Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
   User pointer (Pool::allocate / Arena::allocate) = slot base + header.
+  Arena: size-class Slabs only (no SlabProxy). Pool: Slabs + SlabProxy overflow.
 ```
 
 | Concept | Role here |
 |---------|-----------|
-| **`Pool`** | First-class public API: long-lived namespaces; lock-free routing, headers, `trim` / accounting; **orderly** teardown (owners die first) |
-| **`Arena`** | First-class public API: same substrate; **`dispose` / `reset` / `~Arena`** with `ArenaDeleter` no-op after dispose |
-| **`DomainEngine`** | Shared `impl/` under both (ladders, registries, header glue) — not a public product type |
+| **`Pool`** | First-class public API: long-lived namespaces; lock-free routing, headers, `trim` / accounting; **orderly** teardown (owners die first); **includes `SlabProxy`** for oversized |
+| **`Arena`** | First-class public API: size-class ladder only; **`dispose` / `reset` / `~Arena`** with `ArenaDeleter` no-op after dispose; oversized throws |
+| **`DomainEngine`** | Shared `impl/` under both (ladders, registries, header glue) — not a public product type; Proxy optional per façade |
 | **`Slab`** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
 | **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
-| **`SlabProxy`** | Same *interface* as a size-class backend, different *strategy* (direct `new[]`/`delete[]`, no Block/Slot recycling) |
+| **`SlabProxy`** | Pool-only overflow backend (`new[]`/`delete[]`); **not** installed on Arena (delete cannot be guaranteed across dispose/reset) |
 
 Destroying a `Pool` or disposing an `Arena` drops that whole allocation set.
+Arena never routes oversized footprints to Proxy — those requests throw.
 Several `Pool` / `Arena` instances isolate namespaces (for example per shard).
 Speeding up alloc/free of 64-byte objects is primarily a **slab** concern;
 naming “the memory for this request handler” is primarily a **Pool or Arena**
@@ -915,7 +917,7 @@ that meets the workload; re-check after compiler or standard-library upgrades.
 | General-purpose alloc/free; no special lifetime story | `new` / `delete`, `std::allocator`, containers as usual | Highly tuned; zero maintenance in *your* code |
 | STL containers with a shared runtime resource; stack buffers; easy composition | `std::pmr` (`monotonic_buffer_resource`, `synchronized_pool_resource` / `unsynchronized_pool_resource`, custom `memory_resource`) | Value-based allocators; virtual dispatch is usually cheap vs allocation itself |
 | Long-lived namespace(s); concurrent churn; size-class recycle; RAII / STL; **owners die before the Pool** | **`spallocator::Pool`** | Size-class slabs + large fallback + `make_pool_*` / `PoolAllocator` |
-| Phase / scratch; allocate then **dispose** (owners may outlive); freemap free OK while alive | **`spallocator::Arena`** | Same slab engine; `dispose` / `reset`+epoch + `ArenaDeleter` no-op after dispose |
+| Phase / scratch; allocate then **dispose** (owners may outlive); freemap free OK while alive; **size-class only** | **`spallocator::Arena`** | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
 | Bounded phase; allocate forward; almost no individual free; visit-order pack | **BumpArena** (**deferred**) | Monotonic cursor — not this slab-backed Arena. Prefer Arena (above) when size-class recycle + dispose rescue matter |
 
 If profiling cannot show a win over the standard library (or over `std::pmr`

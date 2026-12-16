@@ -37,7 +37,6 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -193,6 +192,17 @@ namespace spallocator
             return kLadder64[kLadder64Count - 1];
         }
         return kLadder128[kLadder128Count - 1];
+    }
+
+    // Max user bytes that still fit a size-class Slot (footprint ≤ ladder max).
+    // Arena (`DomainEngine<false>`) rejects allocations above this for the
+    // given alignment; Pool may spill to SlabProxy instead.
+    constexpr std::size_t maxSizeClassUserBytes(
+        std::size_t alignment = kDefaultAlignment) noexcept
+    {
+        const std::size_t header_size = 8 < alignment ? alignment : 8;
+        const std::size_t alignment_class = nativeAlignmentClass(alignment);
+        return alignmentClassMaxElem(alignment_class) - header_size;
     }
 
     constexpr bool isValidAlignment(std::size_t alignment) noexcept
@@ -390,6 +400,8 @@ namespace impl
 
     // Shared Domain substrate: ladders, routing, headers glue, ISlab registries.
     // Pool and Arena are thin façades over this engine (Option A).
+    // EnableSlabProxy: Pool=true (overflow); Arena=false (ladder-only).
+    template<bool EnableSlabProxy = true>
     class DomainEngine
     {
     public:
@@ -408,10 +420,13 @@ namespace impl
         DomainEngine(DomainEngine&&) = delete;
         DomainEngine& operator=(DomainEngine&&) = delete;
 
-        void reinitialize();
-
         // Arena::reset: abandon live items; keep warm size-class Blocks.
         void reset_retain_capacity();
+
+        [[nodiscard]] static constexpr bool slab_proxy_enabled() noexcept
+        {
+            return EnableSlabProxy;
+        }
 
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
@@ -471,52 +486,32 @@ namespace impl
 #endif
         std::atomic<std::uint64_t> live_hwm_{0};
         std::atomic<std::uint64_t> retained_hwm_{0};
-
-        std::function<void()> reinitialize_;
     };
 
+    using PoolDomainEngine = DomainEngine<true>;
+    using ArenaDomainEngine = DomainEngine<false>;
 
-    inline DomainEngine::DomainEngine()
+
+    template<bool EnableSlabProxy>
+    inline DomainEngine<EnableSlabProxy>::DomainEngine()
         : DomainEngine(std::in_place_type<DefaultSlabLock>)
     {
     }
 
+    template<bool EnableSlabProxy>
     template<mlvlib::BasicLockable Lock>
-    inline DomainEngine::DomainEngine(
+    inline DomainEngine<EnableSlabProxy>::DomainEngine(
         std::in_place_type_t<Lock> /*tag*/,
         std::atomic<std::uint64_t>* handle_refs,
         const bool* heap_owned)
         : handle_refs_(handle_refs)
         , heap_owned_(heap_owned)
-        , reinitialize_([this, handle_refs, heap_owned]() {
-              slabs16 = {};
-              slabs32 = {};
-              slabs64 = {};
-              slabs128 = {};
-              large_slab.reset();
-              non_empty_slabs_.store(0, std::memory_order_relaxed);
-#if SPALLOCATOR_POOL_COUNTERS
-              alloc_ok_.store(0, std::memory_order_relaxed);
-              alloc_fail_.store(0, std::memory_order_relaxed);
-              free_ok_.store(0, std::memory_order_relaxed);
-              free_fail_.store(0, std::memory_order_relaxed);
-#endif
-              live_hwm_.store(0, std::memory_order_relaxed);
-              retained_hwm_.store(0, std::memory_order_relaxed);
-              handle_refs_ = handle_refs;
-              heap_owned_ = heap_owned;
-              init_slabs<Lock>();
-          })
     {
         init_slabs<Lock>();
     }
 
-    inline void DomainEngine::reinitialize()
-    {
-        reinitialize_();
-    }
-
-    inline void DomainEngine::reset_retain_capacity()
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::reset_retain_capacity()
     {
         auto reset_ladder = [](auto& ladder) {
             for (auto& slab : ladder)
@@ -540,7 +535,8 @@ namespace impl
         // Peak HWMs intentionally survive across Arena::reset phases.
     }
 
-    inline SlabLifetimeHook DomainEngine::make_slab_hook(std::uint64_t bit) noexcept
+    template<bool EnableSlabProxy>
+    inline SlabLifetimeHook DomainEngine<EnableSlabProxy>::make_slab_hook(std::uint64_t bit) noexcept
     {
         return SlabLifetimeHook{
             .non_empty_mask = &non_empty_slabs_,
@@ -550,7 +546,8 @@ namespace impl
         };
     }
 
-    inline std::byte* DomainEngine::allocate(std::size_t item_size,
+    template<bool EnableSlabProxy>
+    inline std::byte* DomainEngine<EnableSlabProxy>::allocate(std::size_t item_size,
                                      std::size_t alignment /* = kDefaultAlignment */)
     {
         if (item_size > kMaxAllocationBytes) [[unlikely]]
@@ -573,7 +570,26 @@ namespace impl
         const std::size_t alloc_size = item_size + header_size;
         const std::size_t alignment_class = nativeAlignmentClass(alignment);
         const std::size_t class_index = selectClassIndex(alloc_size, alignment_class);
+
+        if constexpr (!EnableSlabProxy)
+        {
+            if (class_index == kSlabIndexNpos) [[unlikely]]
+            {
+                note_alloc_fail();
+                throw std::out_of_range(
+                    "Allocation exceeds Arena size-class ladder maximum for this "
+                    "alignment (Arena has no SlabProxy; use Pool for oversized "
+                    "allocations)");
+            }
+        }
+
         ISlab* const slab = resolve_slab_by_index(class_index, alignment_class);
+        if (slab == nullptr) [[unlikely]]
+        {
+            note_alloc_fail();
+            throw std::out_of_range(
+                "Allocation exceeds size-class ladder (no SlabProxy backend)");
+        }
 
         debug_println("Allocated {} bytes, alignment_class={}, slab={}",
                       alloc_size, alignment_class,
@@ -600,7 +616,8 @@ namespace impl
         return user_ptr;
     }
 
-    inline void DomainEngine::deallocate(std::byte* item)
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::deallocate(std::byte* item)
     {
         if (item == nullptr)
         {
@@ -619,7 +636,8 @@ namespace impl
         }
     }
 
-    inline bool DomainEngine::try_deallocate(std::byte* item) noexcept
+    template<bool EnableSlabProxy>
+    inline bool DomainEngine<EnableSlabProxy>::try_deallocate(std::byte* item) noexcept
     {
         if (item == nullptr)
         {
@@ -640,7 +658,8 @@ namespace impl
         }
     }
 
-    inline bool DomainEngine::deallocate_live(std::byte* item)
+    template<bool EnableSlabProxy>
+    inline bool DomainEngine<EnableSlabProxy>::deallocate_live(std::byte* item)
     {
         const detail::DecodedAllocHeader hdr = detail::decodeAndInvalidateAllocHeader(
             item, kLadder16Count, kSlabNativeAlignment, kMaxAlignment);
@@ -683,6 +702,12 @@ namespace impl
         {
             slab = resolve_slab(hdr.alloc_size, alignment_class);
         }
+        if (slab == nullptr) [[unlikely]]
+        {
+            note_free_fail();
+            throw std::invalid_argument(
+                "invalid pointer: SlabProxy class with Proxy disabled");
+        }
 
         debug_println(
             "Deallocating {} bytes at ptr={}, alignment_class={}, slab={}",
@@ -716,7 +741,8 @@ namespace impl
         return pinned_for_retire;
     }
 
-    inline std::size_t DomainEngine::trim(std::size_t keep_min)
+    template<bool EnableSlabProxy>
+    inline std::size_t DomainEngine<EnableSlabProxy>::trim(std::size_t keep_min)
     {
         std::size_t reclaimed = 0;
 
@@ -759,7 +785,8 @@ namespace impl
     // DomainEngine — Observability & concurrency metadata
     // ---------------------------------------------------------------------------
 
-    inline PoolStats DomainEngine::stats()
+    template<bool EnableSlabProxy>
+    inline PoolStats DomainEngine<EnableSlabProxy>::stats()
     {
         PoolStats s;
         s.live_allocations = live_allocation_count();
@@ -777,7 +804,8 @@ namespace impl
         return s;
     }
 
-    inline std::uint64_t DomainEngine::live_allocation_count() const noexcept
+    template<bool EnableSlabProxy>
+    inline std::uint64_t DomainEngine<EnableSlabProxy>::live_allocation_count() const noexcept
     {
         std::uint64_t mask = non_empty_slabs_.load(std::memory_order_acquire);
         std::uint64_t total = 0;
@@ -793,7 +821,8 @@ namespace impl
         return total;
     }
 
-    inline std::size_t DomainEngine::getAllocatedMemory()
+    template<bool EnableSlabProxy>
+    inline std::size_t DomainEngine<EnableSlabProxy>::getAllocatedMemory()
     {
         auto add_slab = [](std::size_t acc, const auto& slab) {
             return slab ? acc + slab->getAllocatedMemory() : acc;
@@ -806,19 +835,22 @@ namespace impl
         return total;
     }
 
-    inline bool DomainEngine::isThreadSafe() const noexcept
+    template<bool EnableSlabProxy>
+    inline bool DomainEngine<EnableSlabProxy>::isThreadSafe() const noexcept
     {
         return slabs16[0] ? slabs16[0]->isThreadSafe() : false;
     }
 
-    inline std::string_view DomainEngine::lockPolicyName() const noexcept
+    template<bool EnableSlabProxy>
+    inline std::string_view DomainEngine<EnableSlabProxy>::lockPolicyName() const noexcept
     {
         return slabs16[0] ? slabs16[0]->lockPolicyName() : std::string_view{};
     }
 
 
+    template<bool EnableSlabProxy>
     template<mlvlib::BasicLockable Lock>
-    inline void DomainEngine::init_slabs()
+    inline void DomainEngine<EnableSlabProxy>::init_slabs()
     {
         // Every alignment-class engine is installed here (immutable thereafter).
         // First data-block mapping follows shouldPreallocateFirstBlock().
@@ -827,11 +859,14 @@ namespace impl
         detail::initSlabLadder<32, Lock, kLadder32>(slabs32);
         detail::initSlabLadder<64, Lock, kLadder64>(slabs64);
         detail::initSlabLadder<128, Lock, kLadder128>(slabs128);
-        large_slab = std::make_unique<SlabProxy<Lock>>();
+        if constexpr (EnableSlabProxy)
+        {
+            large_slab = std::make_unique<SlabProxy<Lock>>();
+        }
 
         // Bind each slab to its disjoint bit in non_empty_slabs_:
         // bits 0..15 = slabs16, 16..31 = slabs32, 32..47 = slabs64,
-        // 48..62 = slabs128 (15), 63 = large_slab.
+        // 48..62 = slabs128 (15), 63 = large_slab when Proxy enabled.
         static_assert(
             kLadder16Count + kLadder32Count + kLadder64Count + kLadder128Count + 1 == 64,
             "DomainEngine::non_empty_slabs_ uses all 64 bits");
@@ -852,21 +887,26 @@ namespace impl
         {
             slab->bindLifetimeHook(make_slab_hook(std::uint64_t{1} << bit_index++));
         }
-        large_slab->bindLifetimeHook(make_slab_hook(std::uint64_t{1} << bit_index));
+        if constexpr (EnableSlabProxy)
+        {
+            large_slab->bindLifetimeHook(make_slab_hook(std::uint64_t{1} << bit_index));
+        }
     }
 
-    inline ISlab* DomainEngine::resolve_slab(std::size_t alloc_size,
+    template<bool EnableSlabProxy>
+    inline ISlab* DomainEngine<EnableSlabProxy>::resolve_slab(std::size_t alloc_size,
                                     std::size_t alignment_class) const noexcept
     {
         return resolve_slab_by_index(selectClassIndex(alloc_size, alignment_class), alignment_class);
     }
 
-    inline ISlab* DomainEngine::resolve_slab_by_index(std::size_t class_index,
+    template<bool EnableSlabProxy>
+    inline ISlab* DomainEngine<EnableSlabProxy>::resolve_slab_by_index(std::size_t class_index,
                                            std::size_t alignment_class) const noexcept
     {
         if (class_index == kSlabIndexNpos)
         {
-            return large_slab.get();
+            return large_slab.get(); // nullptr when Arena disables Proxy
         }
         if (alignment_class <= kSlabNativeAlignment)
         {
@@ -883,7 +923,8 @@ namespace impl
         return slabs128[class_index].get();
     }
 
-    inline const ISlab* DomainEngine::slab_by_bit(std::size_t bit) const noexcept
+    template<bool EnableSlabProxy>
+    inline const ISlab* DomainEngine<EnableSlabProxy>::slab_by_bit(std::size_t bit) const noexcept
     {
         if (bit < kLadder16Count)
         {
@@ -912,7 +953,8 @@ namespace impl
         return nullptr;
     }
 
-    inline void DomainEngine::note_alloc_ok() noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::note_alloc_ok() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
         const std::uint64_t a = alloc_ok_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -924,35 +966,40 @@ namespace impl
 #endif
     }
 
-    inline void DomainEngine::note_alloc_fail() noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::note_alloc_fail() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
         alloc_fail_.fetch_add(1, std::memory_order_relaxed);
 #endif
     }
 
-    inline void DomainEngine::note_free_ok() noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::note_free_ok() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
         free_ok_.fetch_add(1, std::memory_order_relaxed);
 #endif
     }
 
-    inline void DomainEngine::undo_free_ok() noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::undo_free_ok() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
         free_ok_.fetch_sub(1, std::memory_order_relaxed);
 #endif
     }
 
-    inline void DomainEngine::note_free_fail() noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::note_free_fail() noexcept
     {
 #if SPALLOCATOR_POOL_COUNTERS
         free_fail_.fetch_add(1, std::memory_order_relaxed);
 #endif
     }
 
-    inline void DomainEngine::observe_live_hwm(std::uint64_t live) noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::observe_live_hwm(std::uint64_t live) noexcept
     {
         std::uint64_t cur = live_hwm_.load(std::memory_order_relaxed);
         while (live > cur &&
@@ -963,7 +1010,8 @@ namespace impl
         }
     }
 
-    inline void DomainEngine::observe_retained_hwm(std::uint64_t retained_bytes) noexcept
+    template<bool EnableSlabProxy>
+    inline void DomainEngine<EnableSlabProxy>::observe_retained_hwm(std::uint64_t retained_bytes) noexcept
     {
         std::uint64_t cur = retained_hwm_.load(std::memory_order_relaxed);
         while (retained_bytes > cur &&

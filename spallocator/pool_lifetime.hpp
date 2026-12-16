@@ -50,7 +50,9 @@ namespace spallocator
 
     namespace impl
     {
+        template<bool EnableSlabProxy>
         class DomainEngine;
+        using PoolDomainEngine = DomainEngine<true>;
     }
 
 
@@ -87,7 +89,7 @@ namespace spallocator
 
     public: // Pool / DomainEngine glue
         void set_heap_owned() noexcept;
-        void bind_engine(impl::DomainEngine* engine) noexcept;
+        void bind_engine(impl::PoolDomainEngine* engine) noexcept;
 
         [[nodiscard]] std::atomic<std::uint64_t>* handle_refs_ptr() noexcept;
         [[nodiscard]] const bool* heap_owned_ptr() const noexcept;
@@ -112,7 +114,7 @@ namespace spallocator
         std::atomic<bool> retiring_{false};
         bool heap_owned_{false};
         Pool* pool_{nullptr};
-        impl::DomainEngine* engine_{nullptr};
+        impl::PoolDomainEngine* engine_{nullptr};
     };
 
 
@@ -265,7 +267,7 @@ namespace spallocator
         heap_owned_ = true;
     }
 
-    inline void PoolControlBlock::bind_engine(impl::DomainEngine* engine) noexcept
+    inline void PoolControlBlock::bind_engine(impl::PoolDomainEngine* engine) noexcept
     {
         engine_ = engine;
     }

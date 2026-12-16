@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -1237,10 +1238,25 @@ TEST(ArenaTest, ResetBumpsGenerationSoStaleRawFreeFails)
 }
 
 
+TEST(ArenaTest, RejectsOversizedWithoutSlabProxy)
+{
+    Arena arena;
+    // Just over ladder max for default alignment must throw (no Proxy).
+    const std::size_t over = maxSizeClassUserBytes() + 1;
+    EXPECT_THROW(arena.allocate(over), std::out_of_range);
+    // At the cap still succeeds; Pool would still accept larger via Proxy.
+    auto* ok = arena.allocate(maxSizeClassUserBytes());
+    ASSERT_NE(ok, nullptr);
+    arena.deallocate(ok);
+    Pool pool;
+    EXPECT_NO_THROW(pool.allocate(over));
+}
+
+
 TEST(ArenaTest, ResetRetainCapacityFasterThanReconstruct)
 {
-    // Sanity microbench (not a gate): N retain-resets on one Arena should beat
-    // N construct/destroy cycles after a warm grow. Logs ratios for review.
+    // Soft CI smoke vs construct/destroy (not a calibrated SLA). Always log
+    // numbers for review; primary correctness is KeepMappedBlocks.
     constexpr int kWarm = 256;
     constexpr int kIters = 200;
 
@@ -1273,9 +1289,16 @@ TEST(ArenaTest, ResetRetainCapacityFasterThanReconstruct)
                                 std::chrono::steady_clock::now() - t1)
                                 .count();
 
-    // Soft expectation: retain path should not be dramatically slower. Primary
-    // proof is ResetRetainCapacityKeepsMappedBlocks; this catches egregious
-    // regressions without hard-coding host-dependent ns.
+    const double ratio =
+        rebuild_ns > 0 ? static_cast<double>(retain_ns) / static_cast<double>(rebuild_ns)
+                       : 0.0;
+    RecordProperty("retain_ns", retain_ns);
+    RecordProperty("rebuild_ns", rebuild_ns);
+    RecordProperty("retain_over_rebuild", ratio);
+    std::cout << "[Arena reset bench] retain_ns=" << retain_ns
+              << " rebuild_ns=" << rebuild_ns << " ratio=" << ratio << '\n';
+
+    // Soft expectation: retain path should not be dramatically slower.
     EXPECT_LT(retain_ns, rebuild_ns * 4)
         << "retain_ns=" << retain_ns << " rebuild_ns=" << rebuild_ns;
 }

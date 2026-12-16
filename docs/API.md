@@ -72,10 +72,8 @@ convenience and defines allocator-only size caps.
 | `mlvlib/lifetimeobserver.hpp` | `mlvlib::LifetimeObserver` (submodule; optional) |
 
 ```
-  Pool (orderly) ──┐
-                   ├── DomainEngine (impl/) ──► Slab<16|32|64|128,Lock> / SlabProxy
-  Arena (dispose) ─┘                              │
-                                                  └── Block → Slot
+  Pool (orderly)  ── DomainEngine (+ SlabProxy) ──► Slab / SlabProxy → Block → Slot
+  Arena (dispose) ── DomainEngine (size-class only; no Proxy) ──► Slab → Block → Slot
   make_pool_* / PoolAllocator / PMR ──► PoolLifetimeToken / PoolHandle
   make_arena_* ──► ArenaLifetimeToken / ArenaDeleter
   mlvlib locks / helpers (DefaultSlabLock = SpinLock|mutex|NullLock)
@@ -183,6 +181,7 @@ Helpers you may see in headers (usually not called directly from apps):
 |----------|------|
 | `nativeAlignmentClass(alignment)` | Maps request align 4/8 → 16; otherwise returns 32, 64, or 128 |
 | `alignmentClassMaxElem(alignment_class)` | Max size-class slot on that alignment class |
+| `maxSizeClassUserBytes(alignment)` | Max **user** bytes that still fit a size-class Slot (ladder max − header). **Arena** rejects larger; **Pool** spills to `SlabProxy` |
 | `selectClassIndex(alloc_size, alignment_class)` | Ladder index or `kSlabIndexNpos` for large |
 
 ### Construction
@@ -358,13 +357,19 @@ void scratch_phase() {
 
 - Prefer `unique_arena_ptr` / `make_arena_shared` / raw `allocate`+`deallocate`
   while alive. Factories use `ArenaDeleter` (token outside the slab).
+- **Size-class only:** Arena has **no `SlabProxy`**. Footprints above the
+  alignment-class ladder max throw (`std::out_of_range`). Cap helper:
+  `maxSizeClassUserBytes(alignment)` (e.g. default align → last `kLadder16`
+  rung minus header). That limit is fixed for this build — use **Pool** for
+  oversized / Proxy overflow.
 - Do **not** confuse with `PoolAllocator` / Pool PMR across dispose — those are
   Pool APIs; Pool must outlive containers (Phase 2 hardens that).
 - Do not park durable resources (fds, mutexes, owning pointers to non-Arena
   memory) only inside objects you might abandon on dispose.
 - `reset` invalidates prior tokens via **epoch** and **retain-capacity** reclaim
   (warm Blocks/freemaps; Block generations bump). Dispose is one-shot dead;
-  reset keeps the Arena object alive for a new phase.
+  reset keeps the Arena object alive for a new phase. Size-class Blocks are
+  retained; there is no Proxy abandon path because Arena never installs Proxy.
 
 #### Heap handle domain (optional)
 

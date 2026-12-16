@@ -47,8 +47,11 @@ namespace spallocator
     // Shared Domain counters (same shape as PoolStats).
     using ArenaStats = PoolStats;
 
-    // Slab-backed Domain peer to Pool via DomainEngine; primary contract is
-    // dispose / reset with tracked deleters that may outlive the Arena object.
+    // Slab-backed peer to Pool via DomainEngine. Primary contract is dispose /
+    // reset with tracked deleters that may outlive the Arena object.
+    //
+    // Size-class ladder only — no SlabProxy (`DomainEngine<false>`). Oversized
+    // allocate throws (see maxSizeClassUserBytes). Pool keeps Proxy for overflow.
     class Arena
     {
     public:
@@ -91,7 +94,7 @@ namespace spallocator
         void require_live_engine() const;
 
         ArenaControlBlock* control_{nullptr};
-        std::unique_ptr<impl::DomainEngine> engine_;
+        std::unique_ptr<impl::ArenaDomainEngine> engine_;
     };
 
 
@@ -107,7 +110,7 @@ namespace spallocator
     template<mlvlib::BasicLockable Lock>
     inline Arena::Arena(std::in_place_type_t<Lock> tag)
         : control_(ArenaControlBlock::create(this))
-        , engine_(std::make_unique<impl::DomainEngine>(tag))
+        , engine_(std::make_unique<impl::ArenaDomainEngine>(tag))
     {
     }
 
