@@ -44,12 +44,11 @@
 namespace spallocator
 {
 
-    // Slice 1: ArenaStats mirrors PoolStats (shared Domain counters).
+    // Shared Domain counters (same shape as PoolStats).
     using ArenaStats = PoolStats;
 
-    // Slab-backed Domain peer to Pool: same allocate/free routing via DomainEngine;
-    // primary contract is dispose / reset with tracked deleters that may outlive
-    // the Arena object.
+    // Slab-backed Domain peer to Pool via DomainEngine; primary contract is
+    // dispose / reset with tracked deleters that may outlive the Arena object.
     class Arena
     {
     public:
@@ -73,7 +72,7 @@ namespace spallocator
         // Mark dead + drop DomainEngine storage. Outstanding ArenaDeleters no-op.
         void dispose();
 
-        // Bump epoch + rebuild DomainEngine (slice 1: no retain-capacity yet).
+        // Bump epoch + rebuild DomainEngine (no retain-capacity yet; see 1.5).
         // Prior tokens become stale and no-op; Arena stays alive for new allocs.
         void reset();
 

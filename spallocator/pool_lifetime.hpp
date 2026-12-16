@@ -36,31 +36,29 @@
 #include <atomic>
 #include <cstdint>
 
-#include "impl/islab.hpp"
-
 // Pool lifetime meta-management: control block, lifetime tokens, and handles.
 // Separated from pool.hpp so the allocator facade stays focused on routing.
 //
-// Methods that require a complete Pool (PoolHandle::create, live_allocation_count,
-// and deleting a heap-owned Pool on last handle drop) are defined in pool.hpp
-// after class Pool.
-
+// Methods that require a complete Pool / DomainEngine (PoolHandle::create,
+// live_allocation_count, non_empty_slabs, and deleting a heap-owned Pool on
+// last handle drop) are defined in pool.hpp after class Pool.
 
 namespace spallocator
 {
 
     class Pool;
 
+    namespace impl
+    {
+        class DomainEngine;
+    }
+
 
     // Shared side state for Pool lifetime vs handles / deleters.
     // Heap-allocated; outlives Pool when block_refs remain (arena path).
     //
-    // Live-allocation tracking is dispersed into each Slab / SlabProxy (stored
-    // per-Block / per-SlabProxy under its own lock). PoolControlBlock maintains
-    // only a sticky 64-bit non_empty_slabs_ bitmask (bits 0..47 = class 16/32/64,
-    // bits 48..62 = class 128, bit 63 = large_slab) latched once per slab on its
-    // first allocation — zero
-    // per-op Pool-global atomics and zero 0<->1 transition fences in steady state.
+    // Live-allocation sticky bits live on DomainEngine::non_empty_slabs_
+    // (bits 0..47 = class 16/32/64, 48..62 = class 128, bit 63 = large_slab).
     class PoolControlBlock
     {
     public: // lifetime & reference counting
@@ -79,21 +77,22 @@ namespace spallocator
         [[nodiscard]] bool is_heap_owned() const noexcept;
         [[nodiscard]] Pool* pool() const noexcept;
 
-        // Defined in pool.hpp (delegates to Pool::live_allocation_count when alive).
+        // Defined in pool.hpp (delegates to DomainEngine when alive).
         [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
         [[nodiscard]] std::uint64_t non_empty_slabs() const noexcept;
         [[nodiscard]] std::uint64_t handle_ref_count() const noexcept;
         [[nodiscard]] std::uint64_t block_ref_count() const noexcept;
 
-        // --- Internal Pool / Slab integration ---
+        // --- Internal Pool / DomainEngine integration ---
 
-    public: // Pool / Slab glue
+    public: // Pool / DomainEngine glue
         void set_heap_owned() noexcept;
+        void bind_engine(impl::DomainEngine* engine) noexcept;
 
-        // Bind a slab's disjoint bit in non_empty_slabs_ during Pool construction.
-        SlabLifetimeHook make_slab_hook(std::uint64_t bit) noexcept;
+        [[nodiscard]] std::atomic<std::uint64_t>* handle_refs_ptr() noexcept;
+        [[nodiscard]] const bool* heap_owned_ptr() const noexcept;
 
-        // ~Pool / successful retire: publish dead, drop Pool*.
+        // ~Pool / successful retire: publish dead, drop Pool* / engine*.
         void mark_dead() noexcept;
 
     private: // construction & non-copyable
@@ -105,15 +104,15 @@ namespace spallocator
         PoolControlBlock(PoolControlBlock&&) = delete;
         PoolControlBlock& operator=(PoolControlBlock&&) = delete;
 
-    private: // data members (packed into a single 64-byte cache line)
+    private: // data members
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> handle_refs_{0};
-        std::atomic<std::uint64_t> non_empty_slabs_{0};
         std::atomic<std::uint64_t> retire_epoch_{0};
         std::atomic<bool> alive_{false};
         std::atomic<bool> retiring_{false};
         bool heap_owned_{false};
         Pool* pool_{nullptr};
+        impl::DomainEngine* engine_{nullptr};
     };
 
 
@@ -246,11 +245,6 @@ namespace spallocator
         return pool_;
     }
 
-    inline std::uint64_t PoolControlBlock::non_empty_slabs() const noexcept
-    {
-        return non_empty_slabs_.load(std::memory_order_acquire);
-    }
-
     inline std::uint64_t PoolControlBlock::handle_ref_count() const noexcept
     {
         return handle_refs_.load(std::memory_order_acquire);
@@ -263,7 +257,7 @@ namespace spallocator
 
 
     // ---------------------------------------------------------------------------
-    // PoolControlBlock — Pool / Slab glue
+    // PoolControlBlock — Pool / DomainEngine glue
     // ---------------------------------------------------------------------------
 
     inline void PoolControlBlock::set_heap_owned() noexcept
@@ -271,20 +265,26 @@ namespace spallocator
         heap_owned_ = true;
     }
 
-    inline SlabLifetimeHook PoolControlBlock::make_slab_hook(std::uint64_t bit) noexcept
+    inline void PoolControlBlock::bind_engine(impl::DomainEngine* engine) noexcept
     {
-        return SlabLifetimeHook{
-            .non_empty_mask = &non_empty_slabs_,
-            .handle_refs = &handle_refs_,
-            .heap_owned = &heap_owned_,
-            .bit = bit,
-        };
+        engine_ = engine;
+    }
+
+    inline std::atomic<std::uint64_t>* PoolControlBlock::handle_refs_ptr() noexcept
+    {
+        return &handle_refs_;
+    }
+
+    inline const bool* PoolControlBlock::heap_owned_ptr() const noexcept
+    {
+        return &heap_owned_;
     }
 
     inline void PoolControlBlock::mark_dead() noexcept
     {
         alive_.store(false, std::memory_order_release);
         pool_ = nullptr;
+        engine_ = nullptr;
     }
 
 
