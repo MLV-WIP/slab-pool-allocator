@@ -3,19 +3,19 @@
   <desc id="desc">Two panels: Pool as lifetime and routing domain versus Slab as fixed-size slot recycling; hierarchy Pool → Slab → Block → Slot.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .amber { fill: #e0b03c; }
-      .panel { fill: #243044; stroke: #3a4d66; stroke-width: 2; }
-      .step { fill: #2c3c52; stroke: #4a6280; stroke-width: 2; }
-      .step-on { fill: #1f3a38; stroke: #2bb8a6; stroke-width: 2; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step-on { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 2; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
     <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
-      <path d="M0,0 L8,3 L0,6 Z" fill="#2bb8a6"/>
+      <path d="M0,0 L8,3 L0,6 Z" fill="#0A7A6C"/>
     </marker>
   </defs>
   <rect class="bg" width="1200" height="630"/>

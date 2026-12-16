@@ -3,16 +3,16 @@
   <desc id="desc">One key, one lock: unique ownership transfers by handing over the only key.</desc>
   <defs>
     <style>
-      .bg { fill: #1a2332; }
-      .ink { fill: #e8eef6; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .muted { fill: #9aabc2; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; }
-      .accent { fill: #2bb8a6; }
-      .warn { fill: #e08a3c; }
-      .num { fill: #1a2332; font-family: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif; font-weight: 700; }
-      .mono { font-family: "IBM Plex Mono", "Consolas", monospace; }
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .warn { fill: #A67C1A; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
     </style>
     <marker id="arrTeal" markerWidth="12" markerHeight="12" refX="10" refY="4" orient="auto">
-      <path d="M0,0 L10,4 L0,8 Z" fill="#2bb8a6"/>
+      <path d="M0,0 L10,4 L0,8 Z" fill="#0A7A6C"/>
     </marker>
   </defs>
   <rect class="bg" width="1200" height="630"/>
@@ -25,31 +25,36 @@
   <text class="ink" x="92" y="136" font-size="19" font-weight="600">The object has one lock</text>
 
   <!-- Vault door -->
-  <circle cx="280" cy="300" r="110" fill="#243044" stroke="#2bb8a6" stroke-width="5"/>
-  <circle cx="280" cy="300" r="70" fill="#1f3a38" stroke="#3a4d66" stroke-width="3"/>
+  <circle cx="280" cy="300" r="110" fill="#FFFFFF" stroke="#0A7A6C" stroke-width="5"/>
+  <circle cx="280" cy="300" r="70" fill="#E8F5F2" stroke="#B8C4D0" stroke-width="3"/>
   <text class="ink" x="280" y="295" text-anchor="middle" font-size="22" font-weight="600">T</text>
   <text class="muted" x="280" y="322" text-anchor="middle" font-size="13">single resource</text>
   <!-- Lock body -->
-  <rect x="255" y="200" width="50" height="36" rx="6" fill="#2bb8a6"/>
-  <path d="M265 200 V185 A15 15 0 0 1 295 185 V200" fill="none" stroke="#2bb8a6" stroke-width="5"/>
+  <rect x="255" y="200" width="50" height="36" rx="6" fill="#0A7A6C"/>
+  <path d="M265 200 V185 A15 15 0 0 1 295 185 V200" fill="none" stroke="#0A7A6C" stroke-width="5"/>
 
   <!-- BEFORE: key in caller hand -->
   <circle class="accent" cx="520" cy="160" r="16"/>
   <text class="num" x="520" y="166" text-anchor="middle" font-size="14">2</text>
   <text class="ink" x="548" y="166" font-size="18" font-weight="600">Before move — caller holds the only key</text>
 
-  <!-- Key shape (simple) -->
+  <!-- Key shape (caller) -->
   <g transform="translate(560,220)">
-    <circle cx="0" cy="0" r="22" fill="#e0b03c" stroke="#e8eef6" stroke-width="2"/>
-    <rect x="18" y="-8" width="70" height="16" rx="4" fill="#e0b03c"/>
-    <rect x="70" y="-8" width="10" height="28" fill="#e0b03c"/>
-    <rect x="55" y="-8" width="10" height="22" fill="#e0b03c"/>
+    <circle cx="0" cy="0" r="22" fill="#A67C1A" stroke="#0E1820" stroke-width="2"/>
+    <rect x="18" y="-8" width="70" height="16" rx="4" fill="#A67C1A"/>
+    <rect x="70" y="-8" width="10" height="28" fill="#A67C1A"/>
+    <rect x="55" y="-8" width="10" height="22" fill="#A67C1A"/>
   </g>
   <text class="muted" x="620" y="280" text-anchor="middle" font-size="14">unique_ptr = the key</text>
   <text class="muted" x="620" y="302" text-anchor="middle" font-size="13">at most one owner</text>
 
+  <!-- Receive-side empty circle (before move — destination visible) -->
+  <circle cx="980" cy="240" r="24" fill="#FFFFFF" stroke="#0A7A6C" stroke-width="3" stroke-dasharray="6 4"/>
+  <text x="980" y="282" text-anchor="middle" font-size="14" font-weight="600" fill="#0E1820"
+        font-family="IBM Plex Sans, DejaVu Sans, sans-serif">receive</text>
+
   <!-- MOVE arc -->
-  <path d="M700 240 C780 200, 860 200, 940 260" fill="none" stroke="#2bb8a6" stroke-width="4" marker-end="url(#arrTeal)"/>
+  <path d="M700 240 C780 200, 860 200, 940 240" fill="none" stroke="#0A7A6C" stroke-width="4" marker-end="url(#arrTeal)"/>
   <text class="accent" x="820" y="198" text-anchor="middle" font-size="15" font-weight="600">move — hand over the key</text>
 
   <!-- AFTER: key in callee, caller empty -->
@@ -57,26 +62,28 @@
   <text class="num" x="520" y="366" text-anchor="middle" font-size="14">3</text>
   <text class="ink" x="548" y="366" font-size="18" font-weight="600">After move — callee holds it; caller is empty</text>
 
-  <g opacity="0.35" transform="translate(560,420)">
-    <circle cx="0" cy="0" r="18" fill="none" stroke="#9aabc2" stroke-width="2" stroke-dasharray="4 4"/>
-    <text class="muted" x="50" y="6" font-size="13">moved-from</text>
+  <!-- moved-from: strong contrast empty slot -->
+  <g transform="translate(560,420)">
+    <circle cx="0" cy="0" r="22" fill="#FFFFFF" stroke="#0E1820" stroke-width="3" stroke-dasharray="6 4"/>
+    <text x="50" y="6" font-size="15" font-weight="700" fill="#0E1820"
+          font-family="IBM Plex Sans, DejaVu Sans, sans-serif">moved-from</text>
   </g>
 
   <g transform="translate(920,420)">
-    <circle cx="0" cy="0" r="22" fill="#e0b03c" stroke="#e8eef6" stroke-width="2"/>
-    <rect x="18" y="-8" width="70" height="16" rx="4" fill="#e0b03c"/>
-    <rect x="70" y="-8" width="10" height="28" fill="#e0b03c"/>
-    <rect x="55" y="-8" width="10" height="22" fill="#e0b03c"/>
+    <circle cx="0" cy="0" r="22" fill="#A67C1A" stroke="#0E1820" stroke-width="2"/>
+    <rect x="18" y="-8" width="70" height="16" rx="4" fill="#A67C1A"/>
+    <rect x="70" y="-8" width="10" height="28" fill="#A67C1A"/>
+    <rect x="55" y="-8" width="10" height="22" fill="#A67C1A"/>
   </g>
   <text class="ink" x="980" y="480" text-anchor="middle" font-size="14" font-weight="600">new sole owner</text>
 
-  <!-- Myth stamp -->
-  <g transform="translate(900,120)">
-    <rect x="0" y="0" width="250" height="70" rx="8" fill="none" stroke="#e08a3c" stroke-width="2" stroke-dasharray="6 4"/>
+  <!-- Myth stamp — raised clear of the move label -->
+  <g transform="translate(900,72)">
+    <rect x="0" y="0" width="250" height="70" rx="8" fill="#FFFFFF" stroke="#A67C1A" stroke-width="2" stroke-dasharray="6 4"/>
     <text class="warn" x="125" y="30" text-anchor="middle" font-size="14" font-weight="700">MYTH</text>
     <text class="muted" x="125" y="52" text-anchor="middle" font-size="13">“unique never moves”</text>
   </g>
 
   <text class="muted" x="48" y="560" font-size="14">Copy is deleted on purpose — that would forge a second key</text>
-  <text class="muted" x="48" y="585" font-size="13">Prefer unique until sharing is a real domain requirement</text>
+  <text class="muted" x="48" y="585" font-size="14">Prefer unique until sharing is a real domain requirement</text>
 </svg>
