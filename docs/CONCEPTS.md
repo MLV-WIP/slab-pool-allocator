@@ -101,7 +101,7 @@ spa/mlvlib docs and demos — not a separate course outline.
 | [`demo_unique_move`](../demos/demo_unique_move.cpp) | Exclusive ownership moves across a call |
 | [`demo_shared_minimal`](../demos/demo_shared_minimal.cpp) | Shared ownership / `use_count` |
 | [`demo_token_vs_handle`](../demos/demo_token_vs_handle.cpp) | Token vs handle pins / heap retire |
-| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly vs dispose (legacy Pool-as-arena demo; retarget to `Arena` pending) |
+| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly **Pool** vs **Arena** dispose/reset (production peer sketch) |
 | [`demo_exception_array`](../demos/demo_exception_array.cpp) | Array factory strong guarantee |
 
 Vocabulary lock: [terminology-glossary.md](terminology-glossary.md).

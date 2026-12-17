@@ -118,7 +118,7 @@ Sources live in `demos/`. After `make`:
 | `demo_unique_move` | `demos/demo_unique_move.cpp` | Exclusive ownership *moves* across a call boundary |
 | `demo_shared_minimal` | `demos/demo_shared_minimal.cpp` | `make_pool_shared` + `use_count` |
 | `demo_token_vs_handle` | `demos/demo_token_vs_handle.cpp` | `PoolLifetimeToken` vs `PoolHandle::create()` |
-| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly RAII vs arena `~Pool` (deleter / liveness) |
+| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly **Pool** vs **Arena** dispose/reset (production peer sketch) |
 | `demo_exception_array` | `demos/demo_exception_array.cpp` | Array factory strong guarantee (throw mid-construct) |
 | `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | Longer shared + `PoolAllocator` / `vector` walkthrough |
 | `demo_pool_pmr` | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
@@ -159,7 +159,7 @@ int main() {
 }
 ```
 
-`PoolLifetimeToken` vs `PoolHandle`, and orderly vs arena teardown:
+`PoolLifetimeToken` vs `PoolHandle`, and orderly **Pool** vs **Arena** dispose:
 [`demos/demo_token_vs_handle.cpp`](demos/demo_token_vs_handle.cpp),
 [`demos/demo_orderly_vs_arena.cpp`](demos/demo_orderly_vs_arena.cpp). Hierarchy:
 [CONCEPTS — How this library composes them](docs/CONCEPTS.md#how-this-library-composes-them).
