@@ -272,11 +272,11 @@ CPPCHECK_SUPPRESSIONS ?= ci/cppcheck-suppressions.txt
 # -I roots match compile INCLUDES (-I. -Ispallocator -Imlvlib) so cppcheck
 # resolves project/mlvlib headers the same way the build does.
 # --library=googletest teaches TEST()/ASSERT_* macros (avoids syntaxError on CI).
-# --max-configs=16: raise the default 12 enough to cut toomanyconfigs on our
-# ifdef surface without --force (which explodes config combinatorial cost).
-# Same bound as mlvlib; was missing from spa and failed CI on demos.
+# --max-configs=24: raise past default 12 / prior 16 enough for spa's ifdef
+# surface (headers+demos+bench peak ~17 configs) without --force (unbounded
+# combinatorial cost). mlvlib stays at 16 for its smaller surface.
 CPPCHECK_ARGS ?= --enable=$(CPPCHECK_ENABLE) --error-exitcode=1 \
-	--max-configs=16 \
+	--max-configs=24 \
 	--library=googletest \
 	--suppressions-list=$(CPPCHECK_SUPPRESSIONS) \
 	-I. -I$(INCLUDEDIR) -I$(MLVLIB_ROOT) -i build -i $(MLVLIB_ROOT) \
