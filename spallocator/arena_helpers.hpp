@@ -35,9 +35,12 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <memory>
+#include <new>
 #include <ranges>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "arena.hpp"
@@ -243,9 +246,193 @@ namespace spallocator
         return make_arena_shared<T>(arena.lifetime_token(), std::forward<Args>(args)...);
     }
 
+    // Unbounded array: element count lives in ArenaDeleter (same as unique).
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_arena_shared(ArenaLifetimeToken token, std::size_t size)
+    {
+        using ElementType = std::remove_extent_t<T>;
+        static_assert(alignof(ElementType) <= kMaxAlignment,
+            "make_arena_shared: alignof(element) exceeds max alignment (128)");
+
+        Arena* arena = detail::require_live_arena(token);
+        std::size_t array_size = sizeof(ElementType) * size;
+        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
+                                alignof(ElementType) : alignof(std::size_t);
+
+        std::byte* mem = arena->allocate(array_size, alignment);
+        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
+
+        std::size_t constructed = 0;
+        try
+        {
+            for (; constructed < size; ++constructed)
+            {
+                new (&array_ptr[constructed]) ElementType();
+            }
+        }
+        catch (...)
+        {
+            while (constructed > 0)
+            {
+                array_ptr[--constructed].~ElementType();
+            }
+            arena->deallocate(mem);
+            throw;
+        }
+
+        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size});
+    }
+
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_arena_shared(Arena& arena, std::size_t size)
+    {
+        return make_arena_shared<T>(arena.lifetime_token(), size);
+    }
+
+    // Unbounded array with fill value.
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_arena_shared(ArenaLifetimeToken token, std::size_t size,
+                                         const std::remove_extent_t<T>& init_value)
+    {
+        using ElementType = std::remove_extent_t<T>;
+        static_assert(alignof(ElementType) <= kMaxAlignment,
+            "make_arena_shared: alignof(element) exceeds max alignment (128)");
+
+        Arena* arena = detail::require_live_arena(token);
+        std::size_t array_size = sizeof(ElementType) * size;
+        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
+                                alignof(ElementType) : alignof(std::size_t);
+
+        std::byte* mem = arena->allocate(array_size, alignment);
+        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
+
+        std::size_t constructed = 0;
+        try
+        {
+            for (; constructed < size; ++constructed)
+            {
+                new (&array_ptr[constructed]) ElementType(init_value);
+            }
+        }
+        catch (...)
+        {
+            while (constructed > 0)
+            {
+                array_ptr[--constructed].~ElementType();
+            }
+            arena->deallocate(mem);
+            throw;
+        }
+
+        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size});
+    }
+
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_arena_shared(Arena& arena, std::size_t size,
+                                         const std::remove_extent_t<T>& init_value)
+    {
+        return make_arena_shared<T>(arena.lifetime_token(), size, init_value);
+    }
+
     template<typename T, typename... Args>
         requires std::is_bounded_array_v<T>
     void make_arena_shared(Arena& arena, Args&&... args) = delete;
+
+    // =========================================================================
+    // ArenaAllocator — C++ standard allocator using Arena
+    // =========================================================================
+
+    // Same shape as PoolAllocator; holds ArenaLifetimeToken (alive + epoch).
+    // allocate throws bad_alloc if !alive; deallocate no-ops if disposed/reset.
+    // Prefer order: destroy containers before dispose/reset when ~T matters.
+    // Note: allocate_shared with ArenaAllocator can put the control block in the
+    // Arena — prefer make_arena_shared (heap CB + ArenaDeleter).
+    template<typename T>
+    class ArenaAllocator
+    {
+    public:
+        using value_type = T;
+        using size_type = std::size_t;
+        using difference_type = std::ptrdiff_t;
+        using propagate_on_container_copy_assignment = std::false_type;
+        using propagate_on_container_move_assignment = std::false_type;
+        using propagate_on_container_swap = std::false_type;
+        using is_always_equal = std::false_type;
+
+        static_assert(alignof(T) <= kMaxAlignment,
+            "ArenaAllocator: alignof(T) exceeds max alignment (128)");
+
+        explicit ArenaAllocator(ArenaLifetimeToken token) noexcept
+            : token_(std::move(token))
+        {
+        }
+        explicit ArenaAllocator(Arena& arena) noexcept
+            : token_(arena.lifetime_token())
+        {
+        }
+
+        ArenaAllocator(const ArenaAllocator&) noexcept = default;
+
+        template<typename U>
+        ArenaAllocator(const ArenaAllocator<U>& other) noexcept
+            : token_(other.token_)
+        {
+        }
+
+        [[nodiscard]] T* allocate(std::size_t n)
+        {
+            if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            {
+                throw std::bad_array_new_length();
+            }
+
+            Arena* arena = token_.get();
+            if (!arena)
+            {
+                throw std::bad_alloc();
+            }
+
+            std::size_t bytes = n * sizeof(T);
+            std::byte* mem = arena->allocate(bytes, alignof(T));
+            return reinterpret_cast<T*>(mem);
+        }
+
+        void deallocate(T* p, std::size_t n) noexcept
+        {
+            (void)n;
+            if (p)
+            {
+                arena_deallocate_noexcept(token_, reinterpret_cast<std::byte*>(p));
+            }
+        }
+
+        template<typename U>
+        friend bool operator==(const ArenaAllocator& lhs,
+                               const ArenaAllocator<U>& rhs) noexcept
+        {
+            return lhs.token_.control() == rhs.token_.control() &&
+                   lhs.token_.epoch() == rhs.token_.epoch();
+        }
+
+        template<typename U>
+        friend bool operator!=(const ArenaAllocator& lhs,
+                               const ArenaAllocator<U>& rhs) noexcept
+        {
+            return !(lhs == rhs);
+        }
+
+        template<typename U>
+        friend class ArenaAllocator;
+
+        [[nodiscard]] ArenaLifetimeToken const& token() const noexcept { return token_; }
+
+    private:
+        ArenaLifetimeToken token_;
+    };
 
 } // namespace spallocator
 

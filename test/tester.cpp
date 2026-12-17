@@ -60,6 +60,7 @@
 #include "spallocator/pool.hpp"
 #include "spallocator/spallocator.hpp"
 #include "spallocator/pool_pmr.hpp"
+#include "spallocator/arena_pmr.hpp"
 
 using namespace std::literals;
 using namespace spallocator;
@@ -1351,6 +1352,118 @@ TEST(ArenaTest, LockPolicyParityWithPool)
     Pool pool_null(std::in_place_type<mlvlib::NullLock>);
     EXPECT_EQ(arena_null.lockPolicyName(), pool_null.lockPolicyName());
     EXPECT_FALSE(arena_null.isThreadSafe());
+}
+
+
+TEST(ArenaTest, MakeArenaSharedArrayAndFill)
+{
+    Arena arena;
+    auto arr = make_arena_shared<int[]>(arena, 4);
+    ASSERT_NE(arr.get(), nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    arr[0] = 1;
+    arr[3] = 4;
+    arr.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+
+    auto filled = make_arena_shared<int[]>(arena, 3, 7);
+    ASSERT_NE(filled.get(), nullptr);
+    EXPECT_EQ(filled[0], 7);
+    EXPECT_EQ(filled[1], 7);
+    EXPECT_EQ(filled[2], 7);
+    filled.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
+{
+    Arena arena;
+    ArenaAllocator<int> alloc(arena);
+    std::vector<int, ArenaAllocator<int>> v(alloc);
+    for (int i = 0; i < 50; ++i)
+    {
+        v.push_back(i);
+    }
+    ASSERT_EQ(v.size(), 50u);
+    EXPECT_EQ(v.front(), 0);
+    EXPECT_EQ(v.back(), 49);
+    v.clear();
+    v.shrink_to_fit();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaMemoryResourceTest, AllocateDeallocateRoundTrip)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+
+    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) — paired deallocate below
+    void* p = resource.allocate(128, 8);
+    ASSERT_NE(p, nullptr);
+    resource.deallocate(p, 128, 8);
+}
+
+
+TEST(ArenaMemoryResourceTest, IsEqualSameControlAndEpoch)
+{
+    Arena a;
+    Arena b;
+    ArenaMemoryResource ra(a);
+    ArenaMemoryResource ra2(a);
+    ArenaMemoryResource rb(b);
+    EXPECT_TRUE(ra.is_equal(ra2));
+    EXPECT_FALSE(ra.is_equal(rb));
+
+    a.reset();
+    ArenaMemoryResource ra_after(a);
+    EXPECT_FALSE(ra.is_equal(ra_after)); // epoch bumped
+}
+
+
+TEST(ArenaMemoryResourceTest, PmrVectorBasicUse)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+    std::pmr::vector<int> v{&resource};
+    for (int i = 0; i < 100; ++i)
+    {
+        v.push_back(i);
+    }
+    ASSERT_EQ(v.size(), 100u);
+    EXPECT_EQ(v.front(), 0);
+    EXPECT_EQ(v.back(), 99);
+    v.clear();
+}
+
+
+// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
+TEST(ArenaMemoryResourceTest, DisposeAllocateThrowsDeallocateNoops)
+{
+    void* dangling = nullptr;
+    ArenaMemoryResource resource{[&] {
+        Arena arena;
+        ArenaMemoryResource live(arena);
+        dangling = live.allocate(32, 8);
+        EXPECT_NE(dangling, nullptr);
+        return ArenaMemoryResource(arena.lifetime_token());
+    }()};
+
+    EXPECT_THROW((void)resource.allocate(32, 8), std::bad_alloc);
+    EXPECT_NO_THROW(resource.deallocate(dangling, 32, 8));
+}
+// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+
+TEST(ArenaMemoryResourceTest, OversizedMapsToBadAlloc)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+    // Cap is alignment-dependent (default new align is often 16; request is 8).
+    constexpr std::size_t align = 8;
+    const std::size_t over = maxSizeClassUserBytes(align) + 1;
+    EXPECT_THROW((void)resource.allocate(over, align), std::bad_alloc);
 }
 
 

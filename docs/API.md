@@ -46,6 +46,8 @@ convenience and defines allocator-only size caps.
   - [`make_pool_shared`](#make_pool_shared)
 - [PoolAllocator](#poolallocator)
 - [PoolMemoryResource](#poolmemoryresource)
+- [ArenaAllocator](#arenaallocator)
+- [ArenaMemoryResource](#arenamemoryresource)
 - [Helpers & mlvlib](#helpers--mlvlib)
 - [Contracts cheat-sheet](#contracts-cheat-sheet)
 
@@ -63,8 +65,9 @@ convenience and defines allocator-only size caps.
 | `spallocator/impl/block.hpp` | `Block`, `SlotFreemap`, `selectBlockSize` / `selectBlockSizeRuntime` |
 | `spallocator/impl/dyn_bitset.hpp` | `DynBitset` |
 | `spallocator/impl/slab_proxy.hpp` | `SlabProxy` |
-| `spallocator/spallocator.hpp` | `make_pool_unique` / `make_pool_shared`, `PoolAllocator`, deleters |
+| `spallocator/spallocator.hpp` | `make_pool_*` / `make_arena_*`, `PoolAllocator` / `ArenaAllocator`, deleters |
 | `spallocator/pool_pmr.hpp` | `PoolMemoryResource` (`std::pmr::memory_resource`; additive — not pulled by `spallocator.hpp`) |
+| `spallocator/arena_pmr.hpp` | `ArenaMemoryResource` (additive; Arena dispose/reset no-op deallocate) |
 | `spallocator/impl/helper.hpp` | Pool size caps; re-exports mlvlib helpers into `spallocator` |
 | `mlvlib/lock_traits.hpp` | `BasicLockable`, `Lockable`, `DebugIntrospectableLock`, `lock_traits`, `assert_lock_held`, `MLVLIB_NO_UNIQUE_ADDRESS` (submodule) |
 | `mlvlib/spinlock.hpp` | `mlvlib::SpinLock` (submodule; default lock for `Slab`) |
@@ -74,8 +77,8 @@ convenience and defines allocator-only size caps.
 ```
   Pool (orderly)  ── DomainEngine (+ SlabProxy) ──► Slab / SlabProxy → Block → Slot
   Arena (dispose) ── DomainEngine (size-class only; no Proxy) ──► Slab → Block → Slot
-  make_pool_* / PoolAllocator / PMR ──► PoolLifetimeToken / PoolHandle
-  make_arena_* ──► ArenaLifetimeToken / ArenaDeleter
+  make_pool_* / PoolAllocator / pool_pmr ──► PoolLifetimeToken / PoolHandle
+  make_arena_* / ArenaAllocator / arena_pmr ──► ArenaLifetimeToken / ArenaDeleter
   mlvlib locks / helpers (DefaultSlabLock = SpinLock|mutex|NullLock)
 ```
 
@@ -883,6 +886,44 @@ v.push_back(42);
 
 Demo: `demos/demo_pool_pmr.cpp` (also shows an in-demo tracing decorator).
 Bench token: `--backend=pool_pmr` on `make bench`.
+
+---
+
+## ArenaAllocator
+
+Pulled by `spallocator/arena.hpp` / `spallocator.hpp` (via `arena_helpers.hpp`).
+Same STL allocator shape as `PoolAllocator`, but holds an `ArenaLifetimeToken`
+(alive + epoch). `allocate` throws `bad_alloc` if disposed/epoch-stale;
+`deallocate` no-ops when `!alive`. Prefer destroying containers before
+`dispose` / `reset` when element destructors matter. Equality: same control
+block **and** epoch.
+
+```cpp
+spallocator::Arena arena;
+spallocator::ArenaAllocator<int> alloc(arena);
+std::vector<int, spallocator::ArenaAllocator<int>> v(alloc);
+v.push_back(42);
+```
+
+---
+
+## ArenaMemoryResource
+
+**Header:** `spallocator/arena_pmr.hpp` (include explicitly; not part of
+`spallocator.hpp`).
+
+`std::pmr::memory_resource` backed by an Arena. Same dispose/reset contract as
+`ArenaDeleter`: allocate → `bad_alloc` if `!alive`; deallocate → no-op if dead.
+Oversize / ladder-max failures map to `bad_alloc`. `is_equal` requires the same
+control block **and** epoch.
+
+```cpp
+#include "spallocator/arena_pmr.hpp"
+
+spallocator::Arena arena;
+spallocator::ArenaMemoryResource resource(arena);
+std::pmr::vector<int> v{&resource};
+```
 
 ---
 

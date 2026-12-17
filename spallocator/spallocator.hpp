@@ -35,7 +35,8 @@
 
 // Umbrella header: one include for the public library surface.
 // Pool / Arena façades pull their ownership helpers (pool_helpers.hpp /
-// arena_helpers.hpp). Optional adapters (e.g. pool_pmr.hpp) stay separate.
+// arena_helpers.hpp). Optional adapters (pool_pmr.hpp / arena_pmr.hpp) stay
+// separate.
 
 #include "version.hpp"
 #include "pool.hpp"
