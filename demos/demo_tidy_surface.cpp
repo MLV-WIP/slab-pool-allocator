@@ -19,6 +19,8 @@
 #include <vector>
 
 #include "mlvlib/null_lock.hpp"
+#include "spallocator/arena.hpp"
+#include "spallocator/arena_pmr.hpp"
 #include "spallocator/impl/block.hpp"
 #include "spallocator/impl/helper.hpp"
 #include "spallocator/impl/slab.hpp"
@@ -180,7 +182,7 @@ namespace
             v.clear();
         }
         {
-            // Handle / token ctors + dead-token allocate/deallocate paths.
+            // Handle / token ctors + live PMR allocate/deallocate.
             PoolHandle handle = pool.handle();
             PoolMemoryResource from_handle(handle);
             void* p = from_handle.allocate(32, 8);
@@ -211,14 +213,20 @@ namespace
             require(saw_oversize, "pmr oversize bytes → bad_alloc");
         }
         {
-            void* dangling = nullptr;
-            PoolMemoryResource dead{[&] {
+            // Pool must outlive the resource. After ~Pool, a token-built
+            // resource has no Pool: allocate throws. Do not deallocate
+            // leftover storage (that is misuse; dispose no-op is Arena).
+            PoolLifetimeToken token;
+            {
                 Pool local;
+                token = local.lifetime_token();
                 PoolMemoryResource live(local);
-                dangling = live.allocate(32, 8);
-                require(dangling != nullptr, "pmr live alloc before death");
-                return PoolMemoryResource(local.lifetime_token());
-            }()};
+                void* p = live.allocate(32, 8);
+                require(p != nullptr, "pmr live alloc before death");
+                live.deallocate(p, 32, 8);
+            }
+            PoolMemoryResource dead(token);
+            require(dead.pool() == nullptr, "pmr token after ~Pool has no Pool");
             bool saw_dead_alloc = false;
             try
             {
@@ -229,9 +237,31 @@ namespace
                 saw_dead_alloc = true;
             }
             require(saw_dead_alloc, "pmr dead allocate → bad_alloc");
-            // deallocate must no-op when the domain is already dead.
-            dead.deallocate(dangling, 32, 8);
         }
+    }
+
+    void exercise_arena_dispose_pmr()
+    {
+        void* leftover = nullptr;
+        ArenaMemoryResource resource{[&] {
+            Arena arena;
+            ArenaMemoryResource live(arena);
+            leftover = live.allocate(32, 8);
+            require(leftover != nullptr, "arena pmr live alloc before dispose");
+            return ArenaMemoryResource(arena.lifetime_token());
+        }()};
+        bool saw_dead_alloc = false;
+        try
+        {
+            (void)resource.allocate(16, 8);
+        }
+        catch (const std::bad_alloc&)
+        {
+            saw_dead_alloc = true;
+        }
+        require(saw_dead_alloc, "arena pmr dead allocate → bad_alloc");
+        // deallocate no-ops when the Arena is already disposed.
+        resource.deallocate(leftover, 32, 8);
     }
 
     void exercise_handle_create_and_trim()
@@ -367,6 +397,7 @@ int main()
     exercise_pool_sizes_and_alignments(pool);
     exercise_smart_pointers(pool);
     exercise_allocator_and_pmr(pool);
+    exercise_arena_dispose_pmr();
     exercise_handle_create_and_trim();
     exercise_alt_lock_policies();
     exercise_direct_slab_and_block();

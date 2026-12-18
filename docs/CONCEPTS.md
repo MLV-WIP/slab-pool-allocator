@@ -696,9 +696,9 @@ stack arrays and `delete[]`, so dependents tear down safely.
 | **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** bulk reclaim; outstanding `ArenaDeleter`s **no-op** (`!alive` or stale epoch → skip `~T` and free). |
 
 Details: [API.md — Lifetime models](API.md#lifetime-models),
-[terminology-glossary.md](terminology-glossary.md). Transitional note: today’s
-`PoolDeleter` still has a pool-first no-op path; Phase 2 strips that so dispose
-rescue lives only on Arena.
+[terminology-glossary.md](terminology-glossary.md). `PoolDeleter` always runs
+`~T` and free; destroying a Pool while owners remain is misuse. Dispose rescue
+lives only on Arena.
 
 **Takeaway:** pair every allocation with RAII; use **Pool** when the namespace
 outlives owners, **Arena** when quick teardown-and-dispose (with leftover owners)

@@ -8,7 +8,7 @@ A memory **pool** (disposable / isolatable allocation domain) backed by **slabs*
 
 **Terminology:** Pool → Slab (size-class engine) → **Block** (mapped chunk) → Slot. See [docs/terminology-glossary.md](docs/terminology-glossary.md) and [docs/CONCEPTS.md](docs/CONCEPTS.md#terminology).
 
-**Readiness:** The pool, smart-pointer helpers, and `PoolAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (pointers first), optional arena bulk reclaim (`unique_pool_ptr` no-ops when the pool is already dead), and `PoolHandle::create()` for heap domains that retire when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, freelist) are listed under Future Work.
+**Readiness:** The pool, smart-pointer helpers, and `PoolAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (owners die before the Pool). Dispose-with-outstanding-owners is the **Arena** contract (`ArenaDeleter` no-ops after `dispose` / `~Arena`). `PoolHandle::create()` covers heap domains that retire when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, freelist) are listed under Future Work.
 
 **Directory map:**
 ```
@@ -28,7 +28,7 @@ README.md             # this overview + build/run
 - **Compile-time selectable per-slab locking** — lock-free pool routing + per-slab lock (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains via `--with-lock-policy=` or `Pool(std::in_place_type<Lock>)`)
 - **Smart pointers & STL** — `make_pool_unique` / `make_pool_shared` / `PoolAllocator<T>` (via `PoolLifetimeToken`)
 - **Optional PMR bridge** — `PoolMemoryResource` in `pool_pmr.hpp` for `std::pmr` containers (prefer `PoolAllocator` when types can bake it in)
-- **Defined pool lifetime** — orderly RAII, arena bulk reclaim, or `PoolHandle::create()` auto-retire
+- **Defined pool lifetime** — orderly RAII (Pool outlives owners), Arena dispose/reset bulk reclaim, or `PoolHandle::create()` auto-retire
 - **mlvlib dependency** — `SpinLock`, `NullLock`, `lock_traits`, helpers, and optional `LifetimeObserver` via the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule
 - **Modern C++20+** — templates, atomics, ranges, concepts; C++23/26 when the toolchain allows
 
@@ -345,8 +345,9 @@ Recorded for later (not scheduled). See also
 
 - Consider dropping fixed size-class slots in favor of shaping buffers to
   `(element size + header) × N` (or similar multiples)
-- Dedicated bump / size-based arena facility — **deferred** (use arena `~Pool`
-  for bulk reclaim today; see IMPLEMENTATION backlog for revival shape)
+- Dedicated bump / size-based arena facility — **deferred** (use **Arena**
+  `dispose` / `~Arena` for bulk reclaim today; see IMPLEMENTATION backlog for
+  revival shape)
 - Consider a C99-compliant wrapper API for callers that want the pool interface
   from C (opaque handle ≈ `PoolHandle`)
 

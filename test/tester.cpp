@@ -630,50 +630,8 @@ std::atomic<int> ArenaDtorProbe::destructions{0};
 } // namespace
 
 
-// Arena teardown: PoolDeleter sees !alive and skips ~T / free.
-TEST(PoolTest, ArenaDestroySkipsTypedDestructorInDeleter)
-{
-    ArenaDtorProbe::destructions = 0;
-    // Prefer a default-empty unique_pool_ptr over optional wrapping: GCC 16
-    // release builds otherwise false-positive -Werror=maybe-uninitialized on
-    // PoolLifetimeToken::block_ through optional's inactive payload.
-    unique_pool_ptr<ArenaDtorProbe> ptr;
-    {
-        Pool pool;
-        ptr = make_pool_unique<ArenaDtorProbe>(pool);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    } // ~Pool: arena mark_dead + free slabs; ~T not run by pool
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
-    ptr.reset(); // deleter sees !alive → no-op (still no ~T)
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
-}
-
-
-// API.md scratch_phase: one sibling frees while Pool alive; the other escapes
-// ~Pool and resets as an arena no-op (no second ~T, no freemap abort).
-TEST(PoolTest, ArenaTwoUniquePtrsOrderlySiblingThenLeak)
-{
-    ArenaDtorProbe::destructions = 0;
-    // Same default-empty unique pattern as ArenaDestroySkipsTypedDestructorInDeleter
-    // (avoid optional wrapping for GCC maybe-uninitialized).
-    unique_pool_ptr<ArenaDtorProbe> kept;
-    {
-        Pool pool;
-        kept = make_pool_unique<ArenaDtorProbe>(pool);
-        auto sibling = make_pool_unique<ArenaDtorProbe>(pool);
-        ASSERT_NE(kept.get(), nullptr);
-        ASSERT_NE(sibling.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 2u);
-
-        sibling.reset(); // orderly free while arena alive → ~T + reclaim
-        EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    } // ~Pool: mark_dead + free slabs (storage for *kept); ~T not run for kept
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
-    kept.reset(); // !alive → skip ~T and free
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
-}
+// Pool death order: destroy unique_pool_ptr / shared owners first, then ~Pool.
+// Dispose-with-outstanding-owners is Arena (see ArenaTest.Dispose*).
 
 
 TEST(PoolTest, OrderlyUniquePtrRunsDestructor)
@@ -1036,36 +994,8 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
 }
 
 
-// Arena + make_pool_shared: control block is heap-allocated; PoolDeleter token
-// outlives slabs. Same no-op model as unique_pool_ptr when !alive.
-TEST(PoolTest, ArenaDestroySharedPtrSkipsTypedDestructor)
-{
-    ArenaDtorProbe::destructions = 0;
-    std::shared_ptr<ArenaDtorProbe> ptr;
-    {
-        Pool pool;
-        ptr = make_pool_shared<ArenaDtorProbe>(pool);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    } // ~Pool: mark_dead + free slabs; ~T not run by pool
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
-    ptr.reset(); // deleter sees !alive → no-op (still no ~T)
-    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
-}
-
-
-TEST(PoolTest, ArenaDestroySharedPtrDeallocateNoops)
-{
-    std::shared_ptr<int> ptr;
-    {
-        Pool pool;
-        ptr = make_pool_shared<int>(pool, 7);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(*ptr, 7);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    }
-    ptr.reset(); // ~int trivial; PoolDeleter sees !alive → no-op
-}
+// Pool death order for shared owners is orderly: reset while the Pool is live
+// (OrderlySharedPtrRunsDestructor). Leftover shared_ptr after ~Pool is misuse.
 
 
 TEST(PoolTest, OrderlySharedPtrRunsDestructor)
@@ -1085,6 +1015,7 @@ TEST(PoolTest, OrderlySharedPtrRunsDestructor)
 // Arena peer (Phase 1 slice) — tracked deleters; dispose / reset with owners
 // =============================================================================
 
+// Moved from Pool ArenaDestroy* / MWL-7: dispose-with-owners lives on Arena.
 TEST(ArenaTest, DisposeSkipsTypedDestructorInDeleter)
 {
     ArenaDtorProbe::destructions = 0;
@@ -1320,6 +1251,20 @@ TEST(ArenaTest, DisposeSharedPtrSkipsTypedDestructor)
     EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
     ptr.reset();
     EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+}
+
+
+TEST(ArenaTest, DisposeSharedPtrDeallocateNoops)
+{
+    std::shared_ptr<int> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_shared<int>(arena, 7);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(*ptr, 7);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    }
+    ptr.reset(); // ~int trivial; ArenaDeleter sees !alive → no-op
 }
 
 
@@ -2218,6 +2163,40 @@ TEST(PoolTest, Align8CompactDeallocateRejectsForgedHeader)
 }
 
 
+TEST(PoolAllocatorTest, AllocateAfterPoolDeathThrows)
+{
+    PoolLifetimeToken token;
+    {
+        Pool pool;
+        token = pool.lifetime_token();
+        PoolAllocator<int> live(pool);
+        int* p = live.allocate(1);
+        ASSERT_NE(p, nullptr);
+        live.deallocate(p, 1);
+    }
+    PoolAllocator<int> dead(token);
+    EXPECT_EQ(dead.pool(), nullptr);
+    EXPECT_THROW((void)dead.allocate(1), std::bad_alloc);
+}
+
+
+TEST(PoolDeathTest, AllocatorDeallocateFromDeadTokenAborts)
+{
+    EXPECT_DEATH(
+        {
+            PoolLifetimeToken token;
+            {
+                Pool pool;
+                token = pool.lifetime_token();
+            }
+            PoolAllocator<int> dead(token);
+            alignas(alignof(int)) int dummy{};
+            dead.deallocate(&dummy, 1);
+        },
+        "Pool misuse");
+}
+
+
 TEST(PoolAllocatorTest, DeallocateIsNoexcept)
 {
     Pool pool;
@@ -2279,27 +2258,38 @@ TEST(PoolMemoryResourceTest, PmrVectorBasicUse)
 }
 
 
-// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
-// Intentional cross-scope pointer: allocate under a live Pool, then
-// deallocate via a dead-token resource after the Pool is destroyed.
-TEST(PoolMemoryResourceTest, ArenaAllocateThrowsDeallocateNoops)
+TEST(PoolMemoryResourceTest, AllocateAfterPoolDeathThrows)
 {
-    void* dangling = nullptr;
-    PoolMemoryResource resource{[&] {
+    PoolLifetimeToken token;
+    {
         Pool pool;
+        token = pool.lifetime_token();
         PoolMemoryResource live(pool);
-        dangling = live.allocate(32, 8);
-        EXPECT_NE(dangling, nullptr);
-        return PoolMemoryResource(pool.lifetime_token());
-    }()};
-
-    // Pool already destroyed; token observes !alive.
-    EXPECT_THROW((void)resource.allocate(32, 8), std::bad_alloc);
-
-    // deallocate must not throw / abort when the domain is dead.
-    EXPECT_NO_THROW(resource.deallocate(dangling, 32, 8));
+        void* p = live.allocate(32, 8);
+        ASSERT_NE(p, nullptr);
+        live.deallocate(p, 32, 8);
+    }
+    PoolMemoryResource dead(token);
+    EXPECT_EQ(dead.pool(), nullptr);
+    EXPECT_THROW((void)dead.allocate(32, 8), std::bad_alloc);
 }
-// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+
+TEST(PoolDeathTest, MemoryResourceDeallocateFromDeadTokenAborts)
+{
+    EXPECT_DEATH(
+        {
+            PoolLifetimeToken token;
+            {
+                Pool pool;
+                token = pool.lifetime_token();
+            }
+            PoolMemoryResource dead(token);
+            alignas(8) std::byte dummy[32]{};
+            dead.deallocate(dummy, 32, 8);
+        },
+        "Pool misuse");
+}
 
 
 TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)

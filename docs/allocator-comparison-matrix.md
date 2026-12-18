@@ -111,7 +111,7 @@ with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
 | System | Outlive dispose safely? | Notes |
 |--------|:-----------------------:|-------|
 | **spallocator `Arena`** | **Y** | Live token + epoch; dispose-with-owners is a first-class Arena contract |
-| **spallocator `Pool`** | **N** (owners first); transitional pool-first no-op until Phase 2 strip | After split, destroy-Pool-with-live-owners is unsupported |
+| **spallocator `Pool`** | **N** (owners first, then `~Pool`) | Destroy-Pool-with-live-owners is unsupported misuse |
 | C++ PMR monotonic / pool resources | **N** | Resource must outlive containers |
 | Folly `Arena` + `allocate_unique` | **N** | `deallocate` no-op while alive; `~T` still runs |
 | Abseil `LowLevelAlloc::Arena` | **N** | `DeleteArena` refuses while blocks remain |
@@ -170,7 +170,7 @@ Size-class designs and bump/region designs answer **different** locality questio
 | **Depot / recirculation of sparse regions** | Apple magazines | **N** | Rebalance capacity across CPUs before unmap |
 | **Empty chunk keeps identity; buffer released** | related “recycle empty span” ideas in GP allocators | **Y** — Block trim shells (buffer null; object stays) | Stable indices / less ABA churn vs swap-with-last destroy |
 | **Abandon / steal on thread exit** | mimalloc | **N** | Capacity does not die with the worker |
-| **Destroy / reset whole domain** | bump arenas | **Y** — `~Pool` + lifetime tokens/deleters | Cheapest reclaim when lifetimes are phase-scoped |
+| **Destroy / reset whole domain** | bump arenas | **Y** — Arena `dispose`/`reset`; Pool `~Pool` after owners | Cheapest reclaim when lifetimes are phase-scoped |
 | **Explicit trim under load** | varies | **Y** — `trim` / reclaim empty Blocks (measure under concurrent trim) | Return empty Blocks without destroying the Pool |
 
 glibc’s top-chunk / mmap-threshold behavior is the cautionary tale for “free ≠ return to OS.”
@@ -226,7 +226,7 @@ Playbook overlap: spallocator applies size-class segregation + cheap free owners
 |------|--------------------|---------------------|-------------------|
 | **Replace global malloc for a whole process** | jemalloc, mimalloc, tcmalloc, snmalloc, rpmalloc; libc defaults | **N** — wrong API shape | — |
 | **Same-size object recycle + typed factories** | kernel slab caches; PMR pool resources (limited) | **Y** — primary job | Pure bump arenas |
-| **Phase / solve lifetime, orderly or bulk teardown** | bump arenas; Zig arena; LLVM bump | **Y** — `~Pool` / lifetime tokens | Long-lived libc heap alone |
+| **Phase / solve lifetime, orderly or bulk teardown** | bump arenas; Zig arena; LLVM bump | **Y** — Pool orderly `~Pool`; Arena dispose/reset | Long-lived libc heap alone |
 | **Traversal-order packing of mixed node sizes** | Bump/region family | **N** — size classes ≠ visit-order pack | GP size-class malloc alone |
 | **MT alloc/free of arbitrary sizes at huge QPS** | snmalloc / mimalloc / tcmalloc / jemalloc | **P** — good for known classes + shards; not a general high-QPS malloc | Single locked Slab, no shards |
 | **ST domain, zero lock tax** | thread-local bump | **Y** — `NullLock` Pool | Contended shared Pool |

@@ -56,8 +56,8 @@ namespace spallocator
     }
 
 
-    // Shared side state for Pool lifetime vs handles / deleters.
-    // Heap-allocated; outlives Pool when block_refs remain (arena path).
+    // Shared side state for Pool lifetime vs handles / observers.
+    // Heap-allocated; outlives Pool when block_refs remain (token / handle pin).
     //
     // Live-allocation sticky bits live on DomainEngine::non_empty_slabs_
     // (bits 0..47 = class 16/32/64, 48..62 = class 128, bit 63 = large_slab).
@@ -118,8 +118,9 @@ namespace spallocator
     };
 
 
-    // Deleter/allocator pin (PoolLifetimeToken): block_refs only (does not keep empty
-    // heap pools alive). Outlives Pool on the arena path so !alive can be observed.
+    // Observer / factory pin (PoolLifetimeToken): block_refs only (does not keep empty
+    // heap pools alive). Outlives Pool so !alive can be observed. PoolDeleter
+    // snapshots Pool* at construction; leftover owners after ~Pool are misuse.
     class PoolLifetimeToken
     {
     public: // construction & assignment

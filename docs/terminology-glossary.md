@@ -81,7 +81,7 @@ Disambiguation rule when both appear in one paragraph:
 | Term | Location | Convention |
 |------|----------|------------|
 | **registry index / class index** | `Pool` (`slabs16[i]`, `selectClassIndex`) | Never say “registry slot” (collides with allocatable **Slot**). |
-| **arena teardown / dispose** | `Arena` (not Pool) | Bulk reclaim via `dispose` / `~Arena` / `reset`+epoch; outstanding `ArenaDeleter`s no-op. Prefer **Arena** in new prose; transitional Pool pool-first path is being retired (Phase 2). Never call `Pool` itself an “arena.” |
+| **arena teardown / dispose** | `Arena` (not Pool) | Bulk reclaim via `dispose` / `~Arena` / `reset`+epoch; outstanding `ArenaDeleter`s no-op. Pool death order is owners first, then `~Pool`. Never call `Pool` itself an “arena.” |
 | **BumpArena** | Deferred peer | Monotonic cursor / region (solver need B); **not** this slab-backed `Arena`. |
 | **`ISlab`** | `spallocator/impl/islab.hpp` | Narrow virtual backend interface (`Slab` / `SlabProxy`). |
 | **`Slab`** | `spallocator/impl/slab.hpp` | Runtime-`elem_size` size-class engine (`Slab<Alignment, Lock>`); all three Pool ladders. |

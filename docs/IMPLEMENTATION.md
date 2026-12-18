@@ -1011,24 +1011,23 @@ not change slab internals; they enforce RAII and exception safety on top.
 | Piece | Design point |
 |-------|----------------|
 | `PoolLifetimeToken` | `block_refs` pin on `PoolControlBlock`; observes `alive`; not a handle pin |
-| `PoolDeleter` | Placement-new counterpart: **finalize** (`~T()`) then **reclaim** (`try_deallocate`); arrays destroy **reverse** order; if `!alive`, **no-op** both steps (arena); abort on bad free while alive. Stateful (`PoolLifetimeToken`) by necessity - see below |
+| `PoolDeleter` | Placement-new counterpart: **finalize** (`~T()`) then **reclaim** (`try_deallocate`); arrays destroy **reverse** order; abort on bad free or missing Pool. Holds a non-owning `Pool*` — Pool must outlive the deleter |
 | `make_pool_unique` | Placement `new`; on ctor throw, return slot (**strong guarantee**); overloads for `Pool&` / `PoolHandle` / token |
 | `make_pool_shared` | Placement `new` + `shared_ptr(p, PoolDeleter)`; object in pool, CB on heap |
-| `PoolAllocator` | Stateful token; no POCCA/POCMA/POCS; equal iff **same control block**; allocate throws `bad_alloc` if `!alive`; deallocate no-ops if dead |
-| `PoolMemoryResource` | Additive `pool_pmr.hpp`; same token/arena model; virtual `memory_resource` for `std::pmr` composition |
+| `PoolAllocator` | Snapshots `Pool*`; no POCCA/POCMA/POCS; equal iff **same Pool***; allocate throws `bad_alloc` if Pool is null; deallocate aborts if Pool is null or free fails |
+| `PoolMemoryResource` | Additive `pool_pmr.hpp`; same `Pool*` / outlive model; virtual `memory_resource` for `std::pmr` composition |
 
 ### `PoolAllocator` design decisions
 
-1. Holds a **`PoolLifetimeToken`**, not a raw `Pool&` — survives arena `~Pool` so
-   deallocate can no-op instead of UAF.  
-2. Stateful — different control blocks compare unequal.  
+1. Holds a non-owning **`Pool*`**. Pool must outlive allocate/deallocate.
+   Dispose-with-owners is Arena.  
+2. Stateful — different Pools compare unequal.  
 3. Uses the pool’s alignment-aware `allocate` for proper object placement
    (`alignof(T)` ≤ `kMaxAlignment`).  
 4. Does **not** propagate on container copy/move/swap (POCCA/POCMA/POCS false)
-   — the token is not “owned” by the container in a transferable sense; rebound
-   allocators share the same control block.  
-5. Equality is by `token.control()` identity (not `Pool*` address), so two
-   tokens for the same live/dead domain still compare equal.
+   — the Pool is not “owned” by the container in a transferable sense; rebound
+   allocators share the same `Pool*`.  
+5. Equality is by `Pool*` identity.
 
 ### Exception safety
 
@@ -1045,20 +1044,21 @@ guarantee as `std::make_unique`-style helpers. Bounded arrays are deleted
 
 `PoolDeleter` / `PoolAllocator::deallocate` are `noexcept` and must not throw
 through `unique_ptr` / allocator requirements — hence `try_deallocate` +
-**`std::abort()`** on programming errors (bad pointer) while the pool is alive.
-If the pool is already dead, free is a deliberate no-op (arena), not abort.
+**`std::abort()`** on programming errors (bad pointer, missing Pool, or free
+after `~Pool`). Dispose-with-owners no-op is Arena, not Pool.
 
 ### Why not `allocate_shared` for shared
 
 `std::allocate_shared` co-locates object and control block. With
-`PoolAllocator`, that puts the CB in a slab — arena `~Pool` then UAFs on any
-later `shared_ptr` use. The standard type cannot combine that single-alloc
-layout with a `unique_ptr`-style deleter whose state lives outside the block.
+`PoolAllocator`, that puts the CB in a slab — `~Pool` while a `shared_ptr`
+remains then UAFs on later use. The standard type cannot combine that
+single-alloc layout with a `unique_ptr`-style deleter whose state lives
+outside the block.
 
 So `make_pool_shared` mirrors `make_pool_unique`: placement `new` into the
-pool, then `std::shared_ptr(p, PoolDeleter{token})`. The CB (and deleter/token)
-are heap-allocated; arena no-op works the same as for `unique_pool_ptr`.
-Cost: two allocations instead of one.
+pool, then `std::shared_ptr(p, PoolDeleter{pool})`. The CB (and deleter) are
+heap-allocated. Pool must outlive the `shared_ptr`. Cost: two allocations
+instead of one.
 
 Unbounded array overloads store the element count in `PoolDeleter` (same as
 `make_pool_unique<T[]>`). Bounded array overloads are deleted (use
@@ -1066,37 +1066,36 @@ Unbounded array overloads store the element count in `PoolDeleter` (same as
 
 ### Lifetime coupling
 
-`PoolDeleter` / `PoolAllocator` hold a **`PoolLifetimeToken`** (`block_refs` only —
-not `handle_refs`). That keeps the control block alive so `alive` remains
-readable after `~Pool`, without pinning an empty heap pool the way
-`PoolHandle` does.
+`PoolDeleter` / `PoolAllocator` / `PoolMemoryResource` hold a non-owning
+**`Pool*`**. Factories may take a `PoolLifetimeToken` and snapshot `token.get()`.
+The Pool **must outlive** those owners. Tokens still pin `block_refs` so
+observers can see `!alive` after `~Pool`; leftover deleters are misuse.
 
 | Path | Teardown order | `~T()` / free |
 |------|----------------|---------------|
-| **Orderly (primary)** | Smart pointers / containers first, then pool | Normal: `~T()` then return slot |
-| **Arena + `unique_pool_ptr` / `make_pool_shared`** | Pool first while owners may still exist | `PoolDeleter` (token outside the slab; CB on heap for `shared_ptr`) sees `!alive` → skip `~T` and free |
-| **Arena + `PoolAllocator` / raw `allocate_shared`** | **Unsafe** if storage outlives `~Pool` | Standard `~T` / pool-resident CB can UAF — use orderly teardown |
+| **Orderly Pool (primary)** | Smart pointers / containers first, then Pool | Normal: `~T()` then return slot |
+| **Pool first while owners remain** | **Misuse** | `PoolDeleter` still `~T` + free against a dangling `Pool*` — abort / UB |
+| **Arena + `unique_arena_ptr` / `make_arena_shared`** | `dispose` / `~Arena` while owners may still exist | `ArenaDeleter` sees `!alive` / stale epoch → skip `~T` and free |
+| **`PoolAllocator` / raw `allocate_shared`** | Pool must outlive containers | Standard `~T` / pool-resident CB; Pool-first is UAF |
 
 Arena bulk reclaim is the right tool for byte buffers / **trivially
 destructible** payloads (or when you accept skipped finalization via
-`PoolDeleter`). Do not park durable resources only in pooled objects if you
-might destroy the pool first. Conceptual vocabulary (finalization vs
+`ArenaDeleter`). Do not park durable resources only in pooled objects if you
+might destroy the domain first. Conceptual vocabulary (finalization vs
 reclamation) and when-to-use guidance:
 [CONCEPTS.md - Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy).
 
 **Destroying delete (non-goal for the generic pool).** A typed destroying
 `operator delete` can combine `~T()` and reclaim with full type context (useful
-for type-local arenas). The shipped path stays `PoolDeleter` +
-`PoolLifetimeToken`: generic over `T`, arena-safe, and independent of per-type
-`operator new`/`delete`. Do not replace `make_pool_unique` /
+for type-local arenas). The shipped Pool path stays `PoolDeleter` + `Pool*`:
+generic over `T`, and independent of per-type `operator new`/`delete`. Arena
+keeps tracked `ArenaDeleter`. Do not replace `make_pool_unique` /
 `make_pool_shared` with destroying delete as the library default; document any
 future typed facade separately.
 
 **Why a stateful deleter?** Empty / EBO-friendly `unique_ptr` deleters keep
-`sizeof(unique_ptr)` at a raw pointer. `PoolDeleter` stores a `PoolLifetimeToken`
-so arena `~Pool` remains observable after storage is gone. That enlarges
-`unique_pool_ptr` relative to a stateless deleter; the cost buys defined
-arena behavior instead of UAF.
+`sizeof(unique_ptr)` at a raw pointer. `PoolDeleter` stores a `Pool*` so free
+knows which Pool owns the slot. The Pool must outlive that pointer.
 
 Factories accept `Pool&`, `PoolHandle`, or `PoolLifetimeToken`. Prefer
 `PoolHandle::create()` for heap domains that should auto-retire when idle —
@@ -1120,8 +1119,8 @@ class 128, 63 = large), `retire_epoch_`, `handle_refs`,
 cache line). Live-allocation counts are **dispersed** per `Slab::Shard`
 (`live_allocs_`) and `SlabProxy` (`live_allocs_` under `live_lock_`) so normal
 allocates/frees perform **zero** Pool-global atomic RMWs. The control block can
-outlive the `Pool` (e.g. a `PoolHandle` still held after arena `~Pool`) so
-observers can see `!alive` safely.
+outlive the `Pool` (e.g. a `PoolHandle` still held after `~Pool`) so observers
+can see `!alive` safely.
 
 ### Heap-owned vs not
 
@@ -1162,8 +1161,8 @@ Dropping those handles never `delete`s the stack object.
 So the distinction is **not** “was the `Pool` allocated with `new`?” (a raw
 `new Pool` is still not heap-owned for auto-retire). It is **explicitly
 opt-in** via `PoolHandle::create()`, which both heap-allocates and sets the
-flag. That keeps arena-style stack `~Pool` (bulk reclaim while handles may
-still observe the control block) separate from handle-tied heap domains that
+flag. That keeps caller-driven stack `~Pool` (handles / tokens may still
+observe the control block) separate from handle-tied heap domains that
 self-delete when idle.
 
 ```text
@@ -1740,7 +1739,7 @@ Solid for concurrent service use of the pool, slabs, smart-pointer helpers, and
 
 | Topic | Status |
 |-------|--------|
-| Pool destroy while clients hold pointers | **Addressed** — ControlBlock / Handle / BlockToken; orderly + arena + heap auto-retire |
+| Pool destroy while clients hold pointers | **Addressed** — orderly death (owners first); leftover owners are misuse. Dispose-with-owners is Arena. Heap auto-retire via `PoolHandle::create()` |
 | Alloc bit scan | Next-fit + CTZ (`SlotFreemap` + `DynBitset::find_next_set`, production); freelist deferred |
 | Free routing / address index | **O(1)** indexed routing via header hints (`align ≥ 16` and compact-8 `slabs16` `align 4/8`); **O(1)** single-Block / **O(log m)** lazy-sorted flat `address_index_` binary search for direct unhinted `Slab` frees and fallback 8B headers |
 | Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~24–80 B for O(1) refill until the tail empties |
@@ -1793,8 +1792,8 @@ Also tracked on the
 | Item | Notes |
 |------|--------|
 | Non–fixed-class buffer shaping | Drop ladders entirely; buffers already exact-pack within classes (`kSlabTargetBytes` / multiplier) |
-| Pool lifetime vs smart pointers | **Done** — ControlBlock / Handle / BlockToken; orderly + arena + heap retire |
-| Bump / size-based arena facility | **Deferred** — true bump (cursor, empty individual free) does not map onto slab recycling; do not ship as a Pool façade or dual-mode `Slab`. Closest shipped path: arena `~Pool` bulk reclaim. If revived: peer domain to `Pool`, private chunk list or extracted buffer-ownership substrate (not freemap/headers). Unlock when allocate-forward / free-never needs exceed what arena `~Pool` covers. See [CONCEPTS - Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy). |
+| Pool lifetime vs smart pointers | **Done** — ControlBlock / Handle / token observers; Pool orderly + heap retire; Arena dispose |
+| Bump / size-based arena facility | **Deferred** — true bump (cursor, empty individual free) does not map onto slab recycling; do not ship as a Pool façade or dual-mode `Slab`. Closest shipped path: **Arena** `dispose` / `~Arena` bulk reclaim. If revived: peer domain to `Pool`/`Arena`, private chunk list or extracted buffer-ownership substrate (not freemap/headers). Unlock when allocate-forward / free-never needs exceed what Arena dispose covers. See [CONCEPTS - Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy). |
 | PMR `memory_resource` adapter | **Done** — `PoolMemoryResource` in `pool_pmr.hpp` (additive; virtual cost); keep `PoolAllocator` as the primary / non-virtual STL path |
 | Baseline ratio benches | **Shipped** — `make bench` (`bench/bench_allocators.cpp`); re-check after toolchain upgrades |
 | C99 wrapper | Opaque pool handle API for C callers |
