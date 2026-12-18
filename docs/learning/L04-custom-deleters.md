@@ -7,47 +7,74 @@
 If you only customize `allocate`, you’ve built half an API. Smart pointers on a
 pool are **RAII + policy**. The policy is the deleter.
 
+On a **Pool**, that last rite always runs: finalize, then reclaim. The Pool
+object outlives the handles that own its allocations.
+
 ## Two jobs at ownership end
 
 A deleter usually does two distinct jobs that `delete` bundles together:
 
-| Step | Meaning | Orderly path | Arena path |
-|------|---------|--------------|------------|
-| **Finalize** | Run `~T` — release non-memory resources | Always, while the pool is alive | Skipped when the domain is already `!alive` |
-| **Reclaim** | Return or drop storage | Return the slot to a slab freemap | Bulk drop via `~Pool`; per-object reclaim no-ops |
+| Step | Meaning | Pool last rite |
+|------|---------|----------------|
+| **Finalize** | Run `~T` — release non-memory resources | Always |
+| **Reclaim** | Return storage | Return the slot to a slab freemap |
 
-Naming those clocks matters. Arena teardown is deferred reclamation for a whole
-domain — a sharp edge, not a bug. It is safe for byte buffers and trivially
-destructible payloads. For types with meaningful destructors, prefer orderly
-teardown (destroy smart pointers first) or accept that `~T()` will not run.
+Those two clocks stay together on Pool. Orderly teardown is per object, under
+smart-pointer or container lifetime. Prefer that path whenever `~T()` must run.
 
-Do not rely on one arena-reclaimed object observing another during skipped
-finalization — there is no destruction order.
+## Two scopes
 
-## Stateful deleters and the lifetime token
+Keep these lifetimes separate:
 
-`PoolDeleter` is **stateful**: it holds a `PoolLifetimeToken` so it can observe
-whether the pool is still alive.
+- **Domain object scope** — the Pool itself: `Pool pool;`,
+  `std::unique_ptr<Pool>`, `PoolHandle::create()`.
+- **Allocation scope** — things stored *in* that Pool:
+  `make_pool_unique<Type>`, `make_pool_shared<Type>`, and containers.
 
-- Empty-base / EBO-friendly deleters are preferable when size matters.
-- Observing domain liveness often means you **can’t** be empty — the token is a
-  `block_refs` pin on the control block (readable after `~Pool`), not a
-  `PoolHandle` that keeps the domain alive. That size cost is intentional.
+Stack/scope versus heap is about the **Pool object**. Death order is about
+**allocations** versus that Pool object: destroy the allocation handles
+**first**, then the Pool.
 
-On arena path, when `!alive`, `PoolDeleter` returns before **both** `~T()` and
-per-object reclaim — a deliberate no-op of the whole last rite. Orderly
-teardown still does both steps per object under smart-pointer lifetime.
+## PoolDeleter holds a Pool pointer
+
+`PoolDeleter` holds a non-owning `Pool*`. When the handle dies it always runs
+`~T()` and then returns the slot. It does not ask whether the Pool is still
+alive, and it does not keep a control-block pin.
+
+`PoolLifetimeToken` is an observer and a factory pin (`block_refs` only). It
+does not keep an empty heap Pool alive, and it is not the deleter. Heap Pool
+retire stays on `PoolHandle`. Factories may snapshot `token.get()` into the
+deleter’s `Pool*` while the Pool is live.
 
 ```text
 handle dies → PoolDeleter
-            → token alive? → finalize ~T → reclaim slot
-                           → else no-op (skip both; arena already reclaimed)
+            → finalize ~T → reclaim slot
+Pool object still live
 ```
+
+Leftover `make_pool_unique<Type>` results after `~Pool` are misuse. A later
+deleter would still run `~T` and free against a dangling `Pool*`.
+
+## Dead Pool: allocate throws, deallocate aborts
+
+The Pool object must outlive allocator and container use.
+
+- **Allocate** on a dead Pool **throws**. A factory with a destroyed Pool or
+  empty handle throws `std::logic_error`. `PoolAllocator` / Pool PMR
+  `allocate` with no live Pool throws `std::bad_alloc`.
+- **Deallocate** on a `noexcept` path **aborts**: leftover `PoolDeleter`,
+  `PoolAllocator::deallocate`, or Pool PMR deallocate after `~Pool`. The
+  diagnostic is `spallocator Pool misuse: …` on stderr, then `std::abort()`.
+
+Dispose while allocation handles still exist is **Arena**, not Pool. That
+lesson is next.
 
 ## Takeaways
 
 - Allocator-aware smart pointers are “RAII + policy.” The policy is the deleter.
-- Finalize and reclaim are different clocks — arena collapses reclaim on purpose.
+- On Pool, finalize and reclaim always run together. The Pool object outlives
+  its allocation handles.
+- Domain object scope is the Pool. Allocation scope is what lives in it.
 - If you only customize `allocate`, you’ve built half an API.
 
 ## Classic references
@@ -57,10 +84,10 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 - **Scott Meyers**, *Effective Modern C++* Item 18 — `unique_ptr` custom
   deleters (last rite is policy); Item 19 — deleters with `shared_ptr`.
 - **Patrice Roy**, *C++ Memory Management* — Ch. 11 deferred reclamation
-  (finalize vs reclaim clocks; arena-style bulk reclaim); Ch. 7 destroying
-  delete as a *type-local* contrast to a generic `PoolDeleter` (see CONCEPTS).
+  (finalize vs reclaim clocks); Ch. 7 destroying delete as a *type-local*
+  contrast to a generic `PoolDeleter` (see CONCEPTS).
 - **Scott Meyers**, *Effective C++* Item 14 — resource-managing classes and
-  copying / state (stateful deleters cost size on purpose).
+  copying / state.
 - **Herb Sutter & Andrei Alexandrescu**, *C++ Coding Standards* Item 13 —
   resources owned by objects through to ownership end (finalize + reclaim policy).
 - **Bjarne Stroustrup**, *A Tour of C++* — Resource Management: destruction as
@@ -70,5 +97,6 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 
 - [CONCEPTS.md — Finalization vs reclamation](../CONCEPTS.md#finalization-vs-reclamation)
 - [API.md — `unique_pool_ptr` / `PoolDeleter`](../API.md#unique_pool_ptr--pooldeleter)
+- [API.md — Pool vs Arena use cases](../API.md#pool-vs-arena-use-cases)
 - [IMPLEMENTATION.md — Smart pointers (design)](../IMPLEMENTATION.md#smart-pointers-design)
-- Next: [L05 — What must already be gone?](L05-exception-safety.md)
+- Next: [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md)

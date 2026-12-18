@@ -38,19 +38,19 @@ Prefer unique until you need shared. Opt in deliberately.
 
 ## How this shows up in spallocator
 
-`make_pool_shared` puts the **pool object** in pool storage and keeps a **heap
+`make_pool_shared` puts the **object** in Pool storage and keeps a **heap
 control block** with `PoolDeleter`. Why that split?
 
-- Arena teardown can retire the pool domain without pretending the control
-  block lived in a slab slot.
-- The deleter’s `PoolLifetimeToken` keeps the *control block* readable after
-  `~Pool` and reports `!alive` — it does **not** pin the pool the way a
-  `PoolHandle` does. Object bytes still follow pool layout rules.
 - The control block’s allocator is independent of the size-class ladder.
+- `PoolDeleter` holds a non-owning `Pool*`. The Pool object must outlive the
+  last `shared_ptr`. Object bytes still follow Pool layout rules.
+- `make_arena_shared` uses the same split with `ArenaDeleter` and
+  `ArenaLifetimeToken`. Arena dispose may retire the domain while leftover
+  `shared_ptr`s remain; those deleters no-op. That rescue is Arena, not Pool.
 
 Same `shared_ptr` protocol; the library chooses where the ledger and the bytes
-live so arenas and orderly teardown stay honest. Prefer unique pool handles
-until fan-out ownership is real in that domain too.
+live so Pool orderly teardown and Arena dispose stay honest. Prefer unique
+handles until fan-out ownership is real in that domain too.
 
 ## Takeaways
 
