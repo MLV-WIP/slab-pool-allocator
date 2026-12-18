@@ -51,16 +51,18 @@ namespace spallocator
     // bake the allocator in (no virtual dispatch). Use this for polymorphic
     // pmr containers / composition.
     //
-    // Holds a PoolLifetimeToken (block_refs) — same arena model as PoolAllocator:
-    // allocate throws bad_alloc if !alive; deallocate no-ops if dead.
+    // Holds a non-owning Pool* — same outlive model as PoolAllocator:
+    // allocate throws bad_alloc if pool is null; deallocate always try_deallocate
+    // (abort on failure). Pool must outlive this resource.
     class PoolMemoryResource : public std::pmr::memory_resource
     {
     public: // methods
+        explicit PoolMemoryResource(Pool* pool) noexcept;
         explicit PoolMemoryResource(PoolLifetimeToken token) noexcept;
         explicit PoolMemoryResource(Pool& pool) noexcept;
         explicit PoolMemoryResource(PoolHandle const& handle) noexcept;
 
-        [[nodiscard]] PoolLifetimeToken const& token() const noexcept { return token_; }
+        [[nodiscard]] Pool* pool() const noexcept { return pool_; }
 
     protected: // methods
         void* do_allocate(std::size_t bytes, std::size_t alignment) override;
@@ -69,7 +71,7 @@ namespace spallocator
         [[nodiscard]] bool do_is_equal(std::pmr::memory_resource const& other) const noexcept override;
 
     private: // data members
-        PoolLifetimeToken token_;
+        Pool* pool_ = nullptr;
     };
 
 } // namespace spallocator
@@ -85,20 +87,26 @@ namespace spallocator
     // PoolMemoryResource
     // ---------------------------------------------------------------------------
 
+    inline PoolMemoryResource::PoolMemoryResource(Pool* pool) noexcept
+        : pool_(pool)
+    {
+    }
+
+
     inline PoolMemoryResource::PoolMemoryResource(PoolLifetimeToken token) noexcept
-        : token_(std::move(token))
+        : pool_(token.get())
     {
     }
 
 
     inline PoolMemoryResource::PoolMemoryResource(Pool& pool) noexcept
-        : token_(pool.lifetime_token())
+        : pool_(&pool)
     {
     }
 
 
     inline PoolMemoryResource::PoolMemoryResource(PoolHandle const& handle) noexcept
-        : token_(handle.lifetime_token())
+        : pool_(handle.get())
     {
     }
 
@@ -106,8 +114,7 @@ namespace spallocator
     inline void* PoolMemoryResource::do_allocate(std::size_t bytes,
                                                  std::size_t alignment)
     {
-        Pool* pool = token_.get();
-        if (!pool)
+        if (!pool_)
         {
             throw std::bad_alloc();
         }
@@ -122,7 +129,7 @@ namespace spallocator
 
         try
         {
-            return pool->allocate(bytes, align);
+            return pool_->allocate(bytes, align);
         }
         catch (std::bad_alloc const&)
         {
@@ -145,13 +152,8 @@ namespace spallocator
             return;
         }
 
-        // Same policy as pool_deallocate_noexcept (avoid pulling spallocator.hpp).
-        Pool* pool = token_.get();
-        if (!pool)
-        {
-            return; // !alive — arena already reclaimed storage
-        }
-        if (!pool->try_deallocate(static_cast<std::byte*>(p)))
+        // Same policy as pool_deallocate_noexcept (avoid pulling helpers).
+        if (!pool_ || !pool_->try_deallocate(static_cast<std::byte*>(p)))
         {
             std::abort();
         }
@@ -166,7 +168,7 @@ namespace spallocator
         {
             return false;
         }
-        return token_.control() == o->token_.control();
+        return pool_ == o->pool_;
     }
 
 } // namespace spallocator

@@ -45,17 +45,12 @@
 
 namespace spallocator
 {
-    // noexcept free for unique_ptr / allocator paths. Invalid pointers are
-    // programming errors; abort rather than throw through a noexcept boundary.
-    // No-op if the pool is already dead (arena bulk reclaim).
-    inline void pool_deallocate_noexcept(PoolLifetimeToken& token, std::byte* p) noexcept
+    // noexcept free for unique_ptr / allocator paths. Invalid pointers or a
+    // missing Pool are programming errors; abort rather than throw through a
+    // noexcept boundary. Pool must outlive this call.
+    inline void pool_deallocate_noexcept(Pool* pool, std::byte* p) noexcept
     {
-        Pool* pool = token.get();
-        if (!pool)
-        {
-            return; // !alive — arena already reclaimed storage
-        }
-        if (!pool->try_deallocate(p))
+        if (!pool || !pool->try_deallocate(p))
         {
             std::abort();
         }
@@ -63,26 +58,29 @@ namespace spallocator
 
     inline void pool_deallocate_noexcept(Pool& pool, std::byte* p) noexcept
     {
-        PoolLifetimeToken token = pool.lifetime_token();
-        pool_deallocate_noexcept(token, p);
+        pool_deallocate_noexcept(&pool, p);
     }
 
     // Custom deleter for unique_ptr that uses Pool::try_deallocate.
-    // Holds a PoolLifetimeToken so arena ~Pool can mark dead and this no-ops
-    // (skips ~T and free — documented bulk-reclaim model).
+    // Holds a non-owning Pool*; the Pool must outlive this deleter's use.
+    // Always finalizes ~T and frees. Dispose-with-outstanding-owners is Arena.
     template<typename T>
     struct PoolDeleter
     {
-        PoolLifetimeToken token;
+        Pool* pool = nullptr;
 
         // Default-constructible so unique_pool_ptr can be empty without wrapping
         // in std::optional (avoids GCC 16 -Werror=maybe-uninitialized false
         // positives on optional payload destruction under -O3).
         PoolDeleter() noexcept = default;
-        explicit PoolDeleter(PoolLifetimeToken t) noexcept : token(std::move(t)) {}
-        explicit PoolDeleter(Pool& pool) noexcept : token(pool.lifetime_token()) {}
+        explicit PoolDeleter(Pool* p) noexcept : pool(p) {}
+        explicit PoolDeleter(Pool& p) noexcept : pool(&p) {}
         explicit PoolDeleter(PoolHandle const& handle) noexcept
-            : token(handle.lifetime_token())
+            : pool(handle.get())
+        {
+        }
+        explicit PoolDeleter(PoolLifetimeToken const& token) noexcept
+            : pool(token.get())
         {
         }
 
@@ -92,17 +90,9 @@ namespace spallocator
             {
                 return;
             }
-            if (!token.alive())
-            {
-                return; // arena: skip ~T and free
-            }
             // Explicit dtor: storage came from placement new via make_pool_unique.
             p->~T();
-            Pool* pool = token.get();
-            if (!pool || !pool->try_deallocate(reinterpret_cast<std::byte*>(p)))
-            {
-                std::abort();
-            }
+            pool_deallocate_noexcept(pool, reinterpret_cast<std::byte*>(p));
         }
     };
 
@@ -110,19 +100,23 @@ namespace spallocator
     template<typename T>
     struct PoolDeleter<T[]>
     {
-        PoolLifetimeToken token;
+        Pool* pool = nullptr;
         const std::size_t size;
 
-        PoolDeleter(PoolLifetimeToken t, std::size_t n) noexcept
-            : token(std::move(t)), size(n)
+        PoolDeleter(Pool* p, std::size_t n) noexcept
+            : pool(p), size(n)
         {
         }
-        PoolDeleter(Pool& pool, std::size_t n) noexcept
-            : token(pool.lifetime_token()), size(n)
+        PoolDeleter(Pool& p, std::size_t n) noexcept
+            : pool(&p), size(n)
         {
         }
         PoolDeleter(PoolHandle const& handle, std::size_t n) noexcept
-            : token(handle.lifetime_token()), size(n)
+            : pool(handle.get()), size(n)
+        {
+        }
+        PoolDeleter(PoolLifetimeToken const& token, std::size_t n) noexcept
+            : pool(token.get()), size(n)
         {
         }
 
@@ -132,18 +126,10 @@ namespace spallocator
             {
                 return;
             }
-            if (!token.alive())
-            {
-                return; // arena: skip element dtors and free
-            }
             // Destroy in reverse construction order (same as new[] / unique_ptr).
             std::ranges::for_each(std::views::counted(p, size) | std::views::reverse,
                                   [](T& elem){ elem.~T(); });
-            Pool* pool = token.get();
-            if (!pool || !pool->try_deallocate(reinterpret_cast<std::byte*>(p)))
-            {
-                std::abort();
-            }
+            pool_deallocate_noexcept(pool, reinterpret_cast<std::byte*>(p));
         }
     };
 
@@ -153,9 +139,8 @@ namespace spallocator
 
     namespace detail
     {
-        inline Pool* require_live_pool(PoolLifetimeToken const& token)
+        inline Pool* require_live_pool(Pool* pool)
         {
-            Pool* pool = token.get();
             if (!pool)
             {
                 throw std::logic_error(
@@ -163,23 +148,32 @@ namespace spallocator
             }
             return pool;
         }
+
+        inline Pool* require_live_pool(PoolLifetimeToken const& token)
+        {
+            return require_live_pool(token.get());
+        }
+
+        inline Pool* require_live_pool(PoolHandle const& handle)
+        {
+            return require_live_pool(handle.get());
+        }
     }
 
     // Single object: placement new; on ctor throw, return the slot (strong guarantee).
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
-    // Not constexpr: PoolLifetimeToken is not a literal type (non-trivial dtor),
-    // and these helpers perform runtime pool allocation / placement-new.
-    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, Args&&... args)
+    // Not constexpr: these helpers perform runtime pool allocation / placement-new.
+    unique_pool_ptr<T> make_pool_unique(Pool* pool, Args&&... args)
     {
         static_assert(alignof(T) <= kMaxAlignment,
             "make_pool_unique: alignof(T) exceeds Pool max alignment (128)");
-        Pool* pool = detail::require_live_pool(token);
+        pool = detail::require_live_pool(pool);
         void* mem = pool->allocate(sizeof(T), alignof(T));
         try
         {
             T* obj = new (mem) T(std::forward<Args>(args)...);
-            return unique_pool_ptr<T>(obj, PoolDeleter<T>{std::move(token)});
+            return unique_pool_ptr<T>(obj, PoolDeleter<T>{pool});
         }
         catch (...)
         {
@@ -191,29 +185,38 @@ namespace spallocator
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
+    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, Args&&... args)
+    {
+        return make_pool_unique<T>(detail::require_live_pool(token),
+                                   std::forward<Args>(args)...);
+    }
+
+    template<typename T, typename... Args>
+        requires (!std::is_array_v<T>)
     unique_pool_ptr<T> make_pool_unique(Pool& pool, Args&&... args)
     {
-        return make_pool_unique<T>(pool.lifetime_token(), std::forward<Args>(args)...);
+        return make_pool_unique<T>(&pool, std::forward<Args>(args)...);
     }
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
     unique_pool_ptr<T> make_pool_unique(PoolHandle const& handle, Args&&... args)
     {
-        return make_pool_unique<T>(handle.lifetime_token(), std::forward<Args>(args)...);
+        return make_pool_unique<T>(detail::require_live_pool(handle),
+                                   std::forward<Args>(args)...);
     }
 
     // Unbounded array: Pool::allocate returns the user pointer (header already
     // written). Strong exception guarantee if an element ctor throws.
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, std::size_t size)
+    unique_pool_ptr<T> make_pool_unique(Pool* pool, std::size_t size)
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
             "make_pool_unique: alignof(element) exceeds Pool max alignment (128)");
 
-        Pool* pool = detail::require_live_pool(token);
+        pool = detail::require_live_pool(pool);
         std::size_t array_size = sizeof(ElementType) * size;
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
@@ -239,21 +242,28 @@ namespace spallocator
             throw;
         }
 
-        return unique_pool_ptr<T>(array_ptr, PoolDeleter<T>{std::move(token), size});
+        return unique_pool_ptr<T>(array_ptr, PoolDeleter<T>{pool, size});
+    }
+
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, std::size_t size)
+    {
+        return make_pool_unique<T>(detail::require_live_pool(token), size);
     }
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
     unique_pool_ptr<T> make_pool_unique(Pool& pool, std::size_t size)
     {
-        return make_pool_unique<T>(pool.lifetime_token(), size);
+        return make_pool_unique<T>(&pool, size);
     }
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
     unique_pool_ptr<T> make_pool_unique(PoolHandle const& handle, std::size_t size)
     {
-        return make_pool_unique<T>(handle.lifetime_token(), size);
+        return make_pool_unique<T>(detail::require_live_pool(handle), size);
     }
 
     // Known bound array version (deleted - use std::array instead)
@@ -272,13 +282,14 @@ namespace spallocator
 
     // C++17-compliant allocator for STL containers (and optional allocate_shared).
     // Design decisions (see also IMPLEMENTATION.md — Smart pointers):
-    // 1. Holds PoolLifetimeToken (block_refs) — survives arena ~Pool; not handle_refs
-    // 2. Stateful — unequal when control blocks differ
+    // 1. Holds a non-owning Pool*; the Pool must outlive allocator use
+    // 2. Stateful — unequal when Pool pointers differ
     // 3. Alignment-aware via Pool::allocate(bytes, alignof(T))
-    // 4. POCCA/POCMA/POCS false — token is not transferred by container assign
-    // 5. Equal iff same PoolControlBlock*; allocate throws if !alive; free no-ops if dead
-    // Note: allocate_shared with PoolAllocator puts the control block in the pool
-    // (not arena-safe). make_pool_shared does not use this path.
+    // 4. POCCA/POCMA/POCS false — pool pin is not transferred by container assign
+    // 5. Equal iff same Pool*; allocate throws if pool is null; free always
+    //    try_deallocate (abort on failure). Dispose rescue is Arena's job.
+    // Note: allocate_shared with PoolAllocator puts the control block in the pool.
+    // make_pool_shared does not use this path.
 
     template<typename T>
     class PoolAllocator
@@ -295,16 +306,20 @@ namespace spallocator
         static_assert(alignof(T) <= kMaxAlignment,
             "PoolAllocator: alignof(T) exceeds Pool max alignment (128)");
 
+        explicit PoolAllocator(Pool* pool) noexcept
+            : pool_(pool)
+        {
+        }
         explicit PoolAllocator(PoolLifetimeToken token) noexcept
-            : token_(std::move(token))
+            : pool_(token.get())
         {
         }
         explicit PoolAllocator(Pool& pool) noexcept
-            : token_(pool.lifetime_token())
+            : pool_(&pool)
         {
         }
         explicit PoolAllocator(PoolHandle const& handle) noexcept
-            : token_(handle.lifetime_token())
+            : pool_(handle.get())
         {
         }
 
@@ -312,7 +327,7 @@ namespace spallocator
 
         template<typename U>
         PoolAllocator(const PoolAllocator<U>& other) noexcept
-            : token_(other.token_)
+            : pool_(other.pool_)
         {
         }
 
@@ -323,32 +338,31 @@ namespace spallocator
                 throw std::bad_array_new_length();
             }
 
-            Pool* pool = token_.get();
-            if (!pool)
+            if (!pool_)
             {
                 throw std::bad_alloc();
             }
 
             std::size_t bytes = n * sizeof(T);
-            std::byte* mem = pool->allocate(bytes, alignof(T));
+            std::byte* mem = pool_->allocate(bytes, alignof(T));
             return reinterpret_cast<T*>(mem);
         }
 
-        // Must not throw ([allocator.requirements]); bad pointers abort while
-        // alive; dead pool → no-op (arena).
+        // Must not throw ([allocator.requirements]); bad pointers or a missing
+        // Pool abort. Pool must outlive deallocate.
         void deallocate(T* p, std::size_t n) noexcept
         {
             (void)n;  // Size not needed for pool deallocation
             if (p)
             {
-                pool_deallocate_noexcept(token_, reinterpret_cast<std::byte*>(p));
+                pool_deallocate_noexcept(pool_, reinterpret_cast<std::byte*>(p));
             }
         }
 
         template<typename U>
         friend bool operator==(const PoolAllocator& lhs, const PoolAllocator<U>& rhs) noexcept
         {
-            return lhs.token_.control() == rhs.token_.control();
+            return lhs.pool_ == rhs.pool_;
         }
 
         template<typename U>
@@ -360,10 +374,10 @@ namespace spallocator
         template<typename U>
         friend class PoolAllocator;
 
-        [[nodiscard]] PoolLifetimeToken const& token() const noexcept { return token_; }
+        [[nodiscard]] Pool* pool() const noexcept { return pool_; }
 
     private:
-        PoolLifetimeToken token_;
+        Pool* pool_ = nullptr;
     };
 
     // =========================================================================
@@ -371,21 +385,20 @@ namespace spallocator
     // =========================================================================
 
     // Object storage from the pool; shared_ptr control block from the ordinary
-    // heap (std::allocator). Same arena model as unique_pool_ptr: PoolDeleter
-    // holds a PoolLifetimeToken outside the slab and no-ops when !alive.
+    // heap (std::allocator). PoolDeleter holds Pool*; Pool must outlive owners.
     // Tradeoff vs allocate_shared: two allocations (pool object + heap CB).
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, Args&&... args)
+    std::shared_ptr<T> make_pool_shared(Pool* pool, Args&&... args)
     {
         static_assert(alignof(T) <= kMaxAlignment,
             "make_pool_shared: alignof(T) exceeds Pool max alignment (128)");
-        Pool* pool = detail::require_live_pool(token);
+        pool = detail::require_live_pool(pool);
         void* mem = pool->allocate(sizeof(T), alignof(T));
         try
         {
             T* obj = new (mem) T(std::forward<Args>(args)...);
-            return std::shared_ptr<T>(obj, PoolDeleter<T>{std::move(token)});
+            return std::shared_ptr<T>(obj, PoolDeleter<T>{pool});
         }
         catch (...)
         {
@@ -396,28 +409,37 @@ namespace spallocator
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, Args&&... args)
+    {
+        return make_pool_shared<T>(detail::require_live_pool(token),
+                                   std::forward<Args>(args)...);
+    }
+
+    template<typename T, typename... Args>
+        requires (!std::is_array_v<T>)
     std::shared_ptr<T> make_pool_shared(Pool& pool, Args&&... args)
     {
-        return make_pool_shared<T>(pool.lifetime_token(), std::forward<Args>(args)...);
+        return make_pool_shared<T>(&pool, std::forward<Args>(args)...);
     }
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
     std::shared_ptr<T> make_pool_shared(PoolHandle const& handle, Args&&... args)
     {
-        return make_pool_shared<T>(handle.lifetime_token(), std::forward<Args>(args)...);
+        return make_pool_shared<T>(detail::require_live_pool(handle),
+                                   std::forward<Args>(args)...);
     }
 
     // Unbounded array: element count lives in PoolDeleter (same as unique).
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size)
+    std::shared_ptr<T> make_pool_shared(Pool* pool, std::size_t size)
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
-        Pool* pool = detail::require_live_pool(token);
+        pool = detail::require_live_pool(pool);
         std::size_t array_size = sizeof(ElementType) * size;
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
@@ -443,34 +465,41 @@ namespace spallocator
             throw;
         }
 
-        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{std::move(token), size});
+        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{pool, size});
+    }
+
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size)
+    {
+        return make_pool_shared<T>(detail::require_live_pool(token), size);
     }
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
     std::shared_ptr<T> make_pool_shared(Pool& pool, std::size_t size)
     {
-        return make_pool_shared<T>(pool.lifetime_token(), size);
+        return make_pool_shared<T>(&pool, size);
     }
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
     std::shared_ptr<T> make_pool_shared(PoolHandle const& handle, std::size_t size)
     {
-        return make_pool_shared<T>(handle.lifetime_token(), size);
+        return make_pool_shared<T>(detail::require_live_pool(handle), size);
     }
 
     // Unbounded array with fill value.
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size,
+    std::shared_ptr<T> make_pool_shared(Pool* pool, std::size_t size,
                                         const std::remove_extent_t<T>& init_value)
     {
         using ElementType = std::remove_extent_t<T>;
         static_assert(alignof(ElementType) <= kMaxAlignment,
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
-        Pool* pool = detail::require_live_pool(token);
+        pool = detail::require_live_pool(pool);
         std::size_t array_size = sizeof(ElementType) * size;
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
@@ -496,7 +525,15 @@ namespace spallocator
             throw;
         }
 
-        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{std::move(token), size});
+        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{pool, size});
+    }
+
+    template<typename T>
+        requires std::is_unbounded_array_v<T>
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size,
+                                        const std::remove_extent_t<T>& init_value)
+    {
+        return make_pool_shared<T>(detail::require_live_pool(token), size, init_value);
     }
 
     template<typename T>
@@ -504,7 +541,7 @@ namespace spallocator
     std::shared_ptr<T> make_pool_shared(Pool& pool, std::size_t size,
                                         const std::remove_extent_t<T>& init_value)
     {
-        return make_pool_shared<T>(pool.lifetime_token(), size, init_value);
+        return make_pool_shared<T>(&pool, size, init_value);
     }
 
     template<typename T>
@@ -512,7 +549,7 @@ namespace spallocator
     std::shared_ptr<T> make_pool_shared(PoolHandle const& handle, std::size_t size,
                                         const std::remove_extent_t<T>& init_value)
     {
-        return make_pool_shared<T>(handle.lifetime_token(), size, init_value);
+        return make_pool_shared<T>(detail::require_live_pool(handle), size, init_value);
     }
 
     template<typename T, typename... Args>

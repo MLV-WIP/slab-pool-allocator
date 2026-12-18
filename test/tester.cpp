@@ -669,10 +669,8 @@ TEST(PoolTest, ArenaTwoUniquePtrsOrderlySiblingThenLeak)
         sibling.reset(); // orderly free while arena alive → ~T + reclaim
         EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
         EXPECT_EQ(pool.live_allocation_count(), 1u);
-        EXPECT_TRUE(kept.get_deleter().token.alive());
     } // ~Pool: mark_dead + free slabs (storage for *kept); ~T not run for kept
     EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
-    EXPECT_FALSE(kept.get_deleter().token.alive());
     kept.reset(); // !alive → skip ~T and free
     EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
 }
