@@ -34,10 +34,10 @@
 #define POOL_HELPERS_HPP_
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
-#include <print>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -53,7 +53,7 @@ namespace spallocator
         debug_println("spallocator Pool misuse: {}", why);
         try
         {
-            std::print(stderr, "spallocator Pool misuse: {}\n", why);
+            print(stderr, "spallocator Pool misuse: {}\n", why);
         }
         catch (...)
         {
