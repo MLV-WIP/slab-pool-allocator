@@ -57,6 +57,8 @@ namespace spallocator
         }
         catch (...)
         {
+            // Print can throw; this noexcept abort path must still terminate.
+            std::abort();
         }
         std::abort();
     }
@@ -212,7 +214,7 @@ namespace spallocator
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
-    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, Args&&... args)
+    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, Args&&... args)
     {
         return make_pool_unique<T>(detail::require_live_pool(token),
                                    std::forward<Args>(args)...);
@@ -274,7 +276,7 @@ namespace spallocator
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, std::size_t size)
+    unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t size)
     {
         return make_pool_unique<T>(detail::require_live_pool(token), size);
     }
@@ -337,7 +339,7 @@ namespace spallocator
             : pool_(pool)
         {
         }
-        explicit PoolAllocator(PoolLifetimeToken token) noexcept
+        explicit PoolAllocator(PoolLifetimeToken const& token) noexcept
             : pool_(token.get())
         {
         }
@@ -439,7 +441,7 @@ namespace spallocator
 
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, Args&&... args)
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, Args&&... args)
     {
         return make_pool_shared<T>(detail::require_live_pool(token),
                                    std::forward<Args>(args)...);
@@ -500,7 +502,7 @@ namespace spallocator
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size)
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size)
     {
         return make_pool_shared<T>(detail::require_live_pool(token), size);
     }
@@ -560,7 +562,7 @@ namespace spallocator
 
     template<typename T>
         requires std::is_unbounded_array_v<T>
-    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size,
+    std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size,
                                         const std::remove_extent_t<T>& init_value)
     {
         return make_pool_shared<T>(detail::require_live_pool(token), size, init_value);

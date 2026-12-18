@@ -755,12 +755,12 @@ destroyed).
 ```cpp
 template<typename T, typename... Args>
     requires (!std::is_array_v<T>)
-unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, Args&&... args);
+unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, Args&&... args);
 // also: Pool&, PoolHandle const&
 
 template<typename T>  // T = U[]
     requires std::is_unbounded_array_v<T>
-unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken token, std::size_t size);
+unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t size);
 // also: Pool&, PoolHandle const&
 
 // Bounded array forms are deleted — use std::array or U[].
@@ -803,17 +803,17 @@ auto u2 = spallocator::make_pool_unique<Widget>(h, arg1);
 ```cpp
 template<typename T, typename... Args>
     requires (!std::is_array_v<T>)
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, Args&&... args);
+std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, Args&&... args);
 // also: Pool&, PoolHandle const&
 
 template<typename T>
     requires std::is_unbounded_array_v<T>
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size);
+std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size);
 // also: Pool&, PoolHandle const&
 
 template<typename T>
     requires std::is_unbounded_array_v<T>
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken token, std::size_t size,
+std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size,
                                     const std::remove_extent_t<T>& init_value);
 // also: Pool&, PoolHandle const&
 ```
@@ -860,7 +860,7 @@ public:
     using value_type = T;
     // POCCA / POCMA / POCS = false_type; is_always_equal = false_type
 
-    explicit PoolAllocator(PoolLifetimeToken token) noexcept;
+    explicit PoolAllocator(PoolLifetimeToken const& token) noexcept;
     explicit PoolAllocator(Pool& pool) noexcept;
     explicit PoolAllocator(PoolHandle const& handle) noexcept;
     PoolAllocator(const PoolAllocator&) noexcept = default;
@@ -910,7 +910,7 @@ bad pointer. Pool must outlive the resource and its containers.
 class PoolMemoryResource : public std::pmr::memory_resource {
 public:
     explicit PoolMemoryResource(Pool* pool) noexcept;
-    explicit PoolMemoryResource(PoolLifetimeToken token) noexcept;
+    explicit PoolMemoryResource(PoolLifetimeToken const& token) noexcept;
     explicit PoolMemoryResource(Pool& pool) noexcept;
     explicit PoolMemoryResource(PoolHandle const& handle) noexcept;
 

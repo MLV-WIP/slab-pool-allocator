@@ -58,7 +58,7 @@ namespace spallocator
     {
     public: // methods
         explicit PoolMemoryResource(Pool* pool) noexcept;
-        explicit PoolMemoryResource(PoolLifetimeToken token) noexcept;
+        explicit PoolMemoryResource(PoolLifetimeToken const& token) noexcept;
         explicit PoolMemoryResource(Pool& pool) noexcept;
         explicit PoolMemoryResource(PoolHandle const& handle) noexcept;
 
@@ -93,7 +93,7 @@ namespace spallocator
     }
 
 
-    inline PoolMemoryResource::PoolMemoryResource(PoolLifetimeToken token) noexcept
+    inline PoolMemoryResource::PoolMemoryResource(PoolLifetimeToken const& token) noexcept
         : pool_(token.get())
     {
     }
