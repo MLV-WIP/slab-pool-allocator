@@ -8,7 +8,34 @@ A memory **pool** (disposable / isolatable allocation domain) backed by **slabs*
 
 **Terminology:** Pool → Slab (size-class engine) → **Block** (mapped chunk) → Slot. See [docs/terminology-glossary.md](docs/terminology-glossary.md) and [docs/CONCEPTS.md](docs/CONCEPTS.md#terminology).
 
-**Readiness:** The pool, smart-pointer helpers, and `PoolAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (owners die before the Pool). Dispose-with-outstanding-owners is the **Arena** contract (`ArenaDeleter` no-ops after `dispose` / `~Arena`). `PoolHandle::create()` covers heap domains that retire when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, freelist) are listed under Future Work.
+## Pool or Arena?
+
+**Pool** and **Arena** are both first-class public types. Pick by lifetime, then pick where the **Pool or Arena object** lives.
+
+**Two scopes**
+
+- **Domain object scope** — the Pool or Arena itself: `Pool pool;`, `std::unique_ptr<Pool>`, `Arena arena;`, `std::unique_ptr<Arena>`, or `PoolHandle::create()`. This is the namespace or phase.
+- **Allocation scope** — things stored *in* that domain: `make_pool_unique<Type>`, `make_pool_shared<Type>`, `make_arena_unique<Type>`, `make_arena_shared<Type>`, and containers that allocate from it. These are the clients of the domain.
+
+Stack/scope versus heap below is about the **domain object**. Death order is about **allocations versus that domain object**.
+
+**Two primary use cases**
+
+- **Pool** — a long-lived allocation namespace. Allocate and free independently. Destroy every allocation (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object. Use this for services, STL containers, and objects whose destructors must run.
+- **Arena** — a phase / scratch domain. Allocate during a request, job, or other bounded phase, then `dispose` / `reset` / `~Arena` in bulk. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object is disposed; their deleters no-op and skip `~T()`.
+
+**Two primary sub-use-cases for each type** (where the Pool or Arena object lives)
+
+| Type | Stack / scope | Heap |
+|------|----------------|------|
+| **Pool** | `Pool pool;` in a function, request handler, or object member. The C++ scope (or the enclosing object) destroys the Pool after its allocations (`make_pool_unique<Type>`, and so on) are gone. | `PoolHandle::create()` when the Pool object has no stack/scope home. The heap Pool retires when the last handle is dropped **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
+| **Arena** | `Arena arena;` in a function or phase scope. `~Arena` (or `dispose` / `reset`) runs when that scope ends. Leftover `make_arena_unique<Type>` results may outlive the Arena object. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object is held outside one stack frame. The caller still `dispose`s or destroys the Arena object. |
+
+`Domain` is optional prose for “a Pool or an Arena.” Callers construct **Pool** or **Arena**.
+
+More: [CONCEPTS — Pool vs Arena use cases](docs/CONCEPTS.md#pool-vs-arena-use-cases), [API — Lifetime models](docs/API.md#lifetime-models).
+
+**Readiness:** The pool, smart-pointer helpers, and `PoolAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (`make_pool_unique<Type>` and other Pool allocations die before the Pool object). Dispose while `make_arena_unique<Type>` results still exist is the **Arena** contract (`ArenaDeleter` no-ops after `dispose` / `~Arena`). `PoolHandle::create()` covers a heap Pool object that retires when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, freelist) are listed under Future Work.
 
 **Directory map:**
 ```
@@ -28,7 +55,7 @@ README.md             # this overview + build/run
 - **Compile-time selectable per-slab locking** — lock-free pool routing + per-slab lock (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains via `--with-lock-policy=` or `Pool(std::in_place_type<Lock>)`)
 - **Smart pointers & STL** — `make_pool_unique` / `make_pool_shared` / `PoolAllocator<T>` (via `PoolLifetimeToken`)
 - **Optional PMR bridge** — `PoolMemoryResource` in `pool_pmr.hpp` for `std::pmr` containers (prefer `PoolAllocator` when types can bake it in)
-- **Defined pool lifetime** — orderly RAII (Pool outlives owners), Arena dispose/reset bulk reclaim, or `PoolHandle::create()` auto-retire
+- **Defined pool lifetime** — orderly RAII (Pool object outlives `make_pool_unique<Type>` results), Arena dispose/reset bulk reclaim, or `PoolHandle::create()` auto-retire
 - **mlvlib dependency** — `SpinLock`, `NullLock`, `lock_traits`, helpers, and optional `LifetimeObserver` via the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule
 - **Modern C++20+** — templates, atomics, ranges, concepts; C++23/26 when the toolchain allows
 
