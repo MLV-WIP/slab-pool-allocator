@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <print>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -45,14 +46,37 @@
 
 namespace spallocator
 {
+    // Misuse / use-after-domain on the Pool ownership path. debug_println is
+    // a no-op unless VDEBUG; the stderr line is the abort message in all builds.
+    [[noreturn]] inline void pool_abort_misuse(char const* why) noexcept
+    {
+        debug_println("spallocator Pool misuse: {}", why);
+        try
+        {
+            std::print(stderr, "spallocator Pool misuse: {}\n", why);
+        }
+        catch (...)
+        {
+        }
+        std::abort();
+    }
+
     // noexcept free for unique_ptr / allocator paths. Invalid pointers or a
     // missing Pool are programming errors; abort rather than throw through a
     // noexcept boundary. Pool must outlive this call.
     inline void pool_deallocate_noexcept(Pool* pool, std::byte* p) noexcept
     {
-        if (!pool || !pool->try_deallocate(p))
+        if (!pool)
         {
-            std::abort();
+            pool_abort_misuse(
+                "deallocate with no Pool; destroy owners before the Pool "
+                "(dispose-with-outstanding-owners is Arena)");
+        }
+        if (!pool->try_deallocate(p))
+        {
+            pool_abort_misuse(
+                "deallocate failed; invalid pointer or Pool no longer owns "
+                "this allocation");
         }
     }
 
@@ -143,6 +167,9 @@ namespace spallocator
         {
             if (!pool)
             {
+                debug_println(
+                    "spallocator Pool misuse: factory called with no live Pool "
+                    "(destroyed or empty handle)");
                 throw std::logic_error(
                     "pool factory: Pool is not alive (destroyed or empty handle)");
             }
@@ -340,6 +367,9 @@ namespace spallocator
 
             if (!pool_)
             {
+                debug_println(
+                    "spallocator Pool misuse: PoolAllocator::allocate with no "
+                    "Pool; Pool must outlive allocator use");
                 throw std::bad_alloc();
             }
 

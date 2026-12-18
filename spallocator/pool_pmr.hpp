@@ -116,6 +116,9 @@ namespace spallocator
     {
         if (!pool_)
         {
+            debug_println(
+                "spallocator Pool misuse: PoolMemoryResource allocate with no "
+                "Pool; Pool must outlive this resource");
             throw std::bad_alloc();
         }
 
@@ -152,11 +155,7 @@ namespace spallocator
             return;
         }
 
-        // Same policy as pool_deallocate_noexcept (avoid pulling helpers).
-        if (!pool_ || !pool_->try_deallocate(static_cast<std::byte*>(p)))
-        {
-            std::abort();
-        }
+        pool_deallocate_noexcept(pool_, static_cast<std::byte*>(p));
     }
 
 
