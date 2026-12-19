@@ -45,7 +45,7 @@ namespace spallocator
     namespace detail
     {
         // Test-only one-shot failure injection. Production code leaves this at 0.
-        enum class ArenaTestFailPoint : int
+        enum class ArenaTestFailPoint : std::uint8_t
         {
             none = 0,
             control_block_create = 1,

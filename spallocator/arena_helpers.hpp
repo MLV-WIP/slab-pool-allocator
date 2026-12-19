@@ -166,8 +166,9 @@ namespace spallocator
             ArenaSharedHeapAllocator() noexcept = default;
 
             template<typename U>
-            ArenaSharedHeapAllocator(const ArenaSharedHeapAllocator<U>&) noexcept
+            ArenaSharedHeapAllocator(const ArenaSharedHeapAllocator<U>& other) noexcept
             {
+                (void)other;
             }
 
             [[nodiscard]] T* allocate(std::size_t n)
@@ -181,16 +182,19 @@ namespace spallocator
                     n * sizeof(T), std::align_val_t{alignof(T)}));
             }
 
-            void deallocate(T* p, std::size_t) noexcept
+            void deallocate(T* p, std::size_t n) noexcept
             {
+                (void)n;
                 ::operator delete(p, std::align_val_t{alignof(T)});
             }
         };
 
         template<typename T, typename U>
-        bool operator==(const ArenaSharedHeapAllocator<T>&,
-                        const ArenaSharedHeapAllocator<U>&) noexcept
+        bool operator==(const ArenaSharedHeapAllocator<T>& lhs,
+                        const ArenaSharedHeapAllocator<U>& rhs) noexcept
         {
+            (void)lhs;
+            (void)rhs;
             return true;
         }
     }
