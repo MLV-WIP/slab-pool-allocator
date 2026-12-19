@@ -142,6 +142,15 @@ namespace spallocator
             }
             return arena;
         }
+
+        inline std::size_t arena_array_bytes(std::size_t count, std::size_t elem_size)
+        {
+            if (count > std::numeric_limits<std::size_t>::max() / elem_size)
+            {
+                throw std::bad_array_new_length();
+            }
+            return count * elem_size;
+        }
     }
 
     template<typename T, typename... Args>
@@ -180,7 +189,7 @@ namespace spallocator
             "make_arena_unique: alignof(element) exceeds max alignment (128)");
 
         Arena* arena = detail::require_live_arena(token);
-        std::size_t array_size = sizeof(ElementType) * size;
+        std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
 
@@ -256,7 +265,7 @@ namespace spallocator
             "make_arena_shared: alignof(element) exceeds max alignment (128)");
 
         Arena* arena = detail::require_live_arena(token);
-        std::size_t array_size = sizeof(ElementType) * size;
+        std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
 
@@ -302,7 +311,7 @@ namespace spallocator
             "make_arena_shared: alignof(element) exceeds max alignment (128)");
 
         Arena* arena = detail::require_live_arena(token);
-        std::size_t array_size = sizeof(ElementType) * size;
+        std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
         std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
                                 alignof(ElementType) : alignof(std::size_t);
 

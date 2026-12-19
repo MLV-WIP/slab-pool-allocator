@@ -1353,6 +1353,22 @@ TEST(ArenaTest, MakeArenaSharedArrayAndFill)
 }
 
 
+TEST(ArenaTest, ArrayFactoriesRejectOverflowingCounts)
+{
+    Arena arena;
+    const std::size_t too_many =
+        std::numeric_limits<std::size_t>::max() / sizeof(int) + 1;
+
+    EXPECT_THROW((void)make_arena_unique<int[]>(arena, too_many),
+                 std::bad_array_new_length);
+    EXPECT_THROW((void)make_arena_shared<int[]>(arena, too_many),
+                 std::bad_array_new_length);
+    EXPECT_THROW((void)make_arena_shared<int[]>(arena, too_many, 0),
+                 std::bad_array_new_length);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
 TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
 {
     Arena arena;
@@ -2229,6 +2245,8 @@ TEST(PoolDeathTest, AllocatorDeallocateFromDeadTokenAborts)
 
 TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
 {
+    // Release leftover unique drop prints "Pool misuse" and aborts.
+    // ASan may terminate first with stack-use-after-scope on the dangling Pool*.
     EXPECT_DEATH(
         {
             unique_pool_ptr<int> ptr;
@@ -2238,7 +2256,7 @@ TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
             } // ~Pool while the unique handle remains
             ptr.reset();
         },
-        "Pool misuse");
+        "Pool misuse|stack-use-after-scope");
 }
 
 
