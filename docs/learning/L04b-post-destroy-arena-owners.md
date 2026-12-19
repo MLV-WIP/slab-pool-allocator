@@ -14,7 +14,7 @@ Keep these apart:
 
 | Claim | What it means | True on Arena after dispose? |
 |-------|----------------|------------------------------|
-| **Handle destruction** | The smart pointer may still exist, then drop later. Its deleter must not touch reclaimed storage. | Yes. Destroying the handle is what Arena rescues. |
+| **Handle destruction** | The smart pointer may still exist after a quiescent phase end, then drop later. Its deleter must not touch reclaimed storage. | Yes, after callers quiesce allocate, free, factories, and live-handle destruction. Concurrent leftover drop during phase end is undefined. |
 | **Object use** | You may still read or write `*p`, call methods, or rely on `~T()`. | No. After dispose the object storage is gone. Using the object is still invalid. |
 
 “The handle may outlive dispose” means the first row. It does not mean the
@@ -92,7 +92,8 @@ payloads. Teaching section:
 
 ## Takeaways
 
-- Handle destruction after dispose is rescued. Using the object is not.
+- Handle destruction after a quiescent dispose is rescued. Concurrent
+  leftover drop during phase end is undefined. Using the object is not.
 - The yes-test is leftover typed owners after the domain is gone, plus a
   deleter that must not touch reclaimed storage.
 - That **Y** belongs to **Arena**. Pool remains owners-first.

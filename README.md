@@ -4,7 +4,7 @@ A C++ allocator with two first-class domains — **Pool** and **Arena** — back
 
 ## Overview
 
-**Pool** and **Arena** are isolatable allocation domains backed by **slabs** (fixed-size slot recyclers). Domain and slab are separate ideas — the Pool or Arena owns lifetime and routing; slabs implement size-class storage. Pick **Pool** for a long-lived namespace (owners die first). Pick **Arena** for a phase that can `dispose` / `reset` while leftover handles remain.
+**Pool** and **Arena** are isolatable allocation domains backed by **slabs** (fixed-size slot recyclers). Domain and slab are separate ideas — the Pool or Arena owns lifetime and routing; slabs implement size-class storage. Pick **Pool** for a long-lived namespace (owners die first). Pick **Arena** for a phase that can `dispose` / `reset` after callers quiesce allocate, free, factories, and live-handle destruction, while leftover handles remain.
 
 **Terminology:** Pool / Arena → Slab (size-class engine) → **Block** (mapped chunk) → Slot. See [docs/terminology-glossary.md](docs/terminology-glossary.md) and [docs/CONCEPTS.md](docs/CONCEPTS.md#terminology).
 
@@ -22,20 +22,20 @@ Stack/scope versus heap below is about the **domain object**. Death order is abo
 **Two primary use cases**
 
 - **Pool** — a long-lived allocation namespace. Allocate and free independently. Destroy every allocation (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared`. Use this for services, STL containers, and objects whose destructors must run.
-- **Arena** — a phase / scratch domain. Allocate during a request, job, or other bounded phase, then `dispose` / `reset` / `~Arena` in bulk. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object is disposed; their deleters no-op and skip `~T()`.
+- **Arena** — a phase / scratch domain. Allocate during a request, job, or other bounded phase, then quiesce allocate, free, factories, and live-handle destruction and `dispose` / `reset` / `~Arena` in bulk. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; their deleters no-op and skip `~T()`. Concurrent leftover handle drop during phase end is undefined.
 
 **Two primary sub-use-cases for each type** (where the Pool or Arena object lives)
 
 | Type | Stack / scope | Heap |
 |------|----------------|------|
 | **Pool** | `Pool pool;` in a function, request handler, or object member. The C++ scope (or the enclosing object) destroys the Pool after its allocations (`make_pool_unique<Type>`, and so on) are gone. | `PoolHandle::create()` when the Pool object has no stack/scope home. The heap Pool retires when the last handle is dropped **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
-| **Arena** | `Arena arena;` in a function or phase scope. `~Arena` (or `dispose` / `reset`) runs when that scope ends. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may outlive the Arena object. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object is held outside one stack frame. The caller still `dispose`s or destroys the Arena object. |
+| **Arena** | `Arena arena;` in a function or phase scope. Quiesce allocate, free, factories, and live-handle destruction, then `~Arena` (or `dispose` / `reset`). Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may outlive that quiescent phase end. Concurrent leftover drop during phase end is undefined. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object is held outside one stack frame. The caller still quiesces, then `dispose`s or destroys the Arena object. |
 
 `Domain` is optional prose for “a Pool or an Arena.” Callers construct **Pool** or **Arena**.
 
 More: [CONCEPTS — Pool vs Arena use cases](docs/CONCEPTS.md#pool-vs-arena-use-cases), [API — Lifetime models](docs/API.md#lifetime-models).
 
-**Readiness:** Pool, Arena, smart-pointer helpers, `PoolAllocator`, and `ArenaAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (`make_pool_unique<Type>`, `make_pool_shared<Type>`, and other Pool allocations die before the Pool object, including any `weak_ptr` from `make_pool_shared`). Dispose while leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results still exist is the **Arena** contract (`ArenaDeleter` no-ops after `dispose` / `~Arena`). `PoolHandle::create()` covers a heap Pool object that retires when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, SpinLock parameters) are listed under Future Work.
+**Readiness:** Pool, Arena, smart-pointer helpers, `PoolAllocator`, and `ArenaAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (`make_pool_unique<Type>`, `make_pool_shared<Type>`, and other Pool allocations die before the Pool object, including any `weak_ptr` from `make_pool_shared`). Dispose while leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results still exist is the **Arena** contract (`ArenaDeleter` no-ops after a quiescent `dispose` / `~Arena`). Callers must quiesce allocate, free, factories, and live-handle destruction before phase end; concurrent leftover drop during phase end is undefined. `PoolHandle::create()` covers a heap Pool object that retires when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, SpinLock parameters) are listed under Future Work.
 
 **Directory map:**
 ```

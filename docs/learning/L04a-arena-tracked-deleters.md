@@ -8,7 +8,9 @@ they skip the last rite on purpose.
 Pool’s rule is the opposite: allocation handles die first, then the Pool
 ([L04](L04-custom-deleters.md)). Arena is the phase type. `dispose` / `reset` /
 `~Arena` may run while leftover `make_arena_unique<Type>` /
-`make_arena_shared<Type>` results still exist.
+`make_arena_shared<Type>` results still exist. Callers must first quiesce
+allocate, free, factories, and live-handle destruction. Concurrent leftover
+handle drop during phase end is undefined.
 
 ## Two scopes
 
@@ -71,6 +73,8 @@ uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort.
   and free.
 - Domain object scope is the Arena. Allocation scope is what lives in it.
 - Prefer orderly teardown on Arena while it is alive when destructors matter.
+- Quiesce allocate, free, factories, and live-handle destruction before
+  phase end. Drop leftover handles only after that quiescent phase end.
 
 ## Classic references
 

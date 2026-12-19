@@ -72,9 +72,11 @@ Factories complete the pairing so app code rarely touches `std::byte*`:
 
 The handle owns the *pairing*; the domain still owns the *bytes*. On **Pool**,
 the last rite always finalizes and reclaims, and the Pool object outlives its
-allocation handles. On **Arena**, dispose may run first and leftover handles
+allocation handles. On **Arena**, callers quiesce allocate, free, factories,
+and live-handle destruction; then dispose may run first and leftover handles
 no-op — see [L04](L04-custom-deleters.md) and
-[L04a](L04a-arena-tracked-deleters.md). Custom domains do not get a free pass:
+[L04a](L04a-arena-tracked-deleters.md). Concurrent leftover drop during
+phase end is undefined. Custom domains do not get a free pass:
 same RAII discipline as the global heap.
 
 ## Takeaways

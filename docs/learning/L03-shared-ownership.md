@@ -49,9 +49,11 @@ allocation** (`allocate_shared` + `PoolAllocator`). Why one block on Pool?
   handles still use `PoolDeleter`.
 
 `make_arena_shared` keeps a **split**: object in Arena storage, heap control
-block with `ArenaDeleter` and `ArenaLifetimeToken`. Arena dispose may retire
-the domain while leftover `shared_ptr`s remain; those deleters no-op. That
-rescue needs the heap control block. It is Arena, not Pool.
+block with `ArenaDeleter` and `ArenaLifetimeToken`. After callers quiesce
+allocate, free, factories, and live-handle destruction, Arena dispose may
+retire the domain while leftover `shared_ptr`s remain; those deleters no-op.
+Concurrent leftover drop during phase end is undefined. That rescue needs
+the heap control block. It is Arena, not Pool.
 
 Same `shared_ptr` protocol; the library chooses where the ledger and the bytes
 live so Pool orderly teardown and Arena dispose stay honest. Prefer unique
