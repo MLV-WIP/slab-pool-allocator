@@ -767,8 +767,8 @@ stack arrays and `delete[]`, so dependents tear down safely.
 Details: [API.md — Lifetime models](API.md#lifetime-models),
 [terminology-glossary.md](terminology-glossary.md). `PoolDeleter` always runs
 `~T` and free; destroying a Pool object while `make_pool_unique<Type>` /
-`make_pool_shared<Type>` results (or leftover `weak_ptr`s) remain is misuse.
-Dispose rescue lives only on Arena.
+`make_pool_shared<Type>` results (or leftover `weak_ptr`s) remain is misuse
+and undefined behavior. Dispose rescue lives only on Arena.
 
 **Takeaway:** pair every allocation with RAII; use **Pool** when the Pool object
 outlives `make_pool_unique<Type>` / `make_pool_shared<Type>` results, **Arena**

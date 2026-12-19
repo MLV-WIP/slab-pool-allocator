@@ -44,7 +44,7 @@ later handle dies → ArenaDeleter
 
 `reset` keeps the Arena object alive for a new phase. `dispose` is one-shot
 dead. Do not confuse either with Pool: leftover Pool handles after `~Pool`
-are misuse.
+are misuse and undefined behavior.
 
 ## Skipped `~T()` is a sharp edge
 
@@ -60,8 +60,9 @@ objects you might abandon on dispose.
 
 Allocate after dispose throws (`std::logic_error` from `Arena::allocate`;
 `bad_alloc` on ArenaAllocator / Arena PMR). Deallocate after dispose no-ops.
-That is Arena’s contract. Pool’s dead-domain path is throw on allocate and
-abort on deallocate.
+That is Arena’s contract. Pool’s dead-domain path throws on allocate. A
+deallocate against a null `Pool*` aborts. Leftover deallocate after `~Pool`
+uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort.
 
 ## Takeaways
 

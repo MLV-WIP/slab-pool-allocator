@@ -261,7 +261,7 @@ Failures:
 |-----|----------|
 | `Pool::deallocate` | Throws `std::invalid_argument` |
 | `Pool::try_deallocate` | Returns `false` (including after failed slab free) |
-| `PoolDeleter` / `PoolAllocator::deallocate` | `noexcept` → **`std::abort()`** on failure |
+| `PoolDeleter` / `PoolAllocator::deallocate` | `noexcept` → **`std::abort()`** on failure while the Pool is live; leftover free after `~Pool` is undefined behavior |
 
 Clearing magic on a successful free turns a second free of the same user
 pointer into a magic mismatch (double-free detection at the pool layer). Slab
@@ -1020,10 +1020,10 @@ slab internals; they enforce RAII and exception safety on top.
 | Piece | Design point |
 |-------|----------------|
 | `PoolLifetimeToken` | `block_refs` pin on `PoolControlBlock`; observes `alive`; not a handle pin |
-| `PoolDeleter` | Placement-new counterpart: **finalize** (`~T()`) then **reclaim** (`try_deallocate`); arrays destroy **reverse** order; abort on bad free or missing Pool. Holds a non-owning `Pool*` — Pool must outlive the deleter |
+| `PoolDeleter` | Placement-new counterpart: **finalize** (`~T()`) then **reclaim** (`try_deallocate`); arrays destroy **reverse** order; abort on bad free or null Pool while the Pool is live. Holds a non-owning `Pool*` — Pool must outlive the deleter. Leftover free after `~Pool` is undefined behavior |
 | `make_pool_unique` | Placement `new`; on ctor throw, return slot (**strong guarantee**); overloads for `Pool&` / `PoolHandle` / token |
 | `make_pool_shared` | `allocate_shared` + `PoolAllocator`; object and CB share one Pool block |
-| `PoolAllocator` | Snapshots `Pool*`; no POCCA/POCMA/POCS; equal iff **same Pool***; allocate throws `bad_alloc` if Pool is null; deallocate aborts if Pool is null or free fails |
+| `PoolAllocator` | Snapshots `Pool*`; no POCCA/POCMA/POCS; equal iff **same Pool***; allocate throws `bad_alloc` if Pool is null; deallocate aborts if Pool is null or free fails while the Pool is live; leftover deallocate after `~Pool` is undefined behavior |
 | `PoolMemoryResource` | Additive `pool_pmr.hpp`; same `Pool*` / outlive model; virtual `memory_resource` for `std::pmr` composition |
 | `ArenaLifetimeToken` | Alive bit + epoch on `ArenaControlBlock`; `ArenaDeleter` no-ops when dead or stale |
 | `ArenaDeleter` | Live token → `~T` and free; after `dispose` / `reset` / `~Arena` → skip `~T` and free |
@@ -1057,8 +1057,10 @@ guarantee as `std::make_unique`-style helpers. Bounded arrays are deleted
 
 `PoolDeleter` / `PoolAllocator::deallocate` are `noexcept` and must not throw
 through `unique_ptr` / allocator requirements — hence `try_deallocate` +
-**`std::abort()`** on programming errors (bad pointer, missing Pool, or free
-after `~Pool`). Dispose-with-owners no-op is Arena, not Pool.
+**`std::abort()`** on programming errors while the Pool is live (bad pointer
+or null `Pool*`). Free after `~Pool` uses a dangling `Pool*` and is undefined
+behavior: a release build may still print and abort, and a sanitizer may
+terminate first. Dispose-with-owners no-op is Arena, not Pool.
 
 ### `make_pool_shared` uses `allocate_shared`
 
@@ -1083,12 +1085,13 @@ control block. Bounded array overloads are deleted (use `std::array`).
 `PoolDeleter` / `PoolAllocator` / `PoolMemoryResource` hold a non-owning
 **`Pool*`**. Factories may take a `PoolLifetimeToken` and snapshot `token.get()`.
 The Pool **must outlive** those owners. Tokens still pin `block_refs` so
-observers can see `!alive` after `~Pool`; leftover deleters are misuse.
+observers can see `!alive` after `~Pool`; leftover deleters are misuse and
+undefined behavior.
 
 | Path | Teardown order | `~T()` / free |
 |------|----------------|---------------|
 | **Orderly Pool (primary)** | Smart pointers / containers first, then Pool | Normal: `~T()` then return slot. `make_pool_shared` `weak_ptr` keeps the combined block until the last weak drops |
-| **Pool first while owners remain** | **Misuse** | Unique: `PoolDeleter` still `~T` + free against a dangling `Pool*` — abort / UB. Shared: pool-resident CB — UAF |
+| **Pool first while owners remain** | **Misuse / undefined behavior** | Unique: `PoolDeleter` still `~T` + free against a dangling `Pool*`. Release may still abort; a sanitizer may terminate first. Shared: pool-resident CB — UAF |
 | **Arena + `unique_arena_ptr` / `make_arena_shared`** | `dispose` / `~Arena` while owners may still exist | `ArenaDeleter` sees `!alive` / stale epoch → skip `~T` and free |
 | **`PoolAllocator` / `make_pool_shared`** | Pool must outlive containers / shared+weak | Standard `~T` / pool-resident CB; Pool-first is UAF |
 
@@ -1757,7 +1760,7 @@ Solid for concurrent service use of Pool, Arena, slabs, smart-pointer helpers,
 
 | Topic | Status |
 |-------|--------|
-| Pool destroy while clients hold pointers | **Addressed** — orderly death (owners first); leftover owners are misuse. Dispose-with-owners is Arena. Heap auto-retire via `PoolHandle::create()` |
+| Pool destroy while clients hold pointers | **Addressed** — orderly death (owners first); leftover owners are misuse and undefined behavior. Dispose-with-owners is Arena. Heap auto-retire via `PoolHandle::create()` |
 | Alloc bit scan | Next-fit + CTZ (`SlotFreemap` + `DynBitset::find_next_set`, production); freelist deferred |
 | Free routing / address index | **O(1)** indexed routing via header hints (`align ≥ 16` and compact-8 `slabs16` `align 4/8`); **O(1)** single-Block / **O(log m)** lazy-sorted flat `address_index_` binary search for direct unhinted `Slab` frees and fallback 8B headers |
 | Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~24–80 B for O(1) refill until the tail empties |

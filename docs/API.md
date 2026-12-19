@@ -257,7 +257,7 @@ PoolControlBlock* control() const noexcept;  // diagnostics
 | **Effects** | Constructs an empty pool with a heap `PoolControlBlock` (`heap_owned_ == false`); all alignment-class Slabs installed with `DefaultSlabLock` (or the requested `Lock` via `std::in_place_type<Lock>`); first **Blocks** follow preallocate knobs (default: alignment class ≤16 and ElemSize ≤256). |
 | **Default lock macro** | Define at most one of `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Defining more than one is a compile-time error (`slab_mutex.hpp`). |
 | **`isThreadSafe()` / `lockPolicyName()`** | Report whether this `Pool`’s slabs use a thread-safe lock (`mlvlib::lock_traits<Lock>::is_thread_safe`) and its policy name (`"spinlock"`, `"std::mutex"`, `"null"`, or `"custom"`). |
-| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`; leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
+| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`. Leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse and undefined behavior: the stored `Pool*` is dangling, so a later free is not a guaranteed abort. A release build may still print `spallocator Pool misuse` and abort if that dangling pointer reaches deallocate; a sanitizer may terminate first. A factory or allocator constructed from an already-dead token stores a null `Pool*`; that null path is a defined abort on deallocate. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
 | **Thread safety** | Construct/destroy from one thread; do not use the pool concurrently with its destructor. Runtime allocate/free concurrency is supported iff `isThreadSafe()` is `true` (pools built with `mlvlib::NullLock` require single-threaded or externally serialized access). |
 | **Copy / move** | Deleted. |
 
@@ -339,8 +339,8 @@ The same two use cases, two domain-object storage choices, and two scopes as
 [Pool vs Arena use cases](#pool-vs-arena-use-cases). Leaving
 `make_pool_unique<Type>` / `make_pool_shared<Type>` results, leftover
 `weak_ptr`s from `make_pool_shared`, or `PoolAllocator` containers alive across
-`~Pool` is misuse. `PoolHandle::create()` is the heap Pool-object path that
-retires when idle.
+`~Pool` is misuse and undefined behavior. `PoolHandle::create()` is the heap
+Pool-object path that retires when idle.
 
 | Model | Type | Domain-object storage | Teardown order | When to use |
 |-------|------|-----------------------|----------------|-------------|
@@ -352,8 +352,9 @@ retires when idle.
 Vocabulary: [terminology-glossary.md](terminology-glossary.md). Design depth:
 [IMPLEMENTATION.md — Pool lifetime](IMPLEMENTATION.md#pool-lifetime-controlblock--poolhandle).
 Destroying a Pool object while `make_pool_unique<Type>` / `make_pool_shared<Type>`
-results (or leftover `weak_ptr`s from `make_pool_shared`) remain is misuse
-(`PoolDeleter` always `~T` and free; `make_pool_shared` uses `allocate_shared`).
+results (or leftover `weak_ptr`s from `make_pool_shared`) remain is misuse and
+undefined behavior (`PoolDeleter` still runs `~T` and free against a dangling
+`Pool*`; `make_pool_shared` uses `allocate_shared`).
 Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results
 remain uses **`Arena`**. Destroying those leftover Arena handles is rescued;
 using the objects after dispose is not.
@@ -764,7 +765,7 @@ using unique_pool_ptr = std::unique_ptr<T, PoolDeleter<T>>;
 template<typename T>
 struct PoolDeleter {
     Pool* pool = nullptr;
-    void operator()(T* p) const noexcept;   // ~T() then try_deallocate; abort on misuse
+    void operator()(T* p) const noexcept;   // ~T() then try_deallocate; abort if Pool* is null or free fails while the Pool is live
 };
 
 template<typename T>
@@ -779,7 +780,7 @@ struct PoolDeleter<T[]> {
 |-------|-------------|
 | `pool` | Non-owning `Pool*` (from `Pool&` / `PoolHandle` / token ctors). Pool must outlive the deleter. |
 | `size` (array) | Number of elements to destroy; stored in the deleter when the array was created. Array unique handles default-construct, move-assign, and swap like scalar handles. |
-| `operator()` | If `p` is null: no-op. Else: destructor(s), then `try_deallocate`. Bad pointers, a missing Pool, or free after `~Pool` **`std::abort()`**. Dispose-with-owners is Arena. |
+| `operator()` | If `p` is null: no-op. Else: destructor(s), then `try_deallocate`. While the Pool is live, a bad pointer or a null `Pool*` **`std::abort()`**. Free after `~Pool` uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort. Dispose-with-owners is Arena. |
 
 Array destruction order matches stack arrays (last constructed → first
 destroyed).
@@ -936,7 +937,7 @@ public:
 | Constructor | Takes `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (snapshots `Pool*`). |
 | Rebind ctor | Shares the same `Pool*` when containers rebind to node types. |
 | `allocate(n)` | Space for `n` × `T` at `alignof(T)`, raised to `kMinAlignment` (`4`) when `alignof(T)` is 1 or 2. Throws `bad_array_new_length` on overflow; **`bad_alloc`** if the Pool pointer is null; otherwise same as `Pool::allocate`. |
-| `deallocate(p, n)` | Returns storage for `p`. `n` ignored. `noexcept`; bad pointers or a missing Pool **abort**. |
+| `deallocate(p, n)` | Returns storage for `p`. `n` ignored. `noexcept`. While the Pool is live, a bad pointer or a null `Pool*` **aborts**. Use after `~Pool` is undefined behavior. |
 | Equality | True iff both allocators share the same `Pool*`. |
 
 Propagation traits are false because the domain is external and must not
@@ -962,8 +963,9 @@ virtual dispatch). Use this for polymorphic `std::pmr` containers and runtime
 composition (for example a tracing decorator over the resource).
 
 Same lifetime model as `PoolAllocator`: snapshots `Pool*`; allocate throws
-`bad_alloc` if that pointer is null; deallocate **aborts** on a missing Pool or
-bad pointer. Pool must outlive the resource and its containers.
+`bad_alloc` if that pointer is null; deallocate **aborts** on a null Pool or
+bad pointer while the Pool is live. Use after `~Pool` is undefined behavior.
+Pool must outlive the resource and its containers.
 
 ```cpp
 class PoolMemoryResource : public std::pmr::memory_resource {
@@ -981,7 +983,7 @@ public:
 |---------|----------|
 | Constructors | `Pool*`, `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (snapshots `Pool*`). |
 | `allocate(bytes, alignment)` | Alignment below `kMinAlignment` (4) is raised to 4. Non-power-of-two or `> kMaxAlignment` (128) throws `bad_alloc`. Null Pool throws `bad_alloc`. Pool contract failures (`invalid_argument` / `out_of_range`) are mapped to `bad_alloc` (PMR contract). |
-| `deallocate(p, bytes, alignment)` | `noexcept`. Null is a no-op. Bad pointers or a missing Pool **abort**. `bytes` / `alignment` are unused (pool frees by header). |
+| `deallocate(p, bytes, alignment)` | `noexcept`. Null is a no-op. While the Pool is live, a bad pointer or a null `Pool*` **aborts**. Use after `~Pool` is undefined behavior. `bytes` / `alignment` are unused (pool frees by header). |
 | `is_equal` | True iff `other` is a `PoolMemoryResource` on the same `Pool*`. |
 
 ```cpp
@@ -1071,9 +1073,9 @@ against the submodule root.
 | `Pool::deallocate` | throws | Same |
 | `Pool::try_deallocate` | `false` | Same |
 | `Pool::trim` / `getAllocatedMemory` | — | Same |
-| `PoolDeleter` / `PoolAllocator::deallocate` | `abort` on bad pointer or missing Pool | Pool object must outlive `make_pool_unique<Type>` results, `make_pool_shared<Type>` results (including leftover `weak_ptr`s), and containers; pointer handoff is the caller’s protocol |
+| `PoolDeleter` / `PoolAllocator::deallocate` | `abort` on bad pointer or null Pool while the Pool is live; leftover use after `~Pool` is undefined behavior | Pool object must outlive `make_pool_unique<Type>` results, `make_pool_shared<Type>` results (including leftover `weak_ptr`s), and containers; pointer handoff is the caller’s protocol |
 | `PoolMemoryResource::allocate` | `bad_alloc` (null Pool / unsupported align / mapped Pool throws) | Same as Pool |
-| `PoolMemoryResource::deallocate` | `abort` on bad pointer or missing Pool | Same as PoolAllocator |
+| `PoolMemoryResource::deallocate` | `abort` on bad pointer or null Pool while the Pool is live; leftover use after `~Pool` is undefined behavior | Same as PoolAllocator |
 | `PoolHandle::create` / handle drop | may `delete` heap pool when idle | Destroy/create from one thread |
 | `make_pool_unique` construction | throw; slot returned | Pool-safe |
 | `Arena::allocate` | throws (disposed / oversize / caps) | Concurrent allocate/free supported when `arena.isThreadSafe()` is `true` |

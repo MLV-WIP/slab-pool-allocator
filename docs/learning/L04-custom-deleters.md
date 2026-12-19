@@ -55,19 +55,23 @@ handle dies → PoolDeleter
 Pool object still live
 ```
 
-Leftover `make_pool_unique<Type>` results after `~Pool` are misuse. A later
-deleter would still run `~T` and free against a dangling `Pool*`.
+Leftover `make_pool_unique<Type>` results after `~Pool` are misuse and
+undefined behavior. A later deleter still runs `~T` and free against a
+dangling `Pool*`. That free is not a guaranteed abort.
 
-## Dead Pool: allocate throws, deallocate aborts
+## Dead Pool: allocate throws; leftover free is undefined
 
 The Pool object must outlive allocator and container use.
 
 - **Allocate** on a dead Pool **throws**. A factory with a destroyed Pool or
   empty handle throws `std::logic_error`. `PoolAllocator` / Pool PMR
   `allocate` with no live Pool throws `std::bad_alloc`.
-- **Deallocate** on a `noexcept` path **aborts**: leftover `PoolDeleter`,
-  `PoolAllocator::deallocate`, or Pool PMR deallocate after `~Pool`. The
-  diagnostic is `spallocator Pool misuse: …` on stderr, then `std::abort()`.
+- **Deallocate** while the Pool is live **aborts** on a `noexcept` path when
+  the pointer is bad or the stored `Pool*` is null. The diagnostic is
+  `spallocator Pool misuse: …` on stderr, then `std::abort()`.
+- **Leftover** `PoolDeleter`, `PoolAllocator::deallocate`, or Pool PMR
+  deallocate after `~Pool` is undefined behavior. A release build may still
+  reach that diagnostic and abort; a sanitizer may terminate first.
 
 Dispose while allocation handles still exist is **Arena**, not Pool. That
 lesson is next.

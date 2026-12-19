@@ -53,8 +53,8 @@ Arena would break post-dispose `shared_ptr` cleanup.
 
 **Pool** is **N**. Destroy `make_pool_unique<Type>` / `make_pool_shared<Type>`
 results (and any `weak_ptr` that still holds a shared block) before `~Pool`.
-Leftover Pool owners after the Pool object is gone are misuse, not a rescue
-path ([L04](L04-custom-deleters.md)).
+Leftover Pool owners after the Pool object is gone are misuse and undefined
+behavior, not a rescue path ([L04](L04-custom-deleters.md)).
 
 ## Landscape
 
