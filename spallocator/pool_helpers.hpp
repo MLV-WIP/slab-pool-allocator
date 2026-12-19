@@ -318,7 +318,9 @@ namespace spallocator
     // 5. Equal iff same Pool*; allocate throws if pool is null; free always
     //    try_deallocate (abort on failure). Dispose rescue is Arena's job.
     // Note: allocate_shared with PoolAllocator puts the control block in the pool.
-    // make_pool_shared does not use this path.
+    // make_pool_shared uses this path so object + control block share one Pool
+    // allocation. Pool must outlive the shared_ptr (and any weak_ptr that keeps
+    // the combined block alive).
 
     template<typename T>
     class PoolAllocator
@@ -413,12 +415,13 @@ namespace spallocator
     };
 
     // =========================================================================
-    // make_pool_shared — placement new + PoolDeleter (heap control block)
+    // make_pool_shared — allocate_shared + PoolAllocator (one Pool block)
     // =========================================================================
 
-    // Object storage from the pool; shared_ptr control block from the ordinary
-    // heap (std::allocator). PoolDeleter holds Pool*; Pool must outlive owners.
-    // Tradeoff vs allocate_shared: two allocations (pool object + heap CB).
+    // Object and shared_ptr control block share one Pool allocation, matching
+    // the pre-cd67ee2 Pool path. Pool must outlive owners. Last shared_ptr
+    // runs ~T(); the block returns to the Pool when the last weak_ptr drops.
+    // Arena stays split-block so leftover shared_ptrs can survive dispose.
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
     std::shared_ptr<T> make_pool_shared(Pool* pool, Args&&... args)
@@ -426,17 +429,8 @@ namespace spallocator
         static_assert(alignof(T) <= kMaxAlignment,
             "make_pool_shared: alignof(T) exceeds Pool max alignment (128)");
         pool = detail::require_live_pool(pool);
-        void* mem = pool->allocate(sizeof(T), alignof(T));
-        try
-        {
-            T* obj = new (mem) T(std::forward<Args>(args)...);
-            return std::shared_ptr<T>(obj, PoolDeleter<T>{pool});
-        }
-        catch (...)
-        {
-            pool->deallocate(reinterpret_cast<std::byte*>(mem));
-            throw;
-        }
+        PoolAllocator<T> alloc(pool);
+        return std::allocate_shared<T>(alloc, std::forward<Args>(args)...);
     }
 
     template<typename T, typename... Args>
@@ -462,7 +456,7 @@ namespace spallocator
                                    std::forward<Args>(args)...);
     }
 
-    // Unbounded array: element count lives in PoolDeleter (same as unique).
+    // Unbounded array (C++20): shared_ptr tracks length in the control block.
     template<typename T>
         requires std::is_unbounded_array_v<T>
     std::shared_ptr<T> make_pool_shared(Pool* pool, std::size_t size)
@@ -472,32 +466,8 @@ namespace spallocator
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         pool = detail::require_live_pool(pool);
-        std::size_t array_size = sizeof(ElementType) * size;
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
-
-        std::byte* mem = pool->allocate(array_size, alignment);
-        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
-
-        std::size_t constructed = 0;
-        try
-        {
-            for (; constructed < size; ++constructed)
-            {
-                new (&array_ptr[constructed]) ElementType();
-            }
-        }
-        catch (...)
-        {
-            while (constructed > 0)
-            {
-                array_ptr[--constructed].~ElementType();
-            }
-            pool->deallocate(mem);
-            throw;
-        }
-
-        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{pool, size});
+        PoolAllocator<ElementType> alloc(pool);
+        return std::allocate_shared<T>(alloc, size);
     }
 
     template<typename T>
@@ -532,32 +502,8 @@ namespace spallocator
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         pool = detail::require_live_pool(pool);
-        std::size_t array_size = sizeof(ElementType) * size;
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
-
-        std::byte* mem = pool->allocate(array_size, alignment);
-        auto* array_ptr = reinterpret_cast<ElementType*>(mem);
-
-        std::size_t constructed = 0;
-        try
-        {
-            for (; constructed < size; ++constructed)
-            {
-                new (&array_ptr[constructed]) ElementType(init_value);
-            }
-        }
-        catch (...)
-        {
-            while (constructed > 0)
-            {
-                array_ptr[--constructed].~ElementType();
-            }
-            pool->deallocate(mem);
-            throw;
-        }
-
-        return std::shared_ptr<T>(array_ptr, PoolDeleter<T>{pool, size});
+        PoolAllocator<ElementType> alloc(pool);
+        return std::allocate_shared<T>(alloc, size, init_value);
     }
 
     template<typename T>

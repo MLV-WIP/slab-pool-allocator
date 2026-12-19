@@ -8,7 +8,10 @@ If you only customize `allocate`, you’ve built half an API. Smart pointers on 
 pool are **RAII + policy**. The policy is the deleter.
 
 On a **Pool**, that last rite always runs: finalize, then reclaim. The Pool
-object outlives the handles that own its allocations.
+object outlives the handles that own its allocations. Unique handles use
+`PoolDeleter`. `make_pool_shared` is `allocate_shared`: last `shared_ptr`
+finalizes; a leftover `weak_ptr` still holds the combined Pool block until
+that weak pointer drops. Shared ownership is [L03](L03-shared-ownership.md).
 
 ## Two jobs at ownership end
 
@@ -71,9 +74,11 @@ lesson is next.
 
 ## Takeaways
 
-- Allocator-aware smart pointers are “RAII + policy.” The policy is the deleter.
-- On Pool, finalize and reclaim always run together. The Pool object outlives
-  its allocation handles.
+- Allocator-aware unique Pool handles are “RAII + policy.” The policy is
+  `PoolDeleter`.
+- On Pool unique handles, finalize and reclaim always run together. The Pool
+  object outlives its allocation handles. `make_pool_shared` finalizes at last
+  `shared_ptr`; reclaim waits for the last `weak_ptr`.
 - Domain object scope is the Pool. Allocation scope is what lives in it.
 - If you only customize `allocate`, you’ve built half an API.
 

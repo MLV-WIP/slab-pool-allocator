@@ -21,7 +21,7 @@ Stack/scope versus heap below is about the **domain object**. Death order is abo
 
 **Two primary use cases**
 
-- **Pool** — a long-lived allocation namespace. Allocate and free independently. Destroy every allocation (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object. Use this for services, STL containers, and objects whose destructors must run.
+- **Pool** — a long-lived allocation namespace. Allocate and free independently. Destroy every allocation (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared`. Use this for services, STL containers, and objects whose destructors must run.
 - **Arena** — a phase / scratch domain. Allocate during a request, job, or other bounded phase, then `dispose` / `reset` / `~Arena` in bulk. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object is disposed; their deleters no-op and skip `~T()`.
 
 **Two primary sub-use-cases for each type** (where the Pool or Arena object lives)

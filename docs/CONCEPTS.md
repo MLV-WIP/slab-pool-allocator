@@ -143,7 +143,8 @@ Arena object**, not about those allocation smart pointers.
   (`PoolAllocator`, Pool PMR).
 - Death order is orderly: destroy `make_pool_unique<Type>`,
   `make_pool_shared<Type>`, and containers **first**, then destroy the Pool
-  object.
+  object. A `weak_ptr` from `make_pool_shared` still holds the combined Pool
+  block until that weak pointer drops.
 
 **Use Arena** when the allocation domain is a **phase**:
 
@@ -745,7 +746,7 @@ resource lifetime.
 
 | Helper | Role |
 |--------|------|
-| `make_pool_unique` / `make_pool_shared` | Exclusive / shared ownership on a **Pool**; `PoolDeleter` finalizes + freemap free while the Pool is live |
+| `make_pool_unique` / `make_pool_shared` | Exclusive / shared ownership on a **Pool**. Unique uses `PoolDeleter` (`~T` + freemap free). Shared uses `allocate_shared`: object and control block share one Pool block; a `weak_ptr` keeps that block until the last weak drops |
 | `make_arena_unique` / `make_arena_shared` | Same factories on an **Arena**; `ArenaDeleter` holds `ArenaLifetimeToken` (alive + epoch) |
 | `PoolAllocator<T>` | Lets STL containers draw from a Pool (preferred type-based path) |
 | `PoolMemoryResource` | `std::pmr::memory_resource` adapter (`pool_pmr.hpp`) |
@@ -758,7 +759,7 @@ stack arrays and `delete[]`, so dependents tear down safely.
 
 | Type | Contract |
 |------|----------|
-| **Pool** (long-lived) | **Orderly:** destroy smart pointers / containers first, then the Pool. |
+| **Pool** (long-lived) | **Orderly:** destroy smart pointers / containers first, then the Pool. A `make_pool_shared` `weak_ptr` still holds the combined block until it drops. |
 | **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** bulk reclaim; outstanding `ArenaDeleter`s **no-op** (`!alive` or stale epoch → skip `~T` and free). |
 
 Details: [API.md — Lifetime models](API.md#lifetime-models),

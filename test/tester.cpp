@@ -1011,6 +1011,36 @@ TEST(PoolTest, OrderlySharedPtrRunsDestructor)
 }
 
 
+TEST(PoolTest, MakePoolSharedHasNoPoolDeleter)
+{
+    Pool pool;
+    auto ptr = make_pool_shared<int>(pool, 7);
+    ASSERT_NE(ptr.get(), nullptr);
+    EXPECT_EQ(std::get_deleter<PoolDeleter<int>>(ptr), nullptr);
+    ptr.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, MakePoolSharedWeakPtrKeepsAllocation)
+{
+    ArenaDtorProbe::destructions = 0;
+    Pool pool;
+    std::weak_ptr<ArenaDtorProbe> weak;
+    {
+        auto ptr = make_pool_shared<ArenaDtorProbe>(pool);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(pool.live_allocation_count(), 1u);
+        weak = ptr;
+    } // last shared_ptr: ~T runs; allocate_shared keeps the Pool block for weak_ptr
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+    weak.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
 // =============================================================================
 // Arena peer (Phase 1 slice) — tracked deleters; dispose / reset with owners
 // =============================================================================

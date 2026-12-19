@@ -1013,7 +1013,7 @@ not change slab internals; they enforce RAII and exception safety on top.
 | `PoolLifetimeToken` | `block_refs` pin on `PoolControlBlock`; observes `alive`; not a handle pin |
 | `PoolDeleter` | Placement-new counterpart: **finalize** (`~T()`) then **reclaim** (`try_deallocate`); arrays destroy **reverse** order; abort on bad free or missing Pool. Holds a non-owning `Pool*` — Pool must outlive the deleter |
 | `make_pool_unique` | Placement `new`; on ctor throw, return slot (**strong guarantee**); overloads for `Pool&` / `PoolHandle` / token |
-| `make_pool_shared` | Placement `new` + `shared_ptr(p, PoolDeleter)`; object in pool, CB on heap |
+| `make_pool_shared` | `allocate_shared` + `PoolAllocator`; object and CB share one Pool block |
 | `PoolAllocator` | Snapshots `Pool*`; no POCCA/POCMA/POCS; equal iff **same Pool***; allocate throws `bad_alloc` if Pool is null; deallocate aborts if Pool is null or free fails |
 | `PoolMemoryResource` | Additive `pool_pmr.hpp`; same `Pool*` / outlive model; virtual `memory_resource` for `std::pmr` composition |
 
@@ -1047,22 +1047,21 @@ through `unique_ptr` / allocator requirements — hence `try_deallocate` +
 **`std::abort()`** on programming errors (bad pointer, missing Pool, or free
 after `~Pool`). Dispose-with-owners no-op is Arena, not Pool.
 
-### Why not `allocate_shared` for shared
+### `make_pool_shared` uses `allocate_shared`
 
-`std::allocate_shared` co-locates object and control block. With
-`PoolAllocator`, that puts the CB in a slab — `~Pool` while a `shared_ptr`
-remains then UAFs on later use. The standard type cannot combine that
-single-alloc layout with a `unique_ptr`-style deleter whose state lives
-outside the block.
+Pool is owners-first, so `make_pool_shared` uses `std::allocate_shared` with
+`PoolAllocator`. Object and control block share one Pool allocation. Last
+`shared_ptr` runs `~T()`; the block returns to the Pool when the last
+`weak_ptr` drops. `get_deleter<PoolDeleter>` is null on this path.
+`~Pool` while a `shared_ptr` or such a `weak_ptr` remains is misuse / UAF.
 
-So `make_pool_shared` mirrors `make_pool_unique`: placement `new` into the
-pool, then `std::shared_ptr(p, PoolDeleter{pool})`. The CB (and deleter) are
-heap-allocated. Pool must outlive the `shared_ptr`. Cost: two allocations
-instead of one.
+`make_arena_shared` stays split-block: placement `new` into the Arena, then
+`std::shared_ptr(p, ArenaDeleter{token})` with a heap control block. That
+heap CB is what lets leftover Arena `shared_ptr`s survive `dispose` /
+`reset` / `~Arena`. Do not switch Arena shared to `allocate_shared`.
 
-Unbounded array overloads store the element count in `PoolDeleter` (same as
-`make_pool_unique<T[]>`). Bounded array overloads are deleted (use
-`std::array`).
+Unbounded array `make_pool_shared<T[]>` stores length in the `shared_ptr`
+control block. Bounded array overloads are deleted (use `std::array`).
 
 ### Lifetime coupling
 
@@ -1073,10 +1072,10 @@ observers can see `!alive` after `~Pool`; leftover deleters are misuse.
 
 | Path | Teardown order | `~T()` / free |
 |------|----------------|---------------|
-| **Orderly Pool (primary)** | Smart pointers / containers first, then Pool | Normal: `~T()` then return slot |
-| **Pool first while owners remain** | **Misuse** | `PoolDeleter` still `~T` + free against a dangling `Pool*` — abort / UB |
+| **Orderly Pool (primary)** | Smart pointers / containers first, then Pool | Normal: `~T()` then return slot. `make_pool_shared` `weak_ptr` keeps the combined block until the last weak drops |
+| **Pool first while owners remain** | **Misuse** | Unique: `PoolDeleter` still `~T` + free against a dangling `Pool*` — abort / UB. Shared: pool-resident CB — UAF |
 | **Arena + `unique_arena_ptr` / `make_arena_shared`** | `dispose` / `~Arena` while owners may still exist | `ArenaDeleter` sees `!alive` / stale epoch → skip `~T` and free |
-| **`PoolAllocator` / raw `allocate_shared`** | Pool must outlive containers | Standard `~T` / pool-resident CB; Pool-first is UAF |
+| **`PoolAllocator` / `make_pool_shared`** | Pool must outlive containers / shared+weak | Standard `~T` / pool-resident CB; Pool-first is UAF |
 
 Arena bulk reclaim is the right tool for byte buffers / **trivially
 destructible** payloads (or when you accept skipped finalization via
@@ -1087,11 +1086,11 @@ reclamation) and when-to-use guidance:
 
 **Destroying delete (non-goal for the generic pool).** A typed destroying
 `operator delete` can combine `~T()` and reclaim with full type context (useful
-for type-local arenas). The shipped Pool path stays `PoolDeleter` + `Pool*`:
-generic over `T`, and independent of per-type `operator new`/`delete`. Arena
-keeps tracked `ArenaDeleter`. Do not replace `make_pool_unique` /
-`make_pool_shared` with destroying delete as the library default; document any
-future typed facade separately.
+for type-local arenas). The shipped unique Pool path stays `PoolDeleter` +
+`Pool*`: generic over `T`, and independent of per-type `operator new`/`delete`.
+`make_pool_shared` uses `allocate_shared`. Arena keeps tracked `ArenaDeleter`.
+Do not replace `make_pool_unique` / `make_pool_shared` with destroying delete
+as the library default; document any future typed facade separately.
 
 **Why a stateful deleter?** Empty / EBO-friendly `unique_ptr` deleters keep
 `sizeof(unique_ptr)` at a raw pointer. `PoolDeleter` stores a `Pool*` so free

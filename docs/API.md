@@ -74,7 +74,7 @@ is the lifetime of **allocations** relative to that domain object.
 
 | Type | Primary use | Death order |
 |------|-------------|-------------|
-| **Pool** | Long-lived allocation **namespace**: independent allocate/free, STL containers, objects whose `~T()` must run | Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **first**, then `~Pool` |
+| **Pool** | Long-lived allocation **namespace**: independent allocate/free, STL containers, objects whose `~T()` must run | Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **first**, then `~Pool`. A `weak_ptr` from `make_pool_shared` keeps the combined Pool block until that weak pointer drops |
 | **Arena** | **Phase / scratch** domain: allocate during a request or job, then bulk reclaim | `dispose` / `reset` / `~Arena` may run while leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results still exist; those deleters no-op and skip `~T()` |
 
 ### Two primary sub-use-cases: stack/scope vs heap
@@ -251,7 +251,7 @@ PoolControlBlock* control() const noexcept;  // diagnostics
 | **Effects** | Constructs an empty pool with a heap `PoolControlBlock` (`heap_owned_ == false`); all alignment-class Slabs installed with `DefaultSlabLock` (or the requested `Lock` via `std::in_place_type<Lock>`); first **Blocks** follow preallocate knobs (default: alignment class ≤16 and ElemSize ≤256). |
 | **Default lock macro** | Define at most one of `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Defining more than one is a compile-time error (`slab_mutex.hpp`). |
 | **`isThreadSafe()` / `lockPolicyName()`** | Report whether this `Pool`’s slabs use a thread-safe lock (`mlvlib::lock_traits<Lock>::is_thread_safe`) and its policy name (`"spinlock"`, `"std::mutex"`, `"null"`, or `"custom"`). |
-| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object. Outstanding `PoolLifetimeToken`s may observe `!alive`; leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse. Dispose while `make_arena_unique<Type>` results remain is **Arena**. |
+| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`; leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse. Dispose while `make_arena_unique<Type>` results remain is **Arena**. |
 | **Thread safety** | Construct/destroy from one thread; do not use the pool concurrently with its destructor. Runtime allocate/free concurrency is supported iff `isThreadSafe()` is `true` (pools built with `mlvlib::NullLock` require single-threaded or externally serialized access). |
 | **Copy / move** | Deleted. |
 
@@ -366,7 +366,8 @@ void handle_request() {
     nums.push_back(42);
 
     use(widget.get(), buf.get(), nums);
-    // widget / buf / nums destroy here → ~T() + return slots
+    // widget / buf / nums destroy here → ~T(); buf's Pool block returns
+    // when the last shared_ptr (and any weak_ptr) drops
 }   // ~pool last → slabs freed; nothing left outstanding
 ```
 
@@ -818,20 +819,23 @@ std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t 
 // also: Pool&, PoolHandle const&
 ```
 
-Builds a `std::shared_ptr` with object storage from the pool and a
-**heap-allocated control block**. Teardown uses `PoolDeleter` (same orderly
-contract as `make_pool_unique`: Pool must outlive the `shared_ptr`). Tradeoff
-vs `allocate_shared`: two allocations (pool object + heap CB).
+Builds a `std::shared_ptr` with `std::allocate_shared` and `PoolAllocator`, so
+the object and the control block share **one Pool allocation**. Last
+`shared_ptr` runs `~T()`. The block returns to the Pool when the last
+`weak_ptr` drops. `std::get_deleter<PoolDeleter<Type>>` is null: this path
+does not install `PoolDeleter`. Pool must outlive the `shared_ptr` and any
+`weak_ptr` that still holds the combined block. `make_arena_shared` stays
+split-block (object in the Arena, heap control block + `ArenaDeleter`).
 
 | Overload | Parameters | Behavior |
 |----------|------------|----------|
-| Single object | domain, ctor `args...` | placement `new` + `shared_ptr(p, PoolDeleter)` |
-| Array | domain, `size` | `size` default-initialized elements; count in `PoolDeleter` |
+| Single object | domain, ctor `args...` | `allocate_shared<T>(PoolAllocator<T>{…}, args...)` |
+| Array | domain, `size` | `size` default-initialized elements; length in the control block |
 | Array + value | domain, `size`, `init_value` | `size` elements copy-initialized from `init_value` |
 
-Bounded array overloads are deleted. Array size lives in `PoolDeleter` (same
-as `make_pool_unique`). Do **not** leave outstanding `make_pool_shared<Type>`
-results across `~Pool`; use Arena when leftover `make_arena_unique<Type>`
+Bounded array overloads are deleted. Do **not** leave outstanding
+`make_pool_shared<Type>` results or `weak_ptr`s from them across `~Pool`;
+use Arena when leftover `make_arena_unique<Type>` / `make_arena_shared<Type>`
 results must outlive dispose.
 
 ```cpp
@@ -849,9 +853,9 @@ std::weak_ptr<Widget> w = s;
 
 Standard-library-style allocator that obtains storage from a pool domain.
 Enables `std::vector` and other allocator-aware facilities. The Pool must
-outlive the allocator and every container that uses it. Prefer
-`make_pool_shared` over `std::allocate_shared` (allocate_shared places the
-control block in the pool).
+outlive the allocator and every container that uses it. `make_pool_shared`
+uses `std::allocate_shared` with this allocator, so the control block lives
+in the Pool with the object.
 
 ```cpp
 template<typename T>
@@ -1011,7 +1015,7 @@ against the submodule root.
 | `Pool::deallocate` | throws | Same |
 | `Pool::try_deallocate` | `false` | Same |
 | `Pool::trim` / `getAllocatedMemory` | — | Same |
-| `PoolDeleter` / `PoolAllocator::deallocate` | `abort` on bad pointer or missing Pool | Pool object must outlive `make_pool_unique<Type>` results and containers; pointer handoff is the caller’s protocol |
+| `PoolDeleter` / `PoolAllocator::deallocate` | `abort` on bad pointer or missing Pool | Pool object must outlive `make_pool_unique<Type>` results, `make_pool_shared<Type>` results (including leftover `weak_ptr`s), and containers; pointer handoff is the caller’s protocol |
 | `PoolMemoryResource::allocate` | `bad_alloc` (null Pool / unsupported align / mapped Pool throws) | Same as Pool |
 | `PoolMemoryResource::deallocate` | `abort` on bad pointer or missing Pool | Same as PoolAllocator |
 | `PoolHandle::create` / handle drop | may `delete` heap pool when idle | Destroy/create from one thread |

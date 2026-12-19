@@ -38,15 +38,20 @@ Prefer unique until you need shared. Opt in deliberately.
 
 ## How this shows up in spallocator
 
-`make_pool_shared` puts the **object** in Pool storage and keeps a **heap
-control block** with `PoolDeleter`. Why that split?
+`make_pool_shared` puts the **object and the control block in one Pool
+allocation** (`allocate_shared` + `PoolAllocator`). Why one block on Pool?
 
-- The control block’s allocator is independent of the size-class ladder.
-- `PoolDeleter` holds a non-owning `Pool*`. The Pool object must outlive the
-  last `shared_ptr`. Object bytes still follow Pool layout rules.
-- `make_arena_shared` uses the same split with `ArenaDeleter` and
-  `ArenaLifetimeToken`. Arena dispose may retire the domain while leftover
-  `shared_ptr`s remain; those deleters no-op. That rescue is Arena, not Pool.
+- Pool is owners-first: the Pool object outlives the last `shared_ptr`.
+- Last `shared_ptr` runs `~T()`. A leftover `weak_ptr` still holds the
+  combined block, so the Pool allocation stays live until that weak pointer
+  drops.
+- `get_deleter<PoolDeleter>` is not present on these results. Unique Pool
+  handles still use `PoolDeleter`.
+
+`make_arena_shared` keeps a **split**: object in Arena storage, heap control
+block with `ArenaDeleter` and `ArenaLifetimeToken`. Arena dispose may retire
+the domain while leftover `shared_ptr`s remain; those deleters no-op. That
+rescue needs the heap control block. It is Arena, not Pool.
 
 Same `shared_ptr` protocol; the library chooses where the ledger and the bytes
 live so Pool orderly teardown and Arena dispose stay honest. Prefer unique
@@ -54,7 +59,7 @@ handles until fan-out ownership is real in that domain too.
 
 ## Takeaways
 
-- Control block ≠ object bytes — know which lives where.
+- Control block ≠ object bytes on Arena shared; Pool shared co-locates them.
 - Shared is a protocol: name who the last owner is supposed to be.
 - Opt in deliberately; unique stays the default.
 
