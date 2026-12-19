@@ -7,7 +7,7 @@ engineers integrating or extending the allocator.
 |-----|------|
 | [API.md](API.md) | Contracts, parameters, snippets |
 | [CONCEPTS.md](CONCEPTS.md) | Learning / conceptual narrative (pool ≠ slab) |
-| [terminology-glossary.md](terminology-glossary.md) | Locked Pool → Slab → Block → Slot vocabulary |
+| [terminology-glossary.md](terminology-glossary.md) | Locked Pool / Arena → Slab → Block → Slot vocabulary |
 | [allocator-comparison-matrix.md](allocator-comparison-matrix.md) | Research note: landscape features / techniques / fit (not a backlog) |
 | This file | How the pieces are built and why |
 | [README](../README.md) | Build, test, demos |
@@ -16,10 +16,12 @@ engineers integrating or extending the allocator.
 **Audience:** production correctness first. Explanations stay precise so the same
 code remains readable for teaching — without soft-pedaling limits.
 
-**Pool ≠ Slab:** the **Pool** is the allocation domain (lifetime, routing,
-isolation). A **Slab** is the size-class engine (fixed-size **Slot** storage in
-zero or more **Blocks**) the Pool routes into. Keep those responsibilities
-distinct while reading below. See [terminology-glossary.md](terminology-glossary.md).
+**Pool / Arena ≠ Slab:** **Pool** and **Arena** are the allocation domains
+(lifetime, routing, isolation). A **Slab** is the size-class engine (fixed-size
+**Slot** storage in zero or more **Blocks**) those domains route into. Pool
+keeps `SlabProxy` for oversized requests; Arena is size-class only. Keep those
+responsibilities distinct while reading below. See
+[terminology-glossary.md](terminology-glossary.md).
 
 ---
 
@@ -50,7 +52,7 @@ distinct while reading below. See [terminology-glossary.md](terminology-glossary
 
 ## How to read
 
-1. **Component map** — who owns what (pool vs slab)  
+1. **Component map** — who owns what (Pool / Arena vs slab)  
 2. **Memory layout** + **Alignment design** — header protocol and alignment classes  
 3. **Request lifecycle** — one numeric alloc/free walkthrough  
 4. **Pool routing** / **Slab strategy** / **bitsets** / **address lookup** — internals  
@@ -58,22 +60,24 @@ distinct while reading below. See [terminology-glossary.md](terminology-glossary
 6. **Performance**, **debugging**, **future work** when optimizing or hardening  
 
 Skip to [API.md](API.md) for call signatures; use [CONCEPTS.md](CONCEPTS.md) when
-you need the “why pools / why slabs” story without code structure.
+you need the “why Pool / Arena / slabs” story without code structure.
 
 ---
 
 ## Component map
 
 ```
-                    ┌─────────────────────────────────────────┐
-                    │  Pool — lifetime / routing domain       │
-                    │  (header protocol, lock-free routing)   │
-                    └───────────────────┬─────────────────────┘
-                 ┌──────────────────────┼──────────────────────┐
-                 ▼                      ▼                      ▼
-           Slab<16,Lock>          Slab<32|64|128,Lock>     SlabProxy
-           (slabs16)              (slabs32/64/128)         (>class max → ::new[])
-                 │                      │
+          ┌──────────────────────────────┐     ┌──────────────────────────────┐
+          │  Pool — orderly domain       │     │  Arena — dispose / reset     │
+          │  (header protocol, routing)  │     │  (size-class only; no Proxy) │
+          └──────────────┬───────────────┘     └──────────────┬───────────────┘
+                         │  DomainEngine                      │
+                         └────────────────┬───────────────────┘
+                 ┌────────────────────────┼────────────────────────┐
+                 ▼                        ▼                        ▼
+           Slab<16,Lock>            Slab<32|64|128,Lock>     SlabProxy (Pool only)
+           (slabs16)                (slabs32/64/128)         (>class max → ::new[])
+                 │                        │
                  ├── primary_shard_ (Shard 0 inline, cache-line-aligned when thread-safe)
                  └── shard_dir_     (lazily allocated Shards 1..K-1 on MT contention; omitted for NullLock)
                        └── Shard:
@@ -84,22 +88,26 @@ you need the “why pools / why slabs” story without code structure.
                              ├── trimmed_blocks_  (O(1) refill list for trimmed shells)
                              └── address_index_   (lazy-sorted flat unhinted lookup)
 
-  Smart pointers / PoolAllocator / PoolMemoryResource ──► clients via PoolLifetimeToken / PoolHandle
-  LifetimeObserver                                    (stand-alone in mlvlib; not part of Pool)
+  Pool helpers ──► PoolLifetimeToken / PoolHandle / Pool*
+  Arena helpers ──► ArenaLifetimeToken / ArenaDeleter (alive + epoch)
+  LifetimeObserver (stand-alone in mlvlib; not part of Pool or Arena)
 ```
 
 | Layer | Responsibility |
 |-------|----------------|
-| **`Pool`** | Allocation *domain*: construct/destroy as a unit, isolate tenants, lock-free LUT routing by footprint + alignment, write/validate the allocation header (compact-8 or 16B+ routing hints), `trim` / accounting |
+| **`Pool`** | Orderly allocation *domain*: construct/destroy as a unit, isolate tenants, lock-free LUT routing by footprint + alignment, write/validate the allocation header (compact-8 or 16B+ routing hints), `trim` / accounting |
+| **`Arena`** | Phase allocation *domain*: same `DomainEngine` without `SlabProxy`; `dispose` / `reset`+epoch; tracked `ArenaDeleter`s may outlive the Arena object |
+| **`DomainEngine`** | Shared `impl/` under both façades (ladders, class selection, header protocol). Pool enables Proxy; Arena disables it |
 | **`Slab`** | Size-class *engine* (`Slab<Alignment, Lock>`): **runtime** `elem_size` so each ladder shares one concrete type / vtable. Partitions **Blocks** across `K` cache-line-aligned **Shards** (`K = 1` for `NullLock`). |
 | **`Block`** | Single backing chunk (`spallocator/impl/block.hpp`): RAII aligned buffer (`nullptr` when trimmed), 16-bit `generation_`, `live_count_`, and freemap sized for worst-case slots at `Alignment` |
-| **`SlabProxy`** | Same `ISlab` interface; system `new[]` / `delete[]` for oversized requests (no Block/Slot freemap or retention; tracks `live_allocs_` under a dedicated `live_lock_`) |
-| **Smart pointers** | Clients via `PoolLifetimeToken` / `PoolHandle` (typed RAII) |
-| **`LifetimeObserver`** | Independent of pool/slab (`mlvlib`) |
+| **`SlabProxy`** | Same `ISlab` interface; system `new[]` / `delete[]` for oversized Pool requests (no Block/Slot freemap or retention; tracks `live_allocs_` under a dedicated `live_lock_`). Not installed on Arena |
+| **Smart pointers** | Pool: `PoolDeleter` / `allocate_shared`. Arena: `ArenaDeleter` + `ArenaLifetimeToken` (typed RAII) |
+| **`LifetimeObserver`** | Independent of Pool / Arena / slab (`mlvlib`) |
 
-Destroying a `Pool` destroys its backends (each Slab’s Shards free all live
-backing buffers via `~Block`). Speeding up 64-byte churn is primarily a
-slab/block concern; naming “memory for this domain” is a pool concern.
+Destroying a `Pool` or disposing an `Arena` drops that domain’s backends (each
+Slab’s Shards free live backing buffers via `~Block`). Speeding up 64-byte churn
+is primarily a slab/block concern; naming “memory for this domain” is a Pool or
+Arena concern.
 Background: [CONCEPTS.md](CONCEPTS.md#what-is-a-pool-and-why-use-one).
 
 `ISlab` is the narrow virtual interface (`allocateItem` / `deallocateItem` /
@@ -1002,9 +1010,10 @@ full heap profiler.
 
 ## Smart pointers (design)
 
-Factories and deleters are **clients of the pool domain** via
-`PoolLifetimeToken` (and convenience overloads on `Pool&` / `PoolHandle`). They do
-not change slab internals; they enforce RAII and exception safety on top.
+Pool factories and deleters are **clients of the Pool domain** via a non-owning
+`Pool*` (factories may snapshot `Pool&` / `PoolHandle` / `PoolLifetimeToken`).
+Arena factories use `ArenaDeleter` + `ArenaLifetimeToken`. They do not change
+slab internals; they enforce RAII and exception safety on top.
 
 ### Roles
 
@@ -1016,6 +1025,10 @@ not change slab internals; they enforce RAII and exception safety on top.
 | `make_pool_shared` | `allocate_shared` + `PoolAllocator`; object and CB share one Pool block |
 | `PoolAllocator` | Snapshots `Pool*`; no POCCA/POCMA/POCS; equal iff **same Pool***; allocate throws `bad_alloc` if Pool is null; deallocate aborts if Pool is null or free fails |
 | `PoolMemoryResource` | Additive `pool_pmr.hpp`; same `Pool*` / outlive model; virtual `memory_resource` for `std::pmr` composition |
+| `ArenaLifetimeToken` | Alive bit + epoch on `ArenaControlBlock`; `ArenaDeleter` no-ops when dead or stale |
+| `ArenaDeleter` | Live token → `~T` and free; after `dispose` / `reset` / `~Arena` → skip `~T` and free |
+| `make_arena_unique` / `make_arena_shared` | Placement `new` into the Arena; shared stays split-block (heap CB + `ArenaDeleter`) |
+| `ArenaAllocator` / `ArenaMemoryResource` | Token-backed STL / PMR adapters; deallocate no-ops when disposed or epoch-stale |
 
 ### `PoolAllocator` design decisions
 
@@ -1733,8 +1746,8 @@ use-after-free into metadata; interior frees should throw before flipping bits.
 
 ## Known limits & readiness
 
-Solid for concurrent service use of the pool, slabs, smart-pointer helpers, and
-`PoolAllocator`, with the following explicit limits:
+Solid for concurrent service use of Pool, Arena, slabs, smart-pointer helpers,
+`PoolAllocator`, and `ArenaAllocator`, with the following explicit limits:
 
 | Topic | Status |
 |-------|--------|
@@ -1807,11 +1820,13 @@ Also tracked on the
 
 | Artifact | Proves |
 |----------|--------|
-| `test/tester.cpp` | Slab growth/trim/`DynBitset` scaling, pool routing/alignment/header validation, multi-thread pool use, smart-pointer exception safety, PoolHandle/BlockToken lifetime, SpinLock contention, LifetimeObserver (including concurrent `isAlive`) |
-| `test/mt_torture_helpers.hpp` + `*Torture*` / TrimStorm gtests | Block / Slab (size-class only) / Pool MT stress under release/addrsan/threadsan; suite MT workers via `configuredTestThreads()` (`--threads=N` or `SPALLOCATOR_TEST_THREADS`, default `hardware_concurrency() * 8 / 10`); `SPALLOCATOR_TORTURE_ROUNDS` / `SPALLOCATOR_TORTURE_STAGGER_US` for local soak; TrimStorm stays the focused concurrent-trim canary |
+| `test/tester.cpp` | Slab growth/trim/`DynBitset` scaling, Pool / Arena routing/alignment/header validation, multi-thread domain use, smart-pointer exception safety, PoolHandle / Arena token lifetime, SpinLock contention, LifetimeObserver (including concurrent `isAlive`), Pool death-order and Arena dispose-with-owners |
+| `test/mt_torture_helpers.hpp` + `*Torture*` / TrimStorm gtests | Block / Slab (size-class only) / Pool / Arena MT stress under release/addrsan/threadsan; suite MT workers via `configuredTestThreads()` (`--threads=N` or `SPALLOCATOR_TEST_THREADS`, default `hardware_concurrency() * 8 / 10`); `SPALLOCATOR_TORTURE_ROUNDS` / `SPALLOCATOR_TORTURE_STAGGER_US` for local soak; TrimStorm stays the focused concurrent-trim canary |
 | `PoolApiBoundaryTest.*` | Black-box public Pool / `selectClassIndex` / `PoolAllocator` contracts (alignment, reject paths, cross-pool free, trim vs live, large path, MT churn) — no header/freemap inspection |
+| `ArenaTest.*` | Dispose / reset leftover unique and shared handles, retain-capacity, lock-policy parity, oversize reject |
 | `demos/demo_spalloc_shared_ptr.cpp` | Pool as domain + `make_pool_shared` + `PoolAllocator` with STL containers |
 | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, in-demo tracing decorator |
+| `demos/demo_orderly_vs_arena.cpp` | Orderly Pool vs Arena dispose/reset (production peer sketch) |
 | mlvlib `demos/demo_lifetime_observer.cpp` | Single-strand vs mutex-guarded cross-thread observer patterns |
 
 Prefer `make test` under `addrsan` for day-to-day; add `threadsan` when touching

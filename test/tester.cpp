@@ -2227,6 +2227,21 @@ TEST(PoolDeathTest, AllocatorDeallocateFromDeadTokenAborts)
 }
 
 
+TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
+{
+    EXPECT_DEATH(
+        {
+            unique_pool_ptr<int> ptr;
+            {
+                Pool pool;
+                ptr = make_pool_unique<int>(pool, 7);
+            } // ~Pool while the unique handle remains
+            ptr.reset();
+        },
+        "Pool misuse");
+}
+
+
 TEST(PoolAllocatorTest, DeallocateIsNoexcept)
 {
     Pool pool;

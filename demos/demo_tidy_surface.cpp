@@ -2,7 +2,7 @@
  * Feature-surface demo for clang-tidy + coverage.
  *
  * No gtest — keeps clang-tidy from parsing the Google Test tree. Exercises the
- * public spa API (and a thin direct Slab/Block path) so instantiated templates
+ * public spallocator API (and a thin direct Slab/Block path) so instantiated templates
  * under spallocator/ are visible to tidy and to gcov when this binary is run.
  */
 
@@ -391,7 +391,7 @@ namespace
 
 int main()
 {
-    println("demo_tidy_surface: spa feature surface (no gtest)");
+    println("demo_tidy_surface: spallocator feature surface (no gtest)");
 
     Pool pool;
     exercise_pool_sizes_and_alignments(pool);

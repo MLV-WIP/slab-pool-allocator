@@ -6,8 +6,8 @@
 
 **Stance:** Compare well-regarded allocators on **features, techniques, and use-case fit**. Experience building spallocator supplies *questions the landscape answers* (contention, free-path cost, locality, trim, alignment). This is not a product backlog or “shipped vs buried” ledger.
 
-Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy)), [IMPLEMENTATION.md](IMPLEMENTATION.md), [terminology-glossary.md](terminology-glossary.md), [API.md](API.md).  
-Post-destroy smart-pointer survey (source folded below): project store note `arena-post-destroy-smart-ptr-survey.md` (MWL-31).
+Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy) and [Finalization vs reclamation](CONCEPTS.md#finalization-vs-reclamation)), [IMPLEMENTATION.md](IMPLEMENTATION.md), [terminology-glossary.md](terminology-glossary.md), [API.md](API.md), and [L04b](learning/L04b-post-destroy-arena-owners.md).  
+Post-destroy smart-pointer findings are folded into §2.3 below.
 
 ---
 
@@ -94,7 +94,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | **Layout locality (visit-order pack)** | Y | Y | Y | Y | Y | Y | Y | **weak** for heterogeneous nodes |
 | **General `malloc` replacement** | N | N | N | N | N | N | N | **N** |
 
-> **BumpArena** (monotonic cursor peer) remains **deferred** — do not read the spa **Arena** column as bump/region. Arena here is slab-backed dispose.
+> **BumpArena** (monotonic cursor peer) remains **deferred** — do not read the spallocator **Arena** column as bump/region. Arena here is slab-backed dispose.
 
 ### 2.3 Smart pointers outlive domain dispose
 
@@ -102,7 +102,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 
 **Post-destroy typed owners:** Almost no mainstream arena/region/pool exposes
 `unique_ptr`/`shared_ptr` that may outlive dispose with a **live-checked** no-op
-deleter. spa does on **`Arena`** (`ArenaLifetimeToken` + `ArenaDeleter`; skip `~T`
+deleter. spallocator does on **`Arena`** (`ArenaLifetimeToken` + `ArenaDeleter`; skip `~T`
 and free when `!alive` or epoch-stale). Do **not** confuse with jemalloc /
 mimalloc “arena/heap destroy,” which **invalidate** outstanding pointers, or
 with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
@@ -119,8 +119,8 @@ with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
 | jemalloc / mimalloc / rpmalloc heap destroy | **N** | Bulk discard; pointers invalid afterward |
 | protobuf `Arena::UniquePtr` | **P** cousin | Construction-time arena flag; arena owns messages — not a live CB token |
 
-Survey detail (project store): `arena-post-destroy-smart-ptr-survey.md` (MWL-31).  
-API: [Lifetime models](API.md#lifetime-models). Glossary: [Arena](terminology-glossary.md).
+API: [Lifetime models](API.md#lifetime-models). Glossary: [Arena](terminology-glossary.md).  
+Lesson: [L04b — Almost no arena lets the handle outlive dispose](learning/L04b-post-destroy-arena-owners.md).
 
 ---
 

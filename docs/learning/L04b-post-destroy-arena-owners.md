@@ -1,5 +1,7 @@
 # Almost no arena lets the handle outlive dispose
 
+![Post-destroy Arena owners — handle may remain; object use is invalid](assets/L04b-post-destroy-arena-owners.svg)
+
 [L04a](L04a-arena-tracked-deleters.md) already covers how Arena does this:
 leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may
 still exist after `dispose` / `reset` / `~Arena`, and `ArenaDeleter` then
@@ -85,9 +87,7 @@ check `isAlive()` before touching the object. That helper lives in mlvlib,
 not in Pool or Arena. Its liveness bit flips in `~LifetimeObserver`, so it
 needs a destructor that actually runs. Arena dispose skips `~T()`, so
 `LifetimeObserver` is not a substitute for orderly teardown of Arena
-payloads. Lesson:
-[L13 — Observe lifetime without owning](../../../linkedin-lessons/slab-pool-allocator/lessons/L13-observe-without-owning.md).
-The slab-pool-allocator teaching section is
+payloads. Teaching section:
 [CONCEPTS.md — Observing lifetime without owning](../CONCEPTS.md#observing-lifetime-without-owning).
 
 ## Takeaways
@@ -121,7 +121,6 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 - [allocator-comparison-matrix.md — Smart pointers outlive domain dispose](../allocator-comparison-matrix.md#smart-pointers-outlive-domain-dispose)
 - [CONCEPTS.md — Finalization vs reclamation](../CONCEPTS.md#finalization-vs-reclamation)
 - [API.md — Lifetime models](../API.md#lifetime-models)
-- [L13 — Observe lifetime without owning](../../../linkedin-lessons/slab-pool-allocator/lessons/L13-observe-without-owning.md)
 - [CONCEPTS.md — Observing lifetime without owning](../CONCEPTS.md#observing-lifetime-without-owning)
 - Previous: [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md)
 - Next: [L05 — What must already be gone?](L05-exception-safety.md)

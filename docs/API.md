@@ -36,6 +36,7 @@ convenience and defines allocator-only size caps.
   - [`stats` / `PoolStats`](#stats--poolstats)
   - [`selectClassIndex`](#selectclassindex)
   - [Lifetime models](#lifetime-models)
+- [Arena](#arena)
 - [Slab & SlabProxy](#slab--slabproxy)
   - [`ISlab`](#islab)
   - [`Slab`](#slab)
@@ -45,6 +46,8 @@ convenience and defines allocator-only size caps.
   - [`unique_pool_ptr` / `PoolDeleter`](#unique_pool_ptr--pooldeleter)
   - [`make_pool_unique`](#make_pool_unique)
   - [`make_pool_shared`](#make_pool_shared)
+  - [`unique_arena_ptr` / `ArenaDeleter`](#unique_arena_ptr--arenadeleter)
+  - [`make_arena_unique` / `make_arena_shared`](#make_arena_unique--make_arena_shared)
 - [PoolAllocator](#poolallocator)
 - [PoolMemoryResource](#poolmemoryresource)
 - [ArenaAllocator](#arenaallocator)
@@ -80,7 +83,8 @@ is the lifetime of **allocations** relative to that domain object.
 ### Two primary sub-use-cases: stack/scope vs heap
 
 These rows are about where the **Pool or Arena object** lives, not where
-`make_pool_unique<Type>` or `make_arena_unique<Type>` store their `Type`
+`make_pool_unique<Type>` / `make_pool_shared<Type>` or
+`make_arena_unique<Type>` / `make_arena_shared<Type>` store their `Type`
 (those objects live in the domain’s slabs).
 
 | | **Stack / scope** | **Heap** |
@@ -99,6 +103,8 @@ Details and sketches: [Lifetime models](#lifetime-models). Concepts:
 |--------|------------------|
 | `spallocator/pool.hpp` | `Pool`, ladders (includes `pool_lifetime.hpp`) |
 | `spallocator/pool_lifetime.hpp` | `PoolHandle`, `PoolLifetimeToken`, `PoolControlBlock` |
+| `spallocator/arena.hpp` | `Arena`, `dispose` / `reset` (includes `arena_lifetime.hpp`) |
+| `spallocator/arena_lifetime.hpp` | `ArenaLifetimeToken`, `ArenaControlBlock` |
 | `spallocator/impl/islab.hpp` | `ISlab` |
 | `spallocator/impl/slab_mutex.hpp` | Compile-time default slab lock policy (`SPALLOCATOR_LOCK_*` → `DefaultSlabLock`) |
 | `spallocator/impl/slab.hpp` | `Slab` (runtime `elem_size`) |
@@ -165,12 +171,11 @@ directly, include the mlvlib headers (see [mlvlib API](../mlvlib/docs/API.md)).
 
 **Header:** `spallocator/pool.hpp`
 
-`Pool` is the main entry point for service code: a **named allocation domain**
-with a clear lifetime. Construct a pool for a component, shard, or phase of
-work; allocate from it; destroy the pool to dispose of that domain’s slab
-backends as a unit. Multiple pools isolate resources and can reduce contention
-by partitioning traffic — that is the pool’s job, independent of how each size
-class stores bytes.
+`Pool` is the long-lived **named allocation domain**: construct a Pool for a
+component or shard, allocate from it, destroy allocations first, then `~Pool`.
+Multiple Pools isolate resources and can reduce contention by partitioning
+traffic — that is the domain’s job, independent of how each size class stores
+bytes. Phase dispose while leftover handles remain is **`Arena`**.
 
 Operationally it is a thread-safe facade: you request a byte count (and optional
 alignment); the pool chooses a backend (`Slab` size class or `SlabProxy`),
@@ -185,7 +190,8 @@ writes a small hidden header, and returns a pointer to the user payload.
   pointer.
 - The pool is non-copyable and non-movable (it owns slab registries and locks).
 - Prefer **orderly** teardown on a **Pool**: destroy allocations
-  (`make_pool_unique<Type>`, containers) first, then the Pool object (normal
+  (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers, and any
+  `weak_ptr` from `make_pool_shared`) first, then the Pool object (normal
   `~T()` + return slots). For phase dispose while `make_arena_unique<Type>` /
   `make_arena_shared<Type>` results still exist, use **`Arena`** (`dispose` / `~Arena` + `ArenaDeleter` no-op).
   See [Lifetime models](#lifetime-models).
@@ -331,23 +337,26 @@ Runnable sketch: [`demos/demo_token_vs_handle.cpp`](../demos/demo_token_vs_handl
 
 The same two use cases, two domain-object storage choices, and two scopes as
 [Pool vs Arena use cases](#pool-vs-arena-use-cases). Leaving
-`make_pool_unique<Type>` results or `PoolAllocator` containers alive across
+`make_pool_unique<Type>` / `make_pool_shared<Type>` results, leftover
+`weak_ptr`s from `make_pool_shared`, or `PoolAllocator` containers alive across
 `~Pool` is misuse. `PoolHandle::create()` is the heap Pool-object path that
 retires when idle.
 
 | Model | Type | Domain-object storage | Teardown order | When to use |
 |-------|------|-----------------------|----------------|-------------|
-| **Orderly, scoped** | `Pool` | Stack / scope / member (`Pool pool;`) | Destroy `make_pool_unique<Type>` results and containers **first**, then destroy the Pool object | Services, STL containers, non-trivial `~T()`; long-lived namespaces |
+| **Orderly, scoped** | `Pool` | Stack / scope / member (`Pool pool;`) | Destroy `make_pool_unique<Type>` / `make_pool_shared<Type>` results, leftover `weak_ptr`s, and containers **first**, then destroy the Pool object | Services, STL containers, non-trivial `~T()`; long-lived namespaces |
 | **Orderly, heap** | `Pool` | `PoolHandle::create()` or `std::unique_ptr<Pool>` | Same allocation-first rule; heap-owned Pool auto-`delete`s when handles and live allocs are both zero | Shared Pool object with no stack/scope home |
 | **Dispose, scoped** | `Arena` | Stack / scope / member (`Arena arena;`) | `dispose` / `~Arena` / `reset` first; leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` **no-op** | Request/job scratch in one scope |
 | **Dispose, heap** | `Arena` | `std::unique_ptr<Arena>` / heap member / `new Arena` | Same dispose contract; caller still destroys the Arena object | Arena object held outside one stack frame |
 
 Vocabulary: [terminology-glossary.md](terminology-glossary.md). Design depth:
 [IMPLEMENTATION.md — Pool lifetime](IMPLEMENTATION.md#pool-lifetime-controlblock--poolhandle).
-Destroying a Pool object while `make_pool_unique<Type>` results remain is misuse
-(`PoolDeleter` always `~T` and free). Dispose while `make_arena_unique<Type>` /
-`make_arena_shared<Type>` results remain uses **`Arena`**. Destroying those
-leftover Arena handles is rescued; using the objects after dispose is not.
+Destroying a Pool object while `make_pool_unique<Type>` / `make_pool_shared<Type>`
+results (or leftover `weak_ptr`s from `make_pool_shared`) remain is misuse
+(`PoolDeleter` always `~T` and free; `make_pool_shared` uses `allocate_shared`).
+Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results
+remain uses **`Arena`**. Destroying those leftover Arena handles is rescued;
+using the objects after dispose is not.
 
 #### Orderly Pool (long-lived namespaces)
 
@@ -610,6 +619,29 @@ class a footprint would hit. (`selectSlab` was removed.)
 
 ---
 
+## Arena
+
+**Header:** `spallocator/arena.hpp`
+
+`Arena` is the first-class **phase / scratch** peer to Pool. Same slab engine
+(`DomainEngine`) **without `SlabProxy`**: size-class ladder only; oversized
+`allocate` throws. Construct `Arena arena;` (or `std::in_place_type<Lock>`),
+allocate during the phase, then `dispose` / `reset` / `~Arena`.
+
+| Member | Contract |
+|--------|----------|
+| **`dispose` / `~Arena`** | Marks the control block dead and drops slabs. Outstanding `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist; their `ArenaDeleter`s no-op (`!alive` → skip `~T` and free). Using the objects after dispose is invalid. Dispose is one-shot. |
+| **`reset`** | Bumps **epoch** and retain-capacity reclaim. Prior tokens become stale and no-op; the Arena stays alive for new allocations. |
+| **`allocate` / `deallocate`** | Same header protocol as Pool while the Arena is live. After dispose, `allocate` throws; `deallocate` is not the leftover-handle path (handles use `ArenaDeleter`). |
+| **`lifetime_token()`** | `ArenaLifetimeToken` (alive + epoch). Factories snapshot that token into `ArenaDeleter`. |
+| **Lock policy** | Same compile-time `DefaultSlabLock` / `std::in_place_type<Lock>` choices as Pool. |
+
+`make_arena_shared` stays **split-block**: object in Arena storage, heap
+`shared_ptr` control block + `ArenaDeleter`. See [Lifetime models](#lifetime-models)
+and [Smart pointers](#smart-pointers).
+
+---
+
 ## Slab & SlabProxy
 
 **Headers:** `spallocator/impl/islab.hpp`, `spallocator/impl/slab.hpp`,
@@ -619,14 +651,14 @@ A **Slab** is a size-class engine: **Blocks** carved into equal **Slots**, with
 bitmaps (and related maps) tracking free vs in-use. Slot size is a **runtime**
 constructor argument (`elem_size`); `Alignment` (16 / 32 / 64 / 128) remains a
 template parameter so each Pool ladder shares one concrete type / vtable.
-That is a storage strategy, not a lifetime domain — the **Pool** owns which
-Slabs exist and when they go away. `SlabProxy` implements the same backend
-interface for oversized requests via system `new[]` / `delete[]` (no Block/Slot
-recycling).
+That is a storage strategy, not a lifetime domain — the **Pool** or **Arena**
+owns which Slabs exist and when they go away. `SlabProxy` implements the same
+backend interface for oversized Pool requests via system `new[]` / `delete[]`
+(no Block/Slot recycling). Arena does not install Proxy.
 
-Application code usually stays on `Pool` and the smart-pointer helpers. Use
-`Slab` directly only when embedding a single size class or extending the
-allocator. Conceptual background:
+Application code usually stays on `Pool` / `Arena` and the smart-pointer
+helpers. Use `Slab` directly only when embedding a single size class or
+extending the allocator. Conceptual background:
 [CONCEPTS.md — Slab](CONCEPTS.md#what-is-a-slab-and-why-use-one);
 [terminology-glossary.md](terminology-glossary.md).
 
@@ -721,7 +753,7 @@ metadata. Not part of the stable application-facing API; listed so readers of
 
 **Header:** `spallocator/spallocator.hpp`
 
-RAII wrappers so callers rarely manage raw `std::byte*` from `Pool`.
+RAII wrappers so callers rarely manage raw `std::byte*` from `Pool` or `Arena`.
 
 ### `unique_pool_ptr` / `PoolDeleter`
 
@@ -845,6 +877,25 @@ auto arr = spallocator::make_pool_shared<int[]>(pool, 100);
 auto filled = spallocator::make_pool_shared<int[]>(pool, 100, 42);
 std::weak_ptr<Widget> w = s;
 ```
+
+### `unique_arena_ptr` / `ArenaDeleter`
+
+```cpp
+template<typename T>
+using unique_arena_ptr = std::unique_ptr<T, ArenaDeleter<T>>;
+```
+
+`ArenaDeleter` holds an `ArenaLifetimeToken` (alive + epoch). While the token
+matches, the deleter runs `~T()` and frees. After `dispose` / `~Arena` or a
+`reset` that stales the epoch, the deleter skips `~T()` and free. Leftover
+handles may be destroyed after dispose; using `*p` after dispose is invalid.
+
+### `make_arena_unique` / `make_arena_shared`
+
+Same factory shapes as the Pool helpers, taking `Arena&` or
+`ArenaLifetimeToken`. `make_arena_shared` is **split-block**: object in Arena
+storage, heap `shared_ptr` control block + `ArenaDeleter`. Oversized
+footprints throw (`Arena` has no `SlabProxy`).
 
 ---
 
@@ -1021,6 +1072,10 @@ against the submodule root.
 | `PoolMemoryResource::deallocate` | `abort` on bad pointer or missing Pool | Same as PoolAllocator |
 | `PoolHandle::create` / handle drop | may `delete` heap pool when idle | Destroy/create from one thread |
 | `make_pool_unique` construction | throw; slot returned | Pool-safe |
+| `Arena::allocate` | throws (disposed / oversize / caps) | Concurrent allocate/free supported when `arena.isThreadSafe()` is `true` |
+| `Arena::dispose` / `reset` / `~Arena` | leftover handles no-op | Destroy/dispose from one thread relative to Arena mutation |
+| `ArenaDeleter` | no-op if `!alive` or epoch-stale; otherwise `~T` + free | Arena may die while leftover handles remain |
+| `ArenaAllocator::deallocate` / `ArenaMemoryResource::deallocate` | no-op if disposed / epoch-stale | Same as Arena |
 | `LifetimeObserver::isAlive` | — | Race-free liveness bit |
 | Object members after `isAlive` | — | Complete on one strand; cross-thread needs shared sync with destroy |
 | `SpinLock::lock` / `unlock` | — | Mutual exclusion + TSan annotations when built with TSan |
