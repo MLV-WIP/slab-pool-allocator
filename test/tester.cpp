@@ -1487,9 +1487,9 @@ TEST(ArenaTest, ConstructorReleasesControlBlockIfEngineThrows)
     detail::clear_arena_test_failure();
 
     Arena arena;
-    auto* p = arena.allocate(16);
-    ASSERT_NE(p, nullptr);
-    arena.deallocate(p);
+    auto* item = arena.allocate(16);
+    ASSERT_NE(item, nullptr);
+    arena.deallocate(item);
 }
 
 
@@ -1497,7 +1497,7 @@ TEST(ArenaTest, ResetLiveHwmIgnoresAbandonedAllocations)
 {
     ASSERT_TRUE(kPoolCountersEnabled);
     Arena arena;
-    auto* first = arena.allocate(16);
+    const auto* first = arena.allocate(16);
     ASSERT_NE(first, nullptr);
     EXPECT_EQ(arena.stats().live_hwm, 1u);
     EXPECT_EQ(arena.stats().alloc_ok, 1u);
