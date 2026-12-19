@@ -160,7 +160,7 @@ namespace spallocator
         static_assert(alignof(T) <= kMaxAlignment,
             "make_arena_unique: alignof(T) exceeds max alignment (128)");
         Arena* arena = detail::require_live_arena(token);
-        void* mem = arena->allocate(sizeof(T), alignof(T));
+        void* mem = arena->allocate(sizeof(T), clampTypedAlignment(alignof(T)));
         try
         {
             T* obj = new (mem) T(std::forward<Args>(args)...);
@@ -190,8 +190,9 @@ namespace spallocator
 
         Arena* arena = detail::require_live_arena(token);
         std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
+        std::size_t alignment = clampTypedAlignment(
+            alignof(ElementType) > alignof(std::size_t) ?
+            alignof(ElementType) : alignof(std::size_t));
 
         std::byte* mem = arena->allocate(array_size, alignment);
         auto* array_ptr = reinterpret_cast<ElementType*>(mem);
@@ -235,17 +236,22 @@ namespace spallocator
         static_assert(alignof(T) <= kMaxAlignment,
             "make_arena_shared: alignof(T) exceeds max alignment (128)");
         Arena* arena = detail::require_live_arena(token);
-        void* mem = arena->allocate(sizeof(T), alignof(T));
+        void* mem = arena->allocate(sizeof(T), clampTypedAlignment(alignof(T)));
+        T* obj = nullptr;
         try
         {
-            T* obj = new (mem) T(std::forward<Args>(args)...);
-            return std::shared_ptr<T>(obj, ArenaDeleter<T>{std::move(token)});
+            obj = new (mem) T(std::forward<Args>(args)...);
         }
         catch (...)
         {
             arena->deallocate(reinterpret_cast<std::byte*>(mem));
             throw;
         }
+
+        // shared_ptr control-block allocation is outside the ctor catch: if it
+        // throws, the shared_ptr constructor runs ArenaDeleter, which already
+        // frees the slot. Catching that throw here would free the slot twice.
+        return std::shared_ptr<T>(obj, ArenaDeleter<T>{std::move(token)});
     }
 
     template<typename T, typename... Args>
@@ -266,8 +272,9 @@ namespace spallocator
 
         Arena* arena = detail::require_live_arena(token);
         std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
+        std::size_t alignment = clampTypedAlignment(
+            alignof(ElementType) > alignof(std::size_t) ?
+            alignof(ElementType) : alignof(std::size_t));
 
         std::byte* mem = arena->allocate(array_size, alignment);
         auto* array_ptr = reinterpret_cast<ElementType*>(mem);
@@ -312,8 +319,9 @@ namespace spallocator
 
         Arena* arena = detail::require_live_arena(token);
         std::size_t array_size = detail::arena_array_bytes(size, sizeof(ElementType));
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
+        std::size_t alignment = clampTypedAlignment(
+            alignof(ElementType) > alignof(std::size_t) ?
+            alignof(ElementType) : alignof(std::size_t));
 
         std::byte* mem = arena->allocate(array_size, alignment);
         auto* array_ptr = reinterpret_cast<ElementType*>(mem);
@@ -406,8 +414,22 @@ namespace spallocator
             }
 
             std::size_t bytes = n * sizeof(T);
-            std::byte* mem = arena->allocate(bytes, alignof(T));
-            return reinterpret_cast<T*>(mem);
+            try
+            {
+                std::byte* mem = arena->allocate(
+                    bytes, clampTypedAlignment(alignof(T)));
+                return reinterpret_cast<T*>(mem);
+            }
+            catch (std::bad_alloc const&)
+            {
+                throw;
+            }
+            catch (...)
+            {
+                // Arena uses invalid_argument / out_of_range (incl. ladder max);
+                // allocator-aware containers expect bad_alloc.
+                throw std::bad_alloc();
+            }
         }
 
         void deallocate(T* p, std::size_t n) noexcept

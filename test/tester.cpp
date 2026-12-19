@@ -1369,6 +1369,164 @@ TEST(ArenaTest, ArrayFactoriesRejectOverflowingCounts)
 }
 
 
+namespace
+{
+    std::atomic<int> g_heap_new_count{0};
+    std::atomic<int> g_fail_heap_new_on{-1}; // -1 disables; N fails the Nth new
+}
+
+void* operator new(std::size_t size)
+{
+    const int n = g_heap_new_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int fail_on = g_fail_heap_new_on.load(std::memory_order_relaxed);
+    if (fail_on > 0 && n == fail_on)
+    {
+        throw std::bad_alloc();
+    }
+    if (void* p = std::malloc(size == 0 ? 1 : size))
+    {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* p) noexcept
+{
+    std::free(p);
+}
+
+void operator delete(void* p, std::size_t) noexcept
+{
+    std::free(p);
+}
+
+
+TEST(ArenaTest, MakeArenaSharedCtorThrowReturnsSlot)
+{
+    struct ThrowOnConstruct
+    {
+        ThrowOnConstruct() { throw std::runtime_error("ThrowOnConstruct"); }
+    };
+
+    Arena arena;
+    EXPECT_THROW((void)make_arena_shared<ThrowOnConstruct>(arena),
+                 std::runtime_error);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    auto* p = arena.allocate(sizeof(int), alignof(int));
+    ASSERT_NE(p, nullptr);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, MakeArenaSharedControlBlockThrowFreesOnce)
+{
+    Arena arena;
+    // Warm a size-class Block so the later factory does not grow storage
+    // through operator new before the shared_ptr control block.
+    auto* warm = arena.allocate(sizeof(int), alignof(int));
+    ASSERT_NE(warm, nullptr);
+    arena.deallocate(warm);
+
+    g_heap_new_count.store(0, std::memory_order_relaxed);
+    g_fail_heap_new_on.store(1, std::memory_order_relaxed);
+    EXPECT_THROW((void)make_arena_shared<int>(arena, 7), std::bad_alloc);
+    g_fail_heap_new_on.store(-1, std::memory_order_relaxed);
+
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    auto again = make_arena_shared<int>(arena, 9);
+    ASSERT_NE(again.get(), nullptr);
+    EXPECT_EQ(*again, 9);
+    again.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ConstructorReleasesControlBlockIfEngineThrows)
+{
+    g_heap_new_count.store(0, std::memory_order_relaxed);
+    g_fail_heap_new_on.store(2, std::memory_order_relaxed); // 1 = control block
+    EXPECT_THROW((void)Arena{}, std::bad_alloc);
+    g_fail_heap_new_on.store(-1, std::memory_order_relaxed);
+
+    Arena arena;
+    auto* p = arena.allocate(16);
+    ASSERT_NE(p, nullptr);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, ResetLiveHwmIgnoresAbandonedAllocations)
+{
+    ASSERT_TRUE(kPoolCountersEnabled);
+    Arena arena;
+    auto* first = arena.allocate(16);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(arena.stats().live_hwm, 1u);
+    EXPECT_EQ(arena.stats().alloc_ok, 1u);
+    EXPECT_EQ(arena.stats().free_ok, 0u);
+
+    arena.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    ArenaStats after_reset = arena.stats();
+    EXPECT_EQ(after_reset.alloc_ok, 1u);
+    EXPECT_EQ(after_reset.free_ok, 0u);
+    EXPECT_EQ(after_reset.live_hwm, 1u);
+
+    auto* second = arena.allocate(16);
+    ASSERT_NE(second, nullptr);
+    ArenaStats after_second = arena.stats();
+    EXPECT_EQ(after_second.live_allocations, 1u);
+    EXPECT_EQ(after_second.alloc_ok, 2u);
+    EXPECT_EQ(after_second.free_ok, 0u);
+    EXPECT_EQ(after_second.live_hwm, 1u);
+    arena.deallocate(second);
+}
+
+
+TEST(ArenaTest, WrongDomainOversizedPoolFreeRestoresHeader)
+{
+    Pool pool;
+    Arena arena;
+    const std::size_t over = maxSizeClassUserBytes() + 1;
+    std::byte* p = pool.allocate(over);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+
+    EXPECT_FALSE(arena.try_deallocate(p));
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+    EXPECT_NO_THROW(pool.deallocate(p));
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ArenaAllocatorOversizeThrowsBadAlloc)
+{
+    Arena arena;
+    ArenaAllocator<int> alloc(arena);
+    const std::size_t over_elems =
+        maxSizeClassUserBytes(alignof(int)) / sizeof(int) + 1;
+    EXPECT_THROW((void)alloc.allocate(over_elems), std::bad_alloc);
+}
+
+
+TEST(ArenaTest, TypedAlignBelowMinIsClamped)
+{
+    Arena arena;
+    auto c = make_arena_unique<char>(arena, 'x');
+    ASSERT_NE(c.get(), nullptr);
+    EXPECT_EQ(*c, 'x');
+    c.reset();
+
+    ArenaAllocator<char> alloc(arena);
+    char* p = alloc.allocate(4);
+    ASSERT_NE(p, nullptr);
+    alloc.deallocate(p, 4);
+
+    EXPECT_THROW((void)arena.allocate(8, 1), std::invalid_argument);
+    EXPECT_THROW((void)arena.allocate(8, 2), std::invalid_argument);
+}
+
+
 TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
 {
     Arena arena;
@@ -2564,6 +2722,40 @@ struct alignas(8) ThrowOnNthConstruct
         --live;
     }
 };
+
+
+TEST(PoolTest, UniqueArrayRejectsOverflowingCounts)
+{
+    Pool pool;
+    const std::size_t too_many =
+        std::numeric_limits<std::size_t>::max() / sizeof(int) + 1;
+    EXPECT_THROW((void)make_pool_unique<int[]>(pool, too_many),
+                 std::bad_array_new_length);
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, TypedAlignBelowMinIsClamped)
+{
+    Pool pool;
+    auto c = make_pool_unique<char>(pool, 'y');
+    ASSERT_NE(c.get(), nullptr);
+    EXPECT_EQ(*c, 'y');
+    c.reset();
+
+    auto shared_bytes = make_pool_shared<char[]>(pool, 4);
+    ASSERT_NE(shared_bytes.get(), nullptr);
+    shared_bytes[0] = 'a';
+    shared_bytes.reset();
+
+    PoolAllocator<char> alloc(pool);
+    char* p = alloc.allocate(4);
+    ASSERT_NE(p, nullptr);
+    alloc.deallocate(p, 4);
+
+    EXPECT_THROW((void)pool.allocate(8, 1), std::invalid_argument);
+    EXPECT_THROW((void)pool.allocate(8, 2), std::invalid_argument);
+}
 
 
 TEST(PoolTest, uniquePoolPtrArrayStrongExceptionSafety)

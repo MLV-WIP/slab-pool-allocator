@@ -310,13 +310,13 @@ Alignment is both a **user contract** (`allocate`’s second argument /
 | Rule | Detail |
 |------|--------|
 | Default | `alignment = kDefaultAlignment` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically **16**) |
-| Allowed | Power of two in `[4, 128]`; else `invalid_argument` in **all** builds (including release) |
+| Allowed | Raw `allocate`: power of two in `[4, 128]`; else `invalid_argument` in **all** builds (including release). Typed factories / `PoolAllocator` / `ArenaAllocator` raise `alignof(T)` of 1 or 2 to `kMinAlignment`. |
 | Header width | `header_size = max(8, alignment)` |
 | Native alignment class | `nativeAlignmentClass`: 4/8/16 → **16**; 32 → 32; 64 → 64; 128 → 128 |
 | Storage | `Slab<Alignment, Lock>` per alignment ladder (runtime elem_size per rung) |
 | High-align ladders | 32/64/128 engines installed eagerly; Blocks may map on first use (128 stays cold — no first-block prealloc) |
 | Over alignment-class max | `SlabProxy` with `align_val_t{max(cache_line, request)}` (`mlvlib::hardware_destructive_interference_size`) |
-| Factories | `static_assert(alignof(T) ≤ kMaxAlignment)` (`128`) |
+| Factories | `static_assert(alignof(T) ≤ kMaxAlignment)` (`128`); align 1/2 raised to 4 |
 
 Non-power-of-two values in range (for example 12) are rejected even in release:
 header/alignment-class math assumes power-of-two alignment.
@@ -1072,6 +1072,8 @@ Pool is owners-first, so `make_pool_shared` uses `std::allocate_shared` with
 `std::shared_ptr(p, ArenaDeleter{token})` with a heap control block. That
 heap CB is what lets leftover Arena `shared_ptr`s survive `dispose` /
 `reset` / `~Arena`. Do not switch Arena shared to `allocate_shared`.
+Construct the `shared_ptr` after the placement-new try/catch: if control-block
+allocation throws, `ArenaDeleter` already frees the slot.
 
 Unbounded array `make_pool_shared<T[]>` stores length in the `shared_ptr`
 control block. Bounded array overloads are deleted (use `std::array`).

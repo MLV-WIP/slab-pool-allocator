@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <new>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -187,6 +188,15 @@ namespace spallocator
         {
             return require_live_pool(handle.get());
         }
+
+        inline std::size_t pool_array_bytes(std::size_t count, std::size_t elem_size)
+        {
+            if (count > std::numeric_limits<std::size_t>::max() / elem_size)
+            {
+                throw std::bad_array_new_length();
+            }
+            return count * elem_size;
+        }
     }
 
     // Single object: placement new; on ctor throw, return the slot (strong guarantee).
@@ -198,7 +208,7 @@ namespace spallocator
         static_assert(alignof(T) <= kMaxAlignment,
             "make_pool_unique: alignof(T) exceeds Pool max alignment (128)");
         pool = detail::require_live_pool(pool);
-        void* mem = pool->allocate(sizeof(T), alignof(T));
+        void* mem = pool->allocate(sizeof(T), clampTypedAlignment(alignof(T)));
         try
         {
             T* obj = new (mem) T(std::forward<Args>(args)...);
@@ -246,9 +256,11 @@ namespace spallocator
             "make_pool_unique: alignof(element) exceeds Pool max alignment (128)");
 
         pool = detail::require_live_pool(pool);
-        std::size_t array_size = sizeof(ElementType) * size;
-        std::size_t alignment = alignof(ElementType) > alignof(std::size_t) ?
-                                alignof(ElementType) : alignof(std::size_t);
+        std::size_t array_size =
+            detail::pool_array_bytes(size, sizeof(ElementType));
+        std::size_t alignment = clampTypedAlignment(
+            alignof(ElementType) > alignof(std::size_t) ?
+            alignof(ElementType) : alignof(std::size_t));
 
         std::byte* mem = pool->allocate(array_size, alignment);
         auto* array_ptr = reinterpret_cast<ElementType*>(mem);
@@ -378,7 +390,8 @@ namespace spallocator
             }
 
             std::size_t bytes = n * sizeof(T);
-            std::byte* mem = pool_->allocate(bytes, alignof(T));
+            std::byte* mem = pool_->allocate(
+                bytes, clampTypedAlignment(alignof(T)));
             return reinterpret_cast<T*>(mem);
         }
 

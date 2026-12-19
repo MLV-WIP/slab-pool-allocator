@@ -217,6 +217,14 @@ namespace spallocator
                ((kValidShiftMask >> (alignment >> 2)) & 1u) != 0;
     }
 
+    // Typed factories and STL/PMR adapters may see alignof(T) of 1 or 2
+    // (char, short, empty types). Raise those to the Pool/Arena floor.
+    // Raw allocate still requires a power of two in [kMinAlignment, kMaxAlignment].
+    constexpr std::size_t clampTypedAlignment(std::size_t alignment) noexcept
+    {
+        return alignment < kMinAlignment ? kMinAlignment : alignment;
+    }
+
     static_assert([]() constexpr {
         for (std::size_t a = 0; a <= 256; ++a)
         {
@@ -483,6 +491,7 @@ namespace impl
         std::atomic<std::uint64_t> alloc_fail_{0};
         std::atomic<std::uint64_t> free_ok_{0};
         std::atomic<std::uint64_t> free_fail_{0};
+        std::atomic<std::uint64_t> reset_abandoned_{0};
 #endif
         std::atomic<std::uint64_t> live_hwm_{0};
         std::atomic<std::uint64_t> retained_hwm_{0};
@@ -513,6 +522,9 @@ namespace impl
     template<bool EnableSlabProxy>
     inline void DomainEngine<EnableSlabProxy>::reset_retain_capacity()
     {
+#if SPALLOCATOR_POOL_COUNTERS
+        const std::uint64_t live_before = live_allocation_count();
+#endif
         auto reset_ladder = [](auto& ladder) {
             for (auto& slab : ladder)
             {
@@ -533,6 +545,11 @@ namespace impl
         // Sticky non_empty_slabs_ bits stay latched (ever-used). Live counts are
         // zeroed inside each slab so live_allocation_count() reads 0.
         // Peak HWMs intentionally survive across Arena::reset phases.
+        // Abandoned live allocations still sit in alloc_ok_ - free_ok_; record
+        // them so later live_hwm peaks count only the new phase.
+#if SPALLOCATOR_POOL_COUNTERS
+        reset_abandoned_.fetch_add(live_before, std::memory_order_relaxed);
+#endif
     }
 
     template<bool EnableSlabProxy>
@@ -702,8 +719,14 @@ namespace impl
         {
             slab = resolve_slab(hdr.alloc_size, alignment_class);
         }
+        const detail::SavedAllocHeader saved_header =
+            detail::SavedAllocHeader::from(hdr);
         if (slab == nullptr) [[unlikely]]
         {
+            // Header was invalidated on decode. Restore it so a rejected
+            // wrong-domain free (Arena has no SlabProxy) leaves the Pool slot
+            // usable, matching the deallocateItem failure path.
+            detail::restoreAllocHeaderOnFailure(item, saved_header);
             note_free_fail();
             throw std::invalid_argument(
                 "invalid pointer: SlabProxy class with Proxy disabled");
@@ -717,8 +740,6 @@ namespace impl
         // Record free_ok BEFORE slab->deallocateItem(): once it unlocks, a
         // heap-owned Pool façade may retire. Return pinned so Pool can call
         // release_handle_ref without DomainEngine depending on PoolControlBlock.
-        const detail::SavedAllocHeader saved_header =
-            detail::SavedAllocHeader::from(hdr);
         note_free_ok();
         bool pinned_for_retire = false;
         try
@@ -959,9 +980,11 @@ namespace impl
 #if SPALLOCATOR_POOL_COUNTERS
         const std::uint64_t a = alloc_ok_.fetch_add(1, std::memory_order_relaxed) + 1;
         const std::uint64_t f = free_ok_.load(std::memory_order_relaxed);
-        if (a > f)
+        const std::uint64_t abandoned =
+            reset_abandoned_.load(std::memory_order_relaxed);
+        if (a > f + abandoned)
         {
-            observe_live_hwm(a - f);
+            observe_live_hwm(a - f - abandoned);
         }
 #endif
     }

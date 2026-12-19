@@ -78,11 +78,6 @@ namespace spallocator
         PoolHandle handle();
         PoolLifetimeToken lifetime_token();
         [[nodiscard]] PoolControlBlock* control() const noexcept { return control_; }
-        [[nodiscard]] impl::PoolDomainEngine& engine() noexcept { return engine_; }
-        [[nodiscard]] impl::PoolDomainEngine const& engine() const noexcept
-        {
-            return engine_;
-        }
 
     private:
         void deallocate_live(std::byte* item);

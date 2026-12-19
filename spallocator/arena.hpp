@@ -93,6 +93,11 @@ namespace spallocator
     private:
         void require_live_engine() const;
 
+        // Engine construction can throw after the control block exists.
+        // ~Arena does not run on a throwing constructor, so release the block
+        // here before propagating.
+        void release_control_after_failed_construct() noexcept;
+
         ArenaControlBlock* control_{nullptr};
         std::unique_ptr<impl::ArenaDomainEngine> engine_;
     };
@@ -110,8 +115,25 @@ namespace spallocator
     template<mlvlib::BasicLockable Lock>
     inline Arena::Arena(std::in_place_type_t<Lock> tag)
         : control_(ArenaControlBlock::create(this))
-        , engine_(std::make_unique<impl::ArenaDomainEngine>(tag))
     {
+        try
+        {
+            engine_ = std::make_unique<impl::ArenaDomainEngine>(tag);
+        }
+        catch (...)
+        {
+            release_control_after_failed_construct();
+            throw;
+        }
+    }
+
+    inline void Arena::release_control_after_failed_construct() noexcept
+    {
+        if (control_)
+        {
+            control_->release_block_ref();
+            control_ = nullptr;
+        }
     }
 
     inline Arena::~Arena()

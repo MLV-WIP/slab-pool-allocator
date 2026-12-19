@@ -581,7 +581,7 @@ PoolStats stats();
 |--|--|
 | **Returns** | Best-effort snapshot of counters and high-water marks (HWMs). Not a single transactional freeze under concurrency. |
 | **`live_*` vs `retained_*`** | Live = outstanding client allocations. Retained = bytes in size-class **Blocks** still mapped (may stay high after free until `trim`). |
-| **`live_hwm`** | Best-effort peak live count: cheap relaxed max on each successful allocate, and refreshed in `stats()`. |
+| **`live_hwm`** | Best-effort peak live count: cheap relaxed max on each successful allocate, and refreshed in `stats()`. After `Arena::reset`, allocations abandoned by that reset are not treated as still live for later peaks. Cumulative `alloc_ok` / `free_ok` are unchanged by reset. |
 | **`retained_hwm`** | Advanced when `stats()` or `trim()` observes a higher retained total (not on every allocate). |
 | **`alloc_ok` / `free_ok` / `*_fail`** | Hot-path tallies; **off by default** (`SPALLOCATOR_POOL_COUNTERS=0`) so allocate/free avoid extra atomic RMWs. Enable with `-DSPALLOCATOR_POOL_COUNTERS=1` or `./configure --enable-pool-counters`. When disabled, these fields read as 0. `kPoolCountersEnabled` reports the build setting. |
 | **Thread safety** | Safe; enabled counters use relaxed atomics. |
@@ -810,7 +810,7 @@ unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t 
 | | |
 |--|--|
 | **Returns** | `unique_pool_ptr<T>` owning the constructed object. |
-| **Alignment** | Uses `alignof(T)`; `static_assert` that it is `≤ kMaxAlignment` (`128`). |
+| **Alignment** | Uses `alignof(T)`, raised to `kMinAlignment` (`4`) when the type asks for 1 or 2. `static_assert` that it is `≤ kMaxAlignment` (`128`). Raw `Pool::allocate` / `Arena::allocate` still require a power of two in `[4, 128]`. |
 | **Exceptions** | If construction throws, the raw block is returned to the pool, then the exception propagates (**strong guarantee**). Allocation failures throw as from `Pool::allocate`. |
 
 **Unbounded array `T = U[]`**
@@ -823,7 +823,7 @@ unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t 
 | | |
 |--|--|
 | **Returns** | `unique_pool_ptr<U[]>` with deleter holding `size`. |
-| **Exceptions** | If the *k*-th element constructor throws, elements `[0, k)` are destroyed in reverse order, the block is freed, then the exception propagates. |
+| **Exceptions** | `std::bad_array_new_length` if `sizeof(U) * size` would overflow. If the *k*-th element constructor throws, elements `[0, k)` are destroyed in reverse order, the block is freed, then the exception propagates. |
 
 ```cpp
 auto u = spallocator::make_pool_unique<Widget>(pool, arg1, arg2);
@@ -863,7 +863,7 @@ split-block (object in the Arena, heap control block + `ArenaDeleter`).
 | Overload | Parameters | Behavior |
 |----------|------------|----------|
 | Single object | domain, ctor `args...` | `allocate_shared<T>(PoolAllocator<T>{…}, args...)` |
-| Array | domain, `size` | `size` default-initialized elements; length in the control block |
+| Array | domain, `size` | `size` default-initialized elements; length in the control block. `alignof(U)` of 1 or 2 is raised to `kMinAlignment`. |
 | Array + value | domain, `size`, `init_value` | `size` elements copy-initialized from `init_value` |
 
 Bounded array overloads are deleted. Do **not** leave outstanding
@@ -895,7 +895,8 @@ handles may be destroyed after dispose; using `*p` after dispose is invalid.
 Same factory shapes as the Pool helpers, taking `Arena&` or
 `ArenaLifetimeToken`. `make_arena_shared` is **split-block**: object in Arena
 storage, heap `shared_ptr` control block + `ArenaDeleter`. Oversized
-footprints throw (`Arena` has no `SlabProxy`).
+footprints throw (`Arena` has no `SlabProxy`). Typed Arena factories raise
+`alignof(T)` of 1 or 2 to `kMinAlignment`.
 
 ---
 
@@ -932,7 +933,7 @@ public:
 |--------------------|-------------|
 | Constructor | Takes `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (snapshots `Pool*`). |
 | Rebind ctor | Shares the same `Pool*` when containers rebind to node types. |
-| `allocate(n)` | Space for `n` × `T` at `alignof(T)`. Throws `bad_array_new_length` on overflow; **`bad_alloc`** if the Pool pointer is null; otherwise same as `Pool::allocate`. |
+| `allocate(n)` | Space for `n` × `T` at `alignof(T)`, raised to `kMinAlignment` (`4`) when `alignof(T)` is 1 or 2. Throws `bad_array_new_length` on overflow; **`bad_alloc`** if the Pool pointer is null; otherwise same as `Pool::allocate`. |
 | `deallocate(p, n)` | Returns storage for `p`. `n` ignored. `noexcept`; bad pointers or a missing Pool **abort**. |
 | Equality | True iff both allocators share the same `Pool*`. |
 
@@ -1000,10 +1001,11 @@ Bench token: `--backend=pool_pmr` on `make bench`.
 
 Pulled by `spallocator/arena.hpp` / `spallocator.hpp` (via `arena_helpers.hpp`).
 Same STL allocator shape as `PoolAllocator`, but holds an `ArenaLifetimeToken`
-(alive + epoch). `allocate` throws `bad_alloc` if disposed/epoch-stale;
-`deallocate` no-ops when `!alive`. Prefer destroying containers before
-`dispose` / `reset` when element destructors matter. Equality: same control
-block **and** epoch.
+(alive + epoch). `allocate` throws `bad_alloc` if disposed/epoch-stale, and
+maps Arena ladder-max / oversize failures to `bad_alloc`. `alignof(T)` of 1
+or 2 is raised to `kMinAlignment`. `deallocate` no-ops when `!alive`. Prefer
+destroying containers before `dispose` / `reset` when element destructors
+matter. Equality: same control block **and** epoch.
 
 ```cpp
 spallocator::Arena arena;
