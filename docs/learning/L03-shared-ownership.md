@@ -53,7 +53,10 @@ block with `ArenaDeleter` and `ArenaLifetimeToken`. After callers quiesce
 allocate, free, factories, and live-handle destruction, Arena dispose may
 retire the domain while leftover `shared_ptr`s remain; those deleters no-op.
 Concurrent leftover drop during phase end is undefined. That rescue needs
-the heap control block. It is Arena, not Pool.
+the heap control block. It is Arena, not Pool. If the payload derives from
+`std::enable_shared_from_this`, destroy it while the Arena is still live.
+Skip-`~T` leaves the internal `weak_ptr` alive, so a leftover handle of
+that type can leak the heap control block.
 
 Same `shared_ptr` protocol; the library chooses where the ledger and the bytes
 live so Pool orderly teardown and Arena dispose stay honest. Prefer unique

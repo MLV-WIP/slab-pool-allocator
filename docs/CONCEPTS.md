@@ -158,8 +158,10 @@ pointers.
   `dispose` / `reset` / `~Arena`. Leftover `make_arena_unique<Type>` /
   `make_arena_shared<Type>` results may still exist after that quiescent
   phase end; their deleters no-op and skip `~T()`. Concurrent leftover
-  handle drop during phase end is undefined. Prefer orderly teardown on
-  Arena while it is still alive when destructors must run.
+  handle drop during phase end is undefined. `make_arena_shared` payloads
+  derived from `std::enable_shared_from_this` must be destroyed while the
+  Arena is still live. Prefer orderly teardown on Arena while it is still
+  alive when destructors must run.
 
 ### Two primary sub-use-cases: stack/scope vs heap
 
@@ -168,7 +170,7 @@ After you pick Pool or Arena, pick **where the Pool or Arena object lives**.
 | | **Stack / scope** | **Heap** |
 |--|-------------------|----------|
 | **Pool** | `Pool pool;` in a function, handler, or member. Scope exit (or the enclosing object’s destructor) runs `~Pool` after `make_pool_unique<Type>` / `make_pool_shared<Type>` results and other Pool allocations are gone. | `PoolHandle::create()` when the Pool object must outlive any one stack frame. The heap Pool retires when the last handle drops **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
-| **Arena** | `Arena arena;` in a function or phase scope. Quiesce allocate, free, factories, and live-handle destruction, then `~Arena`, `dispose`, or `reset`. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; destroying those handles is rescued, using the objects is not. Concurrent leftover drop during phase end is undefined. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object lives outside one stack frame. The caller still quiesces, then disposes or destroys the Arena object. |
+| **Arena** | `Arena arena;` in a function or phase scope. Quiesce allocate, free, factories, and live-handle destruction, then `~Arena`, `dispose`, or `reset`. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; destroying those handles is rescued, using the objects is not. Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object lives outside one stack frame. The caller still quiesces, then disposes or destroys the Arena object. |
 
 Stack/scope is the default whenever a C++ scope already matches the **domain
 object** lifetime. Heap is for sharing the Pool or Arena object across calls,
@@ -766,7 +768,7 @@ stack arrays and `delete[]`, so dependents tear down safely.
 | Type | Contract |
 |------|----------|
 | **Pool** (long-lived) | **Orderly:** destroy smart pointers / containers first, then the Pool. A `make_pool_shared` `weak_ptr` still holds the combined block until it drops. |
-| **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** quiesce allocate, free, factories, and live-handle destruction, then bulk reclaim. Outstanding `ArenaDeleter`s **no-op** after that phase end (`!alive` or stale epoch → skip `~T` and free). Concurrent leftover drop during phase end is undefined. |
+| **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** quiesce allocate, free, factories, and live-handle destruction, then bulk reclaim. Outstanding `ArenaDeleter`s **no-op** after that phase end (`!alive` or stale epoch → skip `~T` and free). Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block. |
 
 Details: [API.md — Lifetime models](API.md#lifetime-models),
 [terminology-glossary.md](terminology-glossary.md). `PoolDeleter` always runs
@@ -807,7 +809,10 @@ only on Arena — the product place where dispose while `make_arena_unique<Type>
 quiesce allocate, free, factories, and live-handle destruction before phase
 end. Destroying leftover handles after that quiescent phase end is rescued;
 concurrent leftover drop during phase end is undefined. Using the objects
-after dispose is not. See also
+after dispose is not. `make_arena_shared` payloads derived from
+`std::enable_shared_from_this` must be destroyed while the Arena is still
+live: skip-`~T` leaves the internal `weak_ptr` alive, so leftover handles of
+those types can leak the heap control block. See also
 [allocator-comparison-matrix.md — post-destroy smart pointers](allocator-comparison-matrix.md#smart-pointers-outlive-domain-dispose)
 and [L04b](learning/L04b-post-destroy-arena-owners.md).
 
@@ -876,6 +881,11 @@ Compare patterns:
 | Model | Shared ownership | Intrusive weak-from-`this` | Intrusive weak **liveness** |
 | Upgrade to own | `weak_ptr::lock()` | Via existing `shared_ptr` world | Not a strong pin — by design |
 | Typical fit | Share ownership for real | Already using `shared_ptr` | Check liveness without full sharing |
+
+On Arena, `make_arena_shared` of a type derived from
+`std::enable_shared_from_this` stores that intrusive `weak_ptr` in Arena
+storage. Destroy those payloads while the Arena is still live, before
+`dispose`, `reset`, or `~Arena`.
 
 ### Same-thread / single-strand vs cross-thread
 
@@ -1001,7 +1011,7 @@ Start with [Pool vs Arena use cases](#pool-vs-arena-use-cases): pick **Pool** or
 | General-purpose alloc/free; no special lifetime story | `new` / `delete`, `std::allocator`, containers as usual | Highly tuned; zero maintenance in *your* code |
 | STL containers with a shared runtime resource; stack buffers; easy composition | `std::pmr` (`monotonic_buffer_resource`, `synchronized_pool_resource` / `unsynchronized_pool_resource`, custom `memory_resource`) | Value-based allocators; virtual dispatch is usually cheap vs allocation itself |
 | Long-lived namespace(s); concurrent churn; size-class recycle; RAII / STL; **`make_pool_unique<Type>` / `make_pool_shared<Type>` results die before the Pool object** | **`spallocator::Pool`** — stack/scope `Pool pool;`, or heap `PoolHandle::create()` / `unique_ptr<Pool>` | Size-class slabs + large fallback + `make_pool_*` / `PoolAllocator` |
-| Phase / scratch; allocate then **dispose** after quiescing allocate, free, factories, and live-handle destruction (`make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that phase end; handle destruction is rescued); concurrent leftover drop during phase end is undefined; freemap free OK while alive; **size-class only** | **`spallocator::Arena`** — stack/scope `Arena arena;`, or heap `unique_ptr<Arena>` | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
+| Phase / scratch; allocate then **dispose** after quiescing allocate, free, factories, and live-handle destruction (`make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that phase end; handle destruction is rescued); concurrent leftover drop during phase end is undefined; `enable_shared_from_this` payloads must die while the Arena is live; freemap free OK while alive; **size-class only** | **`spallocator::Arena`** — stack/scope `Arena arena;`, or heap `unique_ptr<Arena>` | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
 | Bounded phase; allocate forward; almost no individual free; visit-order pack | **BumpArena** (**deferred**) | Monotonic cursor — not this slab-backed Arena. Prefer Arena (above) when size-class recycle + dispose rescue matter |
 
 If profiling cannot show a win over the standard library (or over `std::pmr`

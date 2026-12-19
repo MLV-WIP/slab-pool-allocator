@@ -1027,7 +1027,7 @@ slab internals; they enforce RAII and exception safety on top.
 | `PoolMemoryResource` | Additive `pool_pmr.hpp`; same `Pool*` / outlive model; virtual `memory_resource` for `std::pmr` composition |
 | `ArenaLifetimeToken` | Alive bit + epoch on `ArenaControlBlock`; `ArenaDeleter` no-ops when dead or stale |
 | `ArenaDeleter` | Live token → `~T` and free; after quiescent `dispose` / `reset` / `~Arena` → skip `~T` and free. Concurrent leftover drop during phase end is undefined |
-| `make_arena_unique` / `make_arena_shared` | Placement `new` into the Arena; shared stays split-block (heap CB + `ArenaDeleter`) |
+| `make_arena_unique` / `make_arena_shared` | Placement `new` into the Arena; shared stays split-block (heap CB + `ArenaDeleter`). `enable_shared_from_this` payloads must be destroyed while the Arena is live |
 | `ArenaAllocator` / `ArenaMemoryResource` | Token-backed STL / PMR adapters; deallocate no-ops when disposed or epoch-stale |
 
 ### `PoolAllocator` design decisions
@@ -1076,6 +1076,13 @@ heap CB is what lets leftover Arena `shared_ptr`s survive `dispose` /
 `reset` / `~Arena`. Do not switch Arena shared to `allocate_shared`.
 Construct the `shared_ptr` after the placement-new try/catch: if control-block
 allocation throws, `ArenaDeleter` already frees the slot.
+If `T` derives from `std::enable_shared_from_this`, the `shared_ptr`
+constructor stores a `weak_ptr` in the Arena object. That weak reference
+keeps the heap control block alive until `~T()` destroys it. After phase
+end, skip-`~T` leaves the internal `weak_ptr` alive, so leftover handles of
+those types can leak the heap control block and the Arena token. Destroy
+those payloads while the Arena is still live, before `dispose`, `reset`, or
+`~Arena`.
 
 Unbounded array `make_pool_shared<T[]>` stores length in the `shared_ptr`
 control block. Bounded array overloads are deleted (use `std::array`).
@@ -1092,7 +1099,7 @@ undefined behavior.
 |------|----------------|---------------|
 | **Orderly Pool (primary)** | Smart pointers / containers first, then Pool | Normal: `~T()` then return slot. `make_pool_shared` `weak_ptr` keeps the combined block until the last weak drops |
 | **Pool first while owners remain** | **Misuse / undefined behavior** | Unique: `PoolDeleter` still `~T` + free against a dangling `Pool*`. Release may still abort; a sanitizer may terminate first. Shared: pool-resident CB — UAF |
-| **Arena + `unique_arena_ptr` / `make_arena_shared`** | Quiesce allocate, free, factories, and live-handle destruction; then `dispose` / `~Arena` while leftover owners may still exist | After that quiescent phase end, `ArenaDeleter` sees `!alive` / stale epoch → skip `~T` and free. Concurrent leftover drop during phase end is undefined |
+| **Arena + `unique_arena_ptr` / `make_arena_shared`** | Quiesce allocate, free, factories, and live-handle destruction; then `dispose` / `~Arena` while leftover owners may still exist. `enable_shared_from_this` payloads must already be destroyed | After that quiescent phase end, `ArenaDeleter` sees `!alive` / stale epoch → skip `~T` and free. Concurrent leftover drop during phase end is undefined. Leftover `enable_shared_from_this` handles can leak the heap control block |
 | **`PoolAllocator` / `make_pool_shared`** | Pool must outlive containers / shared+weak | Standard `~T` / pool-resident CB; Pool-first is UAF |
 
 Arena bulk reclaim is the right tool for byte buffers / **trivially
@@ -1361,7 +1368,7 @@ Exact sequences live in `pool.hpp` / `pool_lifetime.hpp` / `impl/block.hpp` /
 | Client | Thread notes |
 |--------|----------------|
 | Concurrent `Pool::allocate` / free | Supported on one pool when `pool.isThreadSafe()` is `true` (`SpinLock` / `std::mutex`); single-thread / externally serialized for `NullLock` |
-| Concurrent `Arena::allocate` / free | Same during the phase when `arena.isThreadSafe()` is `true`. Callers must quiesce allocate, free, factories, and live-handle destruction before `dispose`, `reset`, or `~Arena` |
+| Concurrent `Arena::allocate` / free | Same during the phase when `arena.isThreadSafe()` is `true`. Callers must quiesce allocate, free, factories, and live-handle destruction before `dispose`, `reset`, or `~Arena`. Destroy `make_arena_shared` payloads derived from `std::enable_shared_from_this` while the Arena is live |
 | `unique_pool_ptr` | Unique ownership — cross-thread handoff needs external sync on the pointer |
 | `shared_ptr` from `make_pool_shared` | Standard atomic control-block refcounts |
 | Multiple `Pool` instances | Separate domains; no shared locks between pools |

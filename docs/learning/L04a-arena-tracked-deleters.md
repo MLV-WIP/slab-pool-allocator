@@ -10,7 +10,9 @@ Pool’s rule is the opposite: allocation handles die first, then the Pool
 `~Arena` may run while leftover `make_arena_unique<Type>` /
 `make_arena_shared<Type>` results still exist. Callers must first quiesce
 allocate, free, factories, and live-handle destruction. Concurrent leftover
-handle drop during phase end is undefined.
+handle drop during phase end is undefined. `make_arena_shared` payloads
+derived from `std::enable_shared_from_this` must be destroyed while the
+Arena is still live.
 
 ## Two scopes
 
@@ -36,6 +38,10 @@ last rite: `~T()`, then freemap free. After `dispose` / `~Arena`, the token
 sees `!alive`. After `reset`, the epoch is stale. Either way the deleter
 returns before **both** `~T()` and per-object reclaim. Storage was already
 dropped in bulk (dispose) or retained for the next phase (reset).
+`make_arena_shared` payloads derived from `std::enable_shared_from_this`
+must be destroyed while the Arena is still live. Skip-`~T` leaves the
+internal `weak_ptr` alive, so leftover handles of those types can leak the
+heap control block.
 
 ```text
 dispose / reset / ~Arena → slabs dropped or phase ended
@@ -75,6 +81,8 @@ uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort.
 - Prefer orderly teardown on Arena while it is alive when destructors matter.
 - Quiesce allocate, free, factories, and live-handle destruction before
   phase end. Drop leftover handles only after that quiescent phase end.
+- Destroy `make_arena_shared` payloads derived from
+  `std::enable_shared_from_this` while the Arena is still live.
 
 ## Classic references
 

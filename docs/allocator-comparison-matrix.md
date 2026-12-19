@@ -103,7 +103,9 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 **Post-destroy typed owners:** Almost no mainstream arena/region/pool exposes
 `unique_ptr`/`shared_ptr` that may outlive dispose with a **live-checked** no-op
 deleter. spallocator does on **`Arena`** (`ArenaLifetimeToken` + `ArenaDeleter`; skip `~T`
-and free when `!alive` or epoch-stale). Do **not** confuse with jemalloc /
+and free when `!alive` or epoch-stale). `make_arena_shared` payloads derived
+from `std::enable_shared_from_this` must still be destroyed while the Arena
+is live. Do **not** confuse with jemalloc /
 mimalloc “arena/heap destroy,” which **invalidate** outstanding pointers, or
 with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
 `allocate_unique` still runs `~T` after free-is-no-op).

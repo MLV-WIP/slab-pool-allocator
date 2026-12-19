@@ -30,10 +30,14 @@ on a custom domain.
 4a. **Arena dispose** — tracked deleters belong to **Arena**. Quiesce
    allocate, free, factories, and live-handle destruction, then the Arena
    object may die while leftover handles remain; those deleters no-op.
+   `make_arena_shared` payloads derived from
+   `std::enable_shared_from_this` must be destroyed while the Arena is
+   still live.
    Domain object scope is the Arena; allocation scope is what lives in it.
 4b. **Uncommon contract** — leftover Arena handles may be destroyed after
-   a quiescent dispose. Concurrent leftover drop during phase end is
-   undefined. Using the object is still invalid. Pool does not offer this.
+   a quiescent dispose, except `enable_shared_from_this` payloads.
+   Concurrent leftover drop during phase end is undefined. Using the object
+   is still invalid. Pool does not offer this.
 5. **Throw-safe factories** — the strong guarantee encoded once, not reinvented
    at every call site.
 

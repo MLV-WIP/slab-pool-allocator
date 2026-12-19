@@ -76,7 +76,9 @@ allocation handles. On **Arena**, callers quiesce allocate, free, factories,
 and live-handle destruction; then dispose may run first and leftover handles
 no-op — see [L04](L04-custom-deleters.md) and
 [L04a](L04a-arena-tracked-deleters.md). Concurrent leftover drop during
-phase end is undefined. Custom domains do not get a free pass:
+phase end is undefined. `make_arena_shared` payloads derived from
+`std::enable_shared_from_this` must be destroyed while the Arena is still
+live. Custom domains do not get a free pass:
 same RAII discipline as the global heap.
 
 ## Takeaways

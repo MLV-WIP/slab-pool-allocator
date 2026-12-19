@@ -5,8 +5,10 @@
 [L04a](L04a-arena-tracked-deleters.md) already covers how Arena does this:
 leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may
 still exist after `dispose` / `reset` / `~Arena`, and `ArenaDeleter` then
-skips `~T()` and free. This note is about a different claim: **that contract
-is uncommon**, and “outlive” has a narrow meaning.
+skips `~T()` and free. `make_arena_shared` payloads derived from
+`std::enable_shared_from_this` must be destroyed while the Arena is still
+live. This note is about a different claim: **that contract is uncommon**,
+and “outlive” has a narrow meaning.
 
 ## Two claims that sound alike
 
@@ -14,7 +16,7 @@ Keep these apart:
 
 | Claim | What it means | True on Arena after dispose? |
 |-------|----------------|------------------------------|
-| **Handle destruction** | The smart pointer may still exist after a quiescent phase end, then drop later. Its deleter must not touch reclaimed storage. | Yes, after callers quiesce allocate, free, factories, and live-handle destruction. Concurrent leftover drop during phase end is undefined. |
+| **Handle destruction** | The smart pointer may still exist after a quiescent phase end, then drop later. Its deleter must not touch reclaimed storage. | Yes, after callers quiesce allocate, free, factories, and live-handle destruction, except `enable_shared_from_this` payloads, which must die while the Arena is live. Concurrent leftover drop during phase end is undefined. |
 | **Object use** | You may still read or write `*p`, call methods, or rely on `~T()`. | No. After dispose the object storage is gone. Using the object is still invalid. |
 
 “The handle may outlive dispose” means the first row. It does not mean the
@@ -49,7 +51,10 @@ when the pointer was built. Mechanics live in
 `make_arena_shared` keeps its `shared_ptr` control block on the ordinary
 heap. The ledger that lets leftover shared owners drop after slab reclaim
 therefore outlives the Arena’s slabs. Putting that control block inside the
-Arena would break post-dispose `shared_ptr` cleanup.
+Arena would break post-dispose `shared_ptr` cleanup. Payloads derived from
+`std::enable_shared_from_this` must still be destroyed while the Arena is
+live: skip-`~T` leaves the internal `weak_ptr` alive, so leftover handles of
+those types can leak that heap control block.
 
 **Pool** is **N**. Destroy `make_pool_unique<Type>` / `make_pool_shared<Type>`
 results (and any `weak_ptr` that still holds a shared block) before `~Pool`.
@@ -94,6 +99,8 @@ payloads. Teaching section:
 
 - Handle destruction after a quiescent dispose is rescued. Concurrent
   leftover drop during phase end is undefined. Using the object is not.
+- `enable_shared_from_this` payloads must die while the Arena is live.
+  Leftover handles of those types can leak the heap control block.
 - The yes-test is leftover typed owners after the domain is gone, plus a
   deleter that must not touch reclaimed storage.
 - That **Y** belongs to **Arena**. Pool remains owners-first.
