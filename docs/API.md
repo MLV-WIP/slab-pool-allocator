@@ -290,7 +290,7 @@ public:
 |--|--|
 | **`create()`** | `new Pool` + mark **heap-owned**; returns a handle (`handle_refs ≥ 1`). When `handle_refs == 0` and `live_allocs == 0`, the runtime may `delete` that pool. |
 | **`pool.handle()`** | Shares the existing control block; does **not** set heap-owned (stack / caller-owned pools stay caller-destroyed). |
-| **`get()`** | Live `Pool*`, or `nullptr` if empty / pool already dead. |
+| **`get()`** | Live `Pool*`, or `nullptr` if empty / pool already dead. The pointer load is race-free against death; using the returned `Pool*` still requires synchronization with `~Pool` / heap retire. |
 
 ```cpp
 auto h = spallocator::PoolHandle::create();
@@ -1081,6 +1081,8 @@ against the submodule root.
 | `ArenaDeleter` | no-op if `!alive` or epoch-stale; otherwise `~T` + free | Arena may die while leftover handles remain |
 | `ArenaAllocator::deallocate` / `ArenaMemoryResource::deallocate` | no-op if disposed / epoch-stale | Same as Arena |
 | `LifetimeObserver::isAlive` | — | Race-free liveness bit |
+| `PoolLifetimeToken::get` / `PoolHandle::get` / `ArenaLifetimeToken::get` | — | Pointer load is race-free against death; using the returned pointer still needs shared sync with destroy |
+| `PoolControlBlock::non_empty_slabs` / `live_allocation_count` | — | Chase `DomainEngine`; callers must not race `~Pool` / heap retire |
 | Object members after `isAlive` | — | Complete on one strand; cross-thread needs shared sync with destroy |
 | `SpinLock::lock` / `unlock` | — | Mutual exclusion + TSan annotations when built with TSan |
 | `runtime_assert` | abort (debug only) | N/A |

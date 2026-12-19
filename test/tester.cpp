@@ -994,6 +994,78 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
 }
 
 
+TEST(PoolTest, TokenAndHandleGetNullAfterPoolDeath)
+{
+    PoolLifetimeToken token;
+    PoolHandle handle;
+    {
+        Pool pool;
+        token = pool.lifetime_token();
+        handle = pool.handle();
+        EXPECT_EQ(token.get(), &pool);
+        EXPECT_EQ(handle.get(), &pool);
+    }
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(handle.get(), nullptr);
+}
+
+
+TEST(PoolTest, ConcurrentTokenGetDuringPoolDeath)
+{
+    auto* pool = new Pool();
+    PoolLifetimeToken token = pool->lifetime_token();
+    PoolHandle handle = pool->handle();
+    handle = PoolHandle{};
+
+    std::atomic<bool> start{false};
+    std::thread observer([&] {
+        while (!start.load(std::memory_order_acquire))
+        {
+        }
+        for (int i = 0; i < 10000; ++i)
+        {
+            (void)token.get();
+            (void)token.alive();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    delete pool;
+    observer.join();
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+}
+
+
+TEST(ArenaTest, ConcurrentTokenGetDuringDispose)
+{
+    auto* arena = new Arena();
+    ArenaLifetimeToken token = arena->lifetime_token();
+
+    std::atomic<bool> start{false};
+    std::thread observer([&] {
+        while (!start.load(std::memory_order_acquire))
+        {
+        }
+        for (int i = 0; i < 10000; ++i)
+        {
+            (void)token.get();
+            (void)token.alive();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    arena->dispose();
+    observer.join();
+    delete arena;
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+}
+
+
 // Pool death order for shared owners is orderly: reset while the Pool is live
 // (OrderlySharedPtrRunsDestructor). Leftover shared_ptr after ~Pool is misuse.
 

@@ -1129,12 +1129,16 @@ in `pool.hpp` after `class Pool` is complete.
 Every `Pool` is paired with a heap-allocated **`PoolControlBlock`**: alive flag,
 sticky 64-bit `non_empty_slabs_` mask (bits 0..47 = class 16/32/64, 48..62 =
 class 128, 63 = large), `retire_epoch_`, `handle_refs`,
-`block_refs`, and a back-pointer to the `Pool` (packed into a single 64-byte
-cache line). Live-allocation counts are **dispersed** per `Slab::Shard`
-(`live_allocs_`) and `SlabProxy` (`live_allocs_` under `live_lock_`) so normal
-allocates/frees perform **zero** Pool-global atomic RMWs. The control block can
-outlive the `Pool` (e.g. a `PoolHandle` still held after `~Pool`) so observers
-can see `!alive` safely.
+`block_refs`, and atomic back-pointers to the `Pool` and `DomainEngine`
+(packed into a single 64-byte cache line). Live-allocation counts are
+**dispersed** per `Slab::Shard` (`live_allocs_`) and `SlabProxy`
+(`live_allocs_` under `live_lock_`) so normal allocates/frees perform
+**zero** Pool-global atomic RMWs. The control block can outlive the `Pool`
+(e.g. a `PoolHandle` still held after `~Pool`) so observers can see `!alive`
+safely. `Pool*` / `Arena*` loads in `get()` are atomic; the returned pointer
+is still unsafe to use without synchronizing with destruction.
+`non_empty_slabs()` and `live_allocation_count()` still chase `DomainEngine`
+after an atomic `engine_` load; those queries must not race death.
 
 ### Heap-owned vs not
 

@@ -74,7 +74,7 @@ namespace spallocator
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> epoch_{0};
         std::atomic<bool> alive_{false};
-        Arena* arena_{nullptr};
+        std::atomic<Arena*> arena_{nullptr};
     };
 
 
@@ -117,7 +117,7 @@ namespace spallocator
     inline ArenaControlBlock* ArenaControlBlock::create(Arena* arena)
     {
         auto* block = new ArenaControlBlock();
-        block->arena_ = arena;
+        block->arena_.store(arena, std::memory_order_relaxed);
         block->alive_.store(true, std::memory_order_release);
         block->epoch_.store(0, std::memory_order_relaxed);
         block->block_refs_.store(1, std::memory_order_relaxed);
@@ -149,7 +149,7 @@ namespace spallocator
 
     inline Arena* ArenaControlBlock::arena() const noexcept
     {
-        return arena_;
+        return arena_.load(std::memory_order_acquire);
     }
 
     inline std::uint64_t ArenaControlBlock::block_ref_count() const noexcept
@@ -160,7 +160,7 @@ namespace spallocator
     inline void ArenaControlBlock::mark_dead() noexcept
     {
         alive_.store(false, std::memory_order_release);
-        arena_ = nullptr;
+        arena_.store(nullptr, std::memory_order_release);
     }
 
     inline void ArenaControlBlock::bump_epoch() noexcept
@@ -224,6 +224,10 @@ namespace spallocator
         {
             return nullptr;
         }
+
+        // Atomic load is race-free against mark_dead. The returned Arena* is
+        // not safe to use unless the caller separately synchronizes with
+        // dispose / ~Arena.
         return block_->arena();
     }
 

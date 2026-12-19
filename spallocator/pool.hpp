@@ -240,7 +240,7 @@ namespace spallocator
                     break;
                 }
 
-                Pool* p = pool_;
+                Pool* p = pool_.load(std::memory_order_acquire);
                 const bool idle =
                     (handle_refs_.load(std::memory_order_seq_cst) == 0) &&
                     (p != nullptr && p->live_allocation_count() == 0) &&
@@ -248,9 +248,7 @@ namespace spallocator
 
                 if (idle)
                 {
-                    alive_.store(false, std::memory_order_release);
-                    pool_ = nullptr;
-                    engine_ = nullptr;
+                    mark_dead();
                     retiring_.store(false, std::memory_order_release);
                     delete p;
                     break;
@@ -269,20 +267,28 @@ namespace spallocator
 
     inline std::uint64_t PoolControlBlock::non_empty_slabs() const noexcept
     {
-        return engine_ ? engine_->non_empty_slabs() : 0;
+        // Atomic load of engine_ makes the pointer read race-free. Chasing
+        // DomainEngine counts is not death-safe; callers must not race death.
+        impl::PoolDomainEngine* engine = engine_.load(std::memory_order_acquire);
+        return engine ? engine->non_empty_slabs() : 0;
     }
 
     inline std::uint64_t PoolControlBlock::live_allocation_count() const noexcept
     {
-        if (!alive_.load(std::memory_order_acquire) || !engine_)
+        if (!alive_.load(std::memory_order_acquire))
         {
             return 0;
         }
-        if (engine_->non_empty_slabs() == 0)
+        impl::PoolDomainEngine* engine = engine_.load(std::memory_order_acquire);
+        if (!engine)
         {
             return 0;
         }
-        return engine_->live_allocation_count();
+        if (engine->non_empty_slabs() == 0)
+        {
+            return 0;
+        }
+        return engine->live_allocation_count();
     }
 
     inline PoolHandle PoolHandle::create()

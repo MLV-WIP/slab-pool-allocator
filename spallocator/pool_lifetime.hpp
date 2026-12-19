@@ -113,8 +113,8 @@ namespace spallocator
         std::atomic<bool> alive_{false};
         std::atomic<bool> retiring_{false};
         bool heap_owned_{false};
-        Pool* pool_{nullptr};
-        impl::PoolDomainEngine* engine_{nullptr};
+        std::atomic<Pool*> pool_{nullptr};
+        std::atomic<impl::PoolDomainEngine*> engine_{nullptr};
     };
 
 
@@ -203,7 +203,7 @@ namespace spallocator
     inline PoolControlBlock* PoolControlBlock::create(Pool* pool)
     {
         auto* block = new PoolControlBlock();
-        block->pool_ = pool;
+        block->pool_.store(pool, std::memory_order_relaxed);
         block->alive_.store(true, std::memory_order_release);
         // One block_ref held by the Pool object for the lifetime of Pool.
         block->block_refs_.store(1, std::memory_order_relaxed);
@@ -245,7 +245,7 @@ namespace spallocator
 
     inline Pool* PoolControlBlock::pool() const noexcept
     {
-        return pool_;
+        return pool_.load(std::memory_order_acquire);
     }
 
     inline std::uint64_t PoolControlBlock::handle_ref_count() const noexcept
@@ -270,7 +270,7 @@ namespace spallocator
 
     inline void PoolControlBlock::bind_engine(impl::PoolDomainEngine* engine) noexcept
     {
-        engine_ = engine;
+        engine_.store(engine, std::memory_order_release);
     }
 
     inline std::atomic<std::uint64_t>* PoolControlBlock::handle_refs_ptr() noexcept
@@ -286,8 +286,8 @@ namespace spallocator
     inline void PoolControlBlock::mark_dead() noexcept
     {
         alive_.store(false, std::memory_order_release);
-        pool_ = nullptr;
-        engine_ = nullptr;
+        pool_.store(nullptr, std::memory_order_release);
+        engine_.store(nullptr, std::memory_order_release);
     }
 
 
@@ -340,6 +340,10 @@ namespace spallocator
         {
             return nullptr;
         }
+
+        // Atomic load is race-free against mark_dead. The returned Pool* is
+        // not safe to use unless the caller separately synchronizes with
+        // Pool destruction.
         return block_->pool();
     }
 
@@ -431,6 +435,10 @@ namespace spallocator
         {
             return nullptr;
         }
+
+        // Atomic load is race-free against mark_dead. The returned Pool* is
+        // not safe to use unless the caller separately synchronizes with
+        // Pool destruction.
         return block_->pool();
     }
 
