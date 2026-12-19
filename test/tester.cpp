@@ -1617,6 +1617,26 @@ TEST(ArenaTest, ArrayUniqueHandleAssignAndSwap)
 }
 
 
+TEST(ArenaTest, ArenaAllocatorMixedEquality)
+{
+    Arena a;
+    Arena b;
+    ArenaAllocator<int> ai(a);
+    ArenaAllocator<long> al(a);
+    ArenaAllocator<int> bi(b);
+    EXPECT_TRUE(ai == al);
+    EXPECT_TRUE(al == ai);
+    EXPECT_FALSE(ai != al);
+    EXPECT_FALSE(ai == bi);
+    EXPECT_TRUE(ai != bi);
+
+    a.reset();
+    ArenaAllocator<long> al_after(a);
+    EXPECT_FALSE(ai == al_after);
+    EXPECT_TRUE(ai != al_after);
+}
+
+
 TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
 {
     Arena arena;

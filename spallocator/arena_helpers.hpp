@@ -494,8 +494,8 @@ namespace spallocator
         friend bool operator==(const ArenaAllocator& lhs,
                                const ArenaAllocator<U>& rhs) noexcept
         {
-            return lhs.token_.control() == rhs.token_.control() &&
-                   lhs.token_.epoch() == rhs.token_.epoch();
+            return lhs.token().control() == rhs.token().control() &&
+                   lhs.token().epoch() == rhs.token().epoch();
         }
 
         template<typename U>
