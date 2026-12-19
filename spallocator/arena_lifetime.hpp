@@ -72,7 +72,15 @@ namespace spallocator
 
         inline void throw_if_arena_test_failure(ArenaTestFailPoint point)
         {
-            int expected = static_cast<int>(point);
+            const int armed = static_cast<int>(point);
+            // Production leaves the hook disarmed. A relaxed load avoids a
+            // process-wide locked RMW on every make_arena_shared control-block
+            // allocation. CAS only when this fail point is armed.
+            if (arena_test_fail_point().load(std::memory_order_relaxed) != armed)
+            {
+                return;
+            }
+            int expected = armed;
             if (arena_test_fail_point().compare_exchange_strong(
                     expected, 0, std::memory_order_relaxed))
             {
