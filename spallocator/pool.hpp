@@ -82,7 +82,35 @@ namespace spallocator
     private:
         void deallocate_live(std::byte* item);
 
+        // Owns the Pool's control-block pin only while the constructor is
+        // running. If DomainEngine construction throws, ~Pool does not run, so
+        // this guard releases the block. A successful constructor dismisses it
+        // and ~Pool keeps the existing mark_dead / release order.
+        struct ControlCtorGuard
+        {
+            PoolControlBlock* block{nullptr};
+
+            explicit ControlCtorGuard(PoolControlBlock* block_in) noexcept
+                : block(block_in)
+            {
+            }
+
+            ~ControlCtorGuard()
+            {
+                if (block)
+                {
+                    block->release_block_ref();
+                }
+            }
+
+            void dismiss() noexcept { block = nullptr; }
+
+            ControlCtorGuard(const ControlCtorGuard&) = delete;
+            ControlCtorGuard& operator=(const ControlCtorGuard&) = delete;
+        };
+
         PoolControlBlock* control_{nullptr};
+        ControlCtorGuard control_ctor_guard_{nullptr};
         impl::PoolDomainEngine engine_;
     };
 
@@ -95,10 +123,12 @@ namespace spallocator
     template<mlvlib::BasicLockable Lock>
     inline Pool::Pool(std::in_place_type_t<Lock> /*tag*/)
         : control_(PoolControlBlock::create(this))
+        , control_ctor_guard_(control_)
         , engine_(std::in_place_type<Lock>,
                   control_->handle_refs_ptr(),
                   control_->heap_owned_ptr())
     {
+        control_ctor_guard_.dismiss();
         control_->bind_engine(&engine_);
     }
 

@@ -486,6 +486,25 @@ TEST(SlabTest, ReclaimEmptyBlocksReturnsBuffers)
 }
 
 
+TEST(PoolTest, ConstructorReleasesControlBlockIfEngineThrows)
+{
+    struct ThrowOnConstructLock
+    {
+        ThrowOnConstructLock() { throw std::bad_alloc(); }
+        void lock() noexcept {}
+        void unlock() noexcept {}
+    };
+
+    EXPECT_THROW((void)Pool(std::in_place_type<ThrowOnConstructLock>),
+                 std::bad_alloc);
+
+    Pool pool;
+    auto* item = pool.allocate(16);
+    ASSERT_NE(item, nullptr);
+    pool.deallocate(item);
+}
+
+
 // Control block + live_allocs + handle() (stack pool; no heap auto-retire).
 TEST(PoolTest, ControlBlockTracksLiveAllocsAndHandle)
 {
