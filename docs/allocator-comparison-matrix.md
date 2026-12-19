@@ -2,11 +2,12 @@
 
 **Status:** research note (documentation only)  
 **Audience:** C++ engineers comparing general-purpose heaps with typed size-class / lifetime domains  
-**Library context:** [spallocator](https://github.com/MLV-WIP/slab-pool-allocator) (`spallocator::Pool` / `Slab` / `Block` / `Slot`) and its [mlvlib](https://github.com/MLV-WIP/mlvlib) lock primitives  
+**Library context:** [spallocator](https://github.com/MLV-WIP/slab-pool-allocator) (`Pool` / `Arena`; shared `DomainEngine` impl; `Slab` / `Block` / `Slot`) and its [mlvlib](https://github.com/MLV-WIP/mlvlib) lock primitives  
 
 **Stance:** Compare well-regarded allocators on **features, techniques, and use-case fit**. Experience building spallocator supplies *questions the landscape answers* (contention, free-path cost, locality, trim, alignment). This is not a product backlog or “shipped vs buried” ledger.
 
-Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy)), [IMPLEMENTATION.md](IMPLEMENTATION.md), [terminology-glossary.md](terminology-glossary.md), [API.md](API.md).
+Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy) and [Finalization vs reclamation](CONCEPTS.md#finalization-vs-reclamation)), [IMPLEMENTATION.md](IMPLEMENTATION.md), [terminology-glossary.md](terminology-glossary.md), [API.md](API.md), and [L04b](learning/L04b-post-destroy-arena-owners.md).  
+Post-destroy smart-pointer findings are folded into §2.3 below.
 
 ---
 
@@ -17,7 +18,7 @@ Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory 
 | **Research, not roadmap** | Techniques and tradeoffs across the field. spallocator is one data point in the Pool/Slab domain column — not the narrative spine. |
 | **Honest sources** | Prefer primary docs / source / papers. Absolute-ns figures from tertiary blogs are illustrative only. |
 | **No fake ns** | Qualitative techniques; portable latency claims avoided. Where this library’s benches informed a contrast, say “measured,” not a universal number. Prefer same-run ratios (e.g. vs `::operator new`) on **Linux/x86-64** and **macOS/Apple Silicon** when comparing hosts. |
-| **Domain mismatch** | spallocator is a typed Pool / size-class domain with lifetime tokens — not a drop-in global `malloc`. Fit is by problem class. |
+| **Domain mismatch** | spallocator is typed Pool / Arena with size-class recycle — not a drop-in global `malloc`. Fit is by problem class. |
 | **Secondary sources** | Apple nanozone / magazine details from published `libmalloc` and summaries; Darwin shipping can diverge (NanoV2 / xzone). Architectural, not pinned to one OS release. |
 | **Measured contrasts kept** | When this library (or literature) compared approaches and **performance** drove the judgment, that contrast stays — as evidence about techniques, not as “case closed.” |
 | **Good-enough declines omitted** | Declines that were mainly “not worth more product investment” are left aside here; they do not structure the comparison. |
@@ -49,7 +50,7 @@ Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory 
 | **rpmalloc** | Public-domain / MIT game-oriented general allocator | Engines, lock-light heaps |
 | **Hoard** (optional) | Classic ASPLOS scalable allocator | Teaching + historical influence |
 | **Bump / arena / region** | Monotonic domain, not general free | Compilers, frames, solvers, IR |
-| **spallocator Pool/Slab** | Same-size recycle + lifetime domain | Typed pools; not a libc replacement |
+| **spallocator Pool / Arena** | Same-size recycle + lifetime contracts (shared engine) | Typed Pool namespaces + Arena dispose; not a libc replacement |
 
 ---
 
@@ -57,7 +58,7 @@ Related library docs: [CONCEPTS.md](CONCEPTS.md) (especially [Choosing a memory 
 
 Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-dependent; **N** = not the design focus; **—** = N/A or unknown from sources used here.
 
-**spallocator column:** typed **Pool → Slab → Block → Slot** domain — size-class recycle + lifetime isolation — **not** a process-wide `malloc`. See [terminology-glossary.md](terminology-glossary.md) and [CONCEPTS.md](CONCEPTS.md#how-this-library-composes-them). Cells describe the current library shape so it can sit beside libc/drop-in columns without implying the same job.
+**spallocator column:** typed **Pool / Arena → Slab → Block → Slot** (shared `DomainEngine` under both) — size-class recycle + lifetime isolation — **not** a process-wide `malloc`. **Pool** and **Arena** are the first-class public APIs. See [terminology-glossary.md](terminology-glossary.md) and [CONCEPTS.md](CONCEPTS.md#how-this-library-composes-them).
 
 ### 2.1 Side-by-side features (libc / drop-ins / spallocator domain)
 
@@ -75,21 +76,51 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | **Over-alignment** | Y (`aligned_alloc` / `posix_memalign`) | Y | Y | Y | Y | Y | Y | Y | Y | **Y** — align class ladders (incl. over-align paths); Proxy for oversized |
 | **LD_PRELOAD / replace malloc** | built-in | built-in | system | Y | Y | Y | Y | Y | Y | **N** — library API (`Pool` / factories / PMR); not libc interpose |
 | **Header / metadata placement** | in-band chunks | out-of-band meta + group hdr | zone + region meta | extent/run meta | span meta | page/segment meta | large ranges, low meta | address-mask headers | superblock headers | **Y** — front header at slot base (Block/Slot/class hints + magic); freemap out-of-band |
-| **Lifetime / domain teardown** | N (process heap) | N | N (zones ≠ phase domain) | P (arenas; not typed lifetime) | P | P (`mi_heap` destroy) | P | P | N | **Y** — `PoolLifetimeToken` / deleters; `~Pool` bulk reclaim |
-| **Typed factories / PMR** | N | N | N | N | N | N | N | N | N | **Y** — `make_pool_*`, `PoolAllocator`, `PoolMemoryResource` |
+| **Lifetime / domain teardown** | N (process heap) | N | N (zones ≠ phase domain) | P (arenas; not typed lifetime) | P | P (`mi_heap` destroy) | P | P | N | **Y** — Pool orderly; Arena `dispose`/`reset`+epoch |
+| **Smart ptrs outlive domain dispose (no-op deleter)** | **N** | **N** | **N** | **N** (destroy invalidates) | **N** | **N** (`mi_heap_destroy` invalidates) | **N** | **N** | **N** | **Y** on **Arena** (`ArenaDeleter` + token/epoch; [§2.3](#smart-pointers-outlive-domain-dispose)); Pool is owners-first |
+| **Typed factories / PMR** | N | N | N | N | N | N | N | N | N | **Y** — `make_pool_*` / `make_arena_*`, `PoolAllocator`, `PoolMemoryResource` |
 
-### 2.2 Bump / arena / region family (vs spallocator Pool)
+### 2.2 Bump / arena / region family (vs spallocator Pool / Arena)
 
 | Feature | LLVM `BumpPtrAllocator` | Zig `ArenaAllocator` | `std::pmr::monotonic_buffer_resource` | folly `Arena` / `SysArena` | Unreal `FMemStack` | Game frame / linear arenas (typical) | Monotonic bump/region (generic) | **spallocator** |
 |---------|:-----------------------:|:--------------------:|:-------------------------------------:|:--------------------------:|:------------------:|:------------------------------------:|:-------------------------------:|:---------------:|
-| **Individual free** | N | N (except maybe last) | N | N | N (mark/pop bulk) | N | N | **Y** (same-size slot recycle) |
-| **Bulk reclaim** | Y (destroy / reset slabs) | Y (`deinit` / `reset`) | Y (release upstream) | Y (`clear` / dtor) | Y (`FMemMark` / Flush) | Y (per-frame reset) | Y (reset cursor / slabs) | **Y** (`~Pool` / lifetime tokens) |
+| **Individual free** | N | N (except maybe last) | N | N | N (mark/pop bulk) | N | N | **Y** (same-size slot recycle on Pool/Arena) |
+| **Bulk reclaim** | Y (destroy / reset slabs) | Y (`deinit` / `reset`) | Y (release upstream) | Y (`clear` / dtor) | Y (`FMemMark` / Flush) | Y (per-frame reset) | Y (reset cursor / slabs) | **Y** — Arena `dispose`/`reset`; Pool `~Pool` |
 | **Traversal-order pack** | Y (within slab) | Y (within buffer) | Y (within buffer) | Y | Y | Y | Y | **N** (classed Blocks; mixed sizes jump) |
 | **Typed / sized recycle** | N | N | N | N | N | N | N | **Y** |
 | **Thread safety** | usually ST / external sync | usually ST | unsync by default | typically ST | engine rules | often **per-thread arenas** | usually ST or TLS | **Y/P** — `SpinLock` / `mutex` / `NullLock`; shards |
 | **Domain lifetime (phase teardown)** | Y | Y | Y | Y | Y | Y | Y | **Y** |
+| **Smart ptrs outlive dispose** | **N** | **N** | **N** | **N** (`~T` still runs → UAF if domain gone) | **N** | **N** | **N** | **Y** on **Arena** (token/epoch no-op); protobuf UniquePtr = **P** cousin |
 | **Layout locality (visit-order pack)** | Y | Y | Y | Y | Y | Y | Y | **weak** for heterogeneous nodes |
 | **General `malloc` replacement** | N | N | N | N | N | N | N | **N** |
+
+> **BumpArena** (monotonic cursor peer) remains **deferred** — do not read the spallocator **Arena** column as bump/region. Arena here is slab-backed dispose.
+
+### 2.3 Smart pointers outlive domain dispose
+
+<a id="smart-pointers-outlive-domain-dispose"></a>
+
+**Post-destroy typed owners:** Almost no mainstream arena/region/pool exposes
+`unique_ptr`/`shared_ptr` that may outlive dispose with a **live-checked** no-op
+deleter. spallocator does on **`Arena`** (`ArenaLifetimeToken` + `ArenaDeleter`; skip `~T`
+and free when `!alive` or epoch-stale). Do **not** confuse with jemalloc /
+mimalloc “arena/heap destroy,” which **invalidate** outstanding pointers, or
+with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
+`allocate_unique` still runs `~T` after free-is-no-op).
+
+| System | Outlive dispose safely? | Notes |
+|--------|:-----------------------:|-------|
+| **spallocator `Arena`** | **Y** | Live token + epoch; dispose-with-owners is a first-class Arena contract |
+| **spallocator `Pool`** | **N** (owners first, then `~Pool`) | Destroy-Pool-with-live-owners is unsupported misuse |
+| C++ PMR monotonic / pool resources | **N** | Resource must outlive containers |
+| Folly `Arena` + `allocate_unique` | **N** | `deallocate` no-op while alive; `~T` still runs |
+| Abseil `LowLevelAlloc::Arena` | **N** | `DeleteArena` refuses while blocks remain |
+| LLVM bump / Zig arena / Rust bumpalo | **N** | Domain / lifetime prevents outlive |
+| jemalloc / mimalloc / rpmalloc heap destroy | **N** | Bulk discard; pointers invalid afterward |
+| protobuf `Arena::UniquePtr` | **P** cousin | Construction-time arena flag; arena owns messages — not a live CB token |
+
+API: [Lifetime models](API.md#lifetime-models). Glossary: [Arena](terminology-glossary.md).  
+Lesson: [L04b — Almost no arena lets the handle outlive dispose](learning/L04b-post-destroy-arena-owners.md).
 
 ---
 
@@ -115,7 +146,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 |-----------|-----|-------------|--------------|
 | **Size-class pages / runs / Blocks** | GP allocators generally | **Y** — `Slab` / `Block` / `Slot` | Density and fast recycle for **uniform** sizes |
 | **LIFO / nearly-full allocation** | Hoard fullness groups; many caches | **P** — freemap scan / growth order; not Hoard fullness groups | Temporal reuse / cache warmth |
-| **Bump / monotonic region** | LLVM, Zig, PMR, folly, engines | **N** as Pool semantics (peer domain conceptually; bump facility deferred) | Contiguous pack in allocation (= often traversal) order; no per-object free meta |
+| **Bump / monotonic region** | LLVM, Zig, PMR, folly, engines | **N** as Pool/Arena semantics (BumpArena peer deferred) | Contiguous pack in allocation (= often traversal) order; no per-object free meta |
 | **Header / trailer placement** | Various (in-band chunks, side tables, trailers) | **Y** — front header at slot base | Density vs routing/validation tradeoff — measure on the target workload |
 
 Size-class designs and bump/region designs answer **different** locality questions. A Pool that recycles fixed slots is strong on density + domain teardown; a bump arena is strong when mixed sizes must sit in visit order. See [CONCEPTS — Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy).
@@ -139,7 +170,7 @@ Size-class designs and bump/region designs answer **different** locality questio
 | **Depot / recirculation of sparse regions** | Apple magazines | **N** | Rebalance capacity across CPUs before unmap |
 | **Empty chunk keeps identity; buffer released** | related “recycle empty span” ideas in GP allocators | **Y** — Block trim shells (buffer null; object stays) | Stable indices / less ABA churn vs swap-with-last destroy |
 | **Abandon / steal on thread exit** | mimalloc | **N** | Capacity does not die with the worker |
-| **Destroy / reset whole domain** | bump arenas | **Y** — `~Pool` + lifetime tokens/deleters | Cheapest reclaim when lifetimes are phase-scoped |
+| **Destroy / reset whole domain** | bump arenas | **Y** — Arena `dispose`/`reset`; Pool `~Pool` after owners | Cheapest reclaim when lifetimes are phase-scoped |
 | **Explicit trim under load** | varies | **Y** — `trim` / reclaim empty Blocks (measure under concurrent trim) | Return empty Blocks without destroying the Pool |
 
 glibc’s top-chunk / mmap-threshold behavior is the cautionary tale for “free ≠ return to OS.”
@@ -195,7 +226,7 @@ Playbook overlap: spallocator applies size-class segregation + cheap free owners
 |------|--------------------|---------------------|-------------------|
 | **Replace global malloc for a whole process** | jemalloc, mimalloc, tcmalloc, snmalloc, rpmalloc; libc defaults | **N** — wrong API shape | — |
 | **Same-size object recycle + typed factories** | kernel slab caches; PMR pool resources (limited) | **Y** — primary job | Pure bump arenas |
-| **Phase / solve lifetime, orderly or bulk teardown** | bump arenas; Zig arena; LLVM bump | **Y** — `~Pool` / lifetime tokens | Long-lived libc heap alone |
+| **Phase / solve lifetime, orderly or bulk teardown** | bump arenas; Zig arena; LLVM bump | **Y** — Pool orderly `~Pool`; Arena dispose/reset | Long-lived libc heap alone |
 | **Traversal-order packing of mixed node sizes** | Bump/region family | **N** — size classes ≠ visit-order pack | GP size-class malloc alone |
 | **MT alloc/free of arbitrary sizes at huge QPS** | snmalloc / mimalloc / tcmalloc / jemalloc | **P** — good for known classes + shards; not a general high-QPS malloc | Single locked Slab, no shards |
 | **ST domain, zero lock tax** | thread-local bump | **Y** — `NullLock` Pool | Contended shared Pool |

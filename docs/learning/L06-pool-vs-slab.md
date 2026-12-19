@@ -20,7 +20,8 @@ Debates collapse when you mix levels:
 
 - “Should we lock the pool?” might mean routing, freemap work, or whole-domain
   isolation.
-- “Is this an arena?” might mean bulk reclaim on `~Pool`, not “slabs are gone.”
+- “Is this an arena?” might mean **Arena** dispose / bulk reclaim, not “slabs
+  are gone,” and not Pool (Pool is owners-first).
 - Speeding up alloc/free of 64-byte objects is primarily a **slab** concern;
   naming “memory for this request handler” is primarily a **pool** concern.
 

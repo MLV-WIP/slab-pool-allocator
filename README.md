@@ -1,14 +1,41 @@
 # Slab Pool Allocator
 
-A C++ memory **pool** backed by **slab** size-class storage — for production services that need fast, thread-safe allocation, with a clear design that also teaches well.
+A C++ allocator with two first-class domains — **Pool** and **Arena** — backed by **slab** size-class storage, for production services that need fast, thread-safe allocation, with a clear design that also teaches well.
 
 ## Overview
 
-A memory **pool** (disposable / isolatable allocation domain) backed by **slabs** (fixed-size slot recyclers). Pool and slab are separate ideas — the pool owns lifetime and routing; slabs implement size-class storage.
+**Pool** and **Arena** are isolatable allocation domains backed by **slabs** (fixed-size slot recyclers). Domain and slab are separate ideas — the Pool or Arena owns lifetime and routing; slabs implement size-class storage. Pick **Pool** for a long-lived namespace (owners die first). Pick **Arena** for a phase that can `dispose` / `reset` while leftover handles remain.
 
-**Terminology:** Pool → Slab (size-class engine) → **Block** (mapped chunk) → Slot. See [docs/terminology-glossary.md](docs/terminology-glossary.md) and [docs/CONCEPTS.md](docs/CONCEPTS.md#terminology).
+**Terminology:** Pool / Arena → Slab (size-class engine) → **Block** (mapped chunk) → Slot. See [docs/terminology-glossary.md](docs/terminology-glossary.md) and [docs/CONCEPTS.md](docs/CONCEPTS.md#terminology).
 
-**Readiness:** The pool, smart-pointer helpers, and `PoolAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (pointers first), optional arena bulk reclaim (`unique_pool_ptr` no-ops when the pool is already dead), and `PoolHandle::create()` for heap domains that retire when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, freelist) are listed under Future Work.
+## Pool or Arena?
+
+**Pool** and **Arena** are both first-class public types. Pick by lifetime, then pick where the **Pool or Arena object** lives.
+
+**Two scopes**
+
+- **Domain object scope** — the Pool or Arena itself: `Pool pool;`, `std::unique_ptr<Pool>`, `Arena arena;`, `std::unique_ptr<Arena>`, or `PoolHandle::create()`. This is the namespace or phase.
+- **Allocation scope** — things stored *in* that domain: `make_pool_unique<Type>`, `make_pool_shared<Type>`, `make_arena_unique<Type>`, `make_arena_shared<Type>`, and containers that allocate from it. These are the clients of the domain.
+
+Stack/scope versus heap below is about the **domain object**. Death order is about **allocations versus that domain object**.
+
+**Two primary use cases**
+
+- **Pool** — a long-lived allocation namespace. Allocate and free independently. Destroy every allocation (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared`. Use this for services, STL containers, and objects whose destructors must run.
+- **Arena** — a phase / scratch domain. Allocate during a request, job, or other bounded phase, then `dispose` / `reset` / `~Arena` in bulk. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object is disposed; their deleters no-op and skip `~T()`.
+
+**Two primary sub-use-cases for each type** (where the Pool or Arena object lives)
+
+| Type | Stack / scope | Heap |
+|------|----------------|------|
+| **Pool** | `Pool pool;` in a function, request handler, or object member. The C++ scope (or the enclosing object) destroys the Pool after its allocations (`make_pool_unique<Type>`, and so on) are gone. | `PoolHandle::create()` when the Pool object has no stack/scope home. The heap Pool retires when the last handle is dropped **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
+| **Arena** | `Arena arena;` in a function or phase scope. `~Arena` (or `dispose` / `reset`) runs when that scope ends. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may outlive the Arena object. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object is held outside one stack frame. The caller still `dispose`s or destroys the Arena object. |
+
+`Domain` is optional prose for “a Pool or an Arena.” Callers construct **Pool** or **Arena**.
+
+More: [CONCEPTS — Pool vs Arena use cases](docs/CONCEPTS.md#pool-vs-arena-use-cases), [API — Lifetime models](docs/API.md#lifetime-models).
+
+**Readiness:** Pool, Arena, smart-pointer helpers, `PoolAllocator`, and `ArenaAllocator` are built for concurrent service use. Pool lifetime vs clients is defined: orderly RAII (`make_pool_unique<Type>`, `make_pool_shared<Type>`, and other Pool allocations die before the Pool object, including any `weak_ptr` from `make_pool_shared`). Dispose while leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results still exist is the **Arena** contract (`ArenaDeleter` no-ops after `dispose` / `~Arena`). `PoolHandle::create()` covers a heap Pool object that retires when idle. Per-slab locking defaults to `mlvlib::SpinLock` (from the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule) and is compile-time selectable (`spinlock`, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-threaded domains). Known follow-ons (per-class metrics, SpinLock parameters) are listed under Future Work.
 
 **Directory map:**
 ```
@@ -23,12 +50,12 @@ README.md             # this overview + build/run
 
 ## Key Features
 
-- **Pool as allocation domain** — construct, share `Pool&` / `PoolHandle`, destroy to dispose; shard pools to isolate or reduce contention
-- **Slab size classes** — alignment-class ladders 16 (16B–4KB), 32 (32B–8KB), 64 (64B–16KB), 128 (128B–24KB, 15 rungs); large fallback via `SlabProxy`
-- **Compile-time selectable per-slab locking** — lock-free pool routing + per-slab lock (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains via `--with-lock-policy=` or `Pool(std::in_place_type<Lock>)`)
-- **Smart pointers & STL** — `make_pool_unique` / `make_pool_shared` / `PoolAllocator<T>` (via `PoolLifetimeToken`)
-- **Optional PMR bridge** — `PoolMemoryResource` in `pool_pmr.hpp` for `std::pmr` containers (prefer `PoolAllocator` when types can bake it in)
-- **Defined pool lifetime** — orderly RAII, arena bulk reclaim, or `PoolHandle::create()` auto-retire
+- **Pool and Arena as allocation domains** — construct a Pool or Arena, share `Pool&` / `PoolHandle`, destroy Pool allocations first; `dispose` / `reset` an Arena for phase reclaim; shard domains to isolate or reduce contention
+- **Slab size classes** — alignment-class ladders 16 (16B–4KB), 32 (32B–8KB), 64 (64B–16KB), 128 (128B–24KB, 15 rungs); Pool large fallback via `SlabProxy`; Arena is size-class only
+- **Compile-time selectable per-slab locking** — lock-free routing + per-slab lock (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains via `--with-lock-policy=` or `Pool` / `Arena` `std::in_place_type<Lock>`)
+- **Smart pointers & STL** — `make_pool_unique` / `make_pool_shared` / `PoolAllocator<T>`, and `make_arena_unique` / `make_arena_shared` / `ArenaAllocator<T>`
+- **Optional PMR bridge** — `PoolMemoryResource` in `pool_pmr.hpp` and `ArenaMemoryResource` in `arena_pmr.hpp` for `std::pmr` containers (prefer the typed allocator when types can bake it in)
+- **Defined domain lifetime** — orderly RAII (Pool object outlives `make_pool_unique<Type>` / `make_pool_shared<Type>` results, including leftover `weak_ptr`s), Arena dispose/reset bulk reclaim, or `PoolHandle::create()` auto-retire
 - **mlvlib dependency** — `SpinLock`, `NullLock`, `lock_traits`, helpers, and optional `LifetimeObserver` via the [mlvlib](https://github.com/MLV-WIP/mlvlib) submodule
 - **Modern C++20+** — templates, atomics, ranges, concepts; C++23/26 when the toolchain allows
 
@@ -118,7 +145,7 @@ Sources live in `demos/`. After `make`:
 | `demo_unique_move` | `demos/demo_unique_move.cpp` | Exclusive ownership *moves* across a call boundary |
 | `demo_shared_minimal` | `demos/demo_shared_minimal.cpp` | `make_pool_shared` + `use_count` |
 | `demo_token_vs_handle` | `demos/demo_token_vs_handle.cpp` | `PoolLifetimeToken` vs `PoolHandle::create()` |
-| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly RAII vs arena `~Pool` (deleter / liveness) |
+| `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly **Pool** vs **Arena** dispose/reset (production peer sketch) |
 | `demo_exception_array` | `demos/demo_exception_array.cpp` | Array factory strong guarantee (throw mid-construct) |
 | `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | Longer shared + `PoolAllocator` / `vector` walkthrough |
 | `demo_pool_pmr` | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
@@ -159,7 +186,7 @@ int main() {
 }
 ```
 
-`PoolLifetimeToken` vs `PoolHandle`, and orderly vs arena teardown:
+`PoolLifetimeToken` vs `PoolHandle`, and orderly **Pool** vs **Arena** dispose:
 [`demos/demo_token_vs_handle.cpp`](demos/demo_token_vs_handle.cpp),
 [`demos/demo_orderly_vs_arena.cpp`](demos/demo_orderly_vs_arena.cpp). Hierarchy:
 [CONCEPTS — How this library composes them](docs/CONCEPTS.md#how-this-library-composes-them).
@@ -201,14 +228,18 @@ int main() {
 
 ```mermaid
 flowchart TB
-  Pool["Pool — lifetime / routing / isolation domain"]
+  Pool["Pool — orderly lifetime / routing / isolation domain"]
+  Arena["Arena — dispose / reset phase domain"]
+  Engine["DomainEngine — shared ladders / headers"]
   Slab["Slab&lt;Alignment, Lock&gt; — size-class engine"]
-  Proxy["SlabProxy — oversized new[] / delete[]"]
+  Proxy["SlabProxy — Pool oversized new[] / delete[]"]
   Block["Block — mapped chunk + SlotFreemap"]
   Slot["Slot — fixed cell / slot base"]
   User["user pointer = slot base + header"]
 
-  Pool --> Slab
+  Pool --> Engine
+  Arena --> Engine
+  Engine --> Slab
   Pool --> Proxy
   Slab --> Block
   Block --> Slot
@@ -221,18 +252,22 @@ Locked vocabulary: [terminology-glossary.md](docs/terminology-glossary.md).
 
 | Component | File | Description |
 |-----------|------|-------------|
-| **Pool** | `spallocator/pool.hpp` | Allocation domain: route by footprint/alignment, header protocol, `trim`, dispose as a unit |
+| **Pool** | `spallocator/pool.hpp` | Orderly allocation domain: route by footprint/alignment, header protocol, `trim`; owners die before `~Pool` |
 | **Pool lifetime** | `spallocator/pool_lifetime.hpp` | `PoolHandle`, `PoolLifetimeToken`, `PoolControlBlock` (also via `pool.hpp`) |
+| **Arena** | `spallocator/arena.hpp` | Phase / dispose domain: size-class only, `dispose` / `reset`, tracked deleters |
+| **Arena lifetime** | `spallocator/arena_lifetime.hpp` | `ArenaLifetimeToken`, `ArenaControlBlock` (also via `arena.hpp`) |
 | **Slab** | `spallocator/impl/slab.hpp` | Fixed-size slot recycler for one size class (bitmaps, growth, reclaim) |
-| **SlabProxy** | `spallocator/impl/slab_proxy.hpp` | Large / overflow path via system `new[]` / `delete[]` |
-| **Smart Pointers** | `spallocator/spallocator.hpp` | `make_pool_unique`, `make_pool_shared` for RAII over a pool domain |
-| **PoolAllocator** | `spallocator/spallocator.hpp` | Standard C++ allocator for STL container integration |
-| **PoolMemoryResource** | `spallocator/pool_pmr.hpp` | Optional `std::pmr::memory_resource` adapter (additive header) |
-| **PoolHandle** | `spallocator/pool_lifetime.hpp` | Heap domain handle; `create()` retires when idle |
-| **Helper** | `spallocator/impl/helper.hpp` | Pool size caps; re-exports general helpers from mlvlib (impl/) |
+| **SlabProxy** | `spallocator/impl/slab_proxy.hpp` | Pool large / overflow path via system `new[]` / `delete[]` (Arena does not install Proxy) |
+| **Smart Pointers** | `spallocator/spallocator.hpp` | `make_pool_unique` / `make_pool_shared` and `make_arena_unique` / `make_arena_shared` |
+| **PoolAllocator** | `spallocator/spallocator.hpp` | Standard C++ allocator for STL containers on a Pool |
+| **ArenaAllocator** | `spallocator/spallocator.hpp` | Standard C++ allocator for STL containers on an Arena |
+| **PoolMemoryResource** | `spallocator/pool_pmr.hpp` | Optional Pool `std::pmr::memory_resource` adapter (additive header) |
+| **ArenaMemoryResource** | `spallocator/arena_pmr.hpp` | Optional Arena `std::pmr::memory_resource` adapter (additive header) |
+| **PoolHandle** | `spallocator/pool_lifetime.hpp` | Heap Pool handle; `create()` retires when idle |
+| **Helper** | `spallocator/impl/helper.hpp` | Domain size caps; re-exports general helpers from mlvlib (impl/) |
 | **Lock policy** | `spallocator/impl/slab_mutex.hpp` | Compile-time default slab lock selection (`SPALLOCATOR_LOCK_*` → `DefaultSlabLock`) |
 | **Lock primitives** | `mlvlib/spinlock.hpp`, `null_lock.hpp`, `lock_traits.hpp` (submodule) | `mlvlib::SpinLock`, `mlvlib::NullLock`, `BasicLockable` concepts & `lock_traits` |
-| **LifetimeObserver** | `mlvlib/lifetimeobserver.hpp` (submodule) | Standalone liveness helper (optional; not required by Pool) |
+| **LifetimeObserver** | `mlvlib/lifetimeobserver.hpp` (submodule) | Standalone liveness helper (optional; not required by Pool or Arena) |
 
 ### Size Classes
 
@@ -279,7 +314,7 @@ header. Details in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#memory-layout
 |-----|------|
 | **[docs/API.md](docs/API.md)** | Public API reference: contracts, thread-safety, short usage snippets (including helpers) |
 | **[docs/CONCEPTS.md](docs/CONCEPTS.md)** | Conceptual / learning-oriented guide (pools, slabs, lifetime patterns, teaching path) |
-| **[docs/learning/](docs/learning/)** | Short ownership path (L01–L05) with diagrams — complements CONCEPTS |
+| **[docs/learning/](docs/learning/)** | Short ownership path (L01–L05, including L04a and L04b) with diagrams — complements CONCEPTS |
 | **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)** | Architecture, design trade-offs, and production readiness |
 | **[docs/terminology-glossary.md](docs/terminology-glossary.md)** | Locked Pool / Slab / Block / Slot vocabulary |
 | **[docs/allocator-comparison-matrix.md](docs/allocator-comparison-matrix.md)** | Research note: libc / drop-in heaps / bump arenas vs this Pool/Slab domain |
@@ -345,8 +380,9 @@ Recorded for later (not scheduled). See also
 
 - Consider dropping fixed size-class slots in favor of shaping buffers to
   `(element size + header) × N` (or similar multiples)
-- Dedicated bump / size-based arena facility — **deferred** (use arena `~Pool`
-  for bulk reclaim today; see IMPLEMENTATION backlog for revival shape)
+- Dedicated bump / size-based arena facility — **deferred** (use **Arena**
+  `dispose` / `~Arena` for bulk reclaim today; see IMPLEMENTATION backlog for
+  revival shape)
 - Consider a C99-compliant wrapper API for callers that want the pool interface
   from C (opaque handle ≈ `PoolHandle`)
 

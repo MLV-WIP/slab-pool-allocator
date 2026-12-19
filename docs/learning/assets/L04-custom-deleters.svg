@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
   <title id="title">L04 — Custom deleters</title>
-  <desc id="desc">Numbered last-rite anatomy: finalize then reclaim, gated by lifetime token.</desc>
+  <desc id="desc">Pool last rite: ownership ends, PoolDeleter always finalizes then reclaims, Pool object stays live.</desc>
   <defs>
     <style>
       .bg { fill: #E6EBF0; }
@@ -21,7 +21,7 @@
   </defs>
   <rect class="bg" width="1200" height="630"/>
   <text class="ink" x="48" y="56" font-size="28" font-weight="600">L04 · Custom deleters</text>
-  <text class="muted" x="48" y="92" font-size="18">delete is the default last rite — custom memory needs a custom policy</text>
+  <text class="muted" x="48" y="92" font-size="18">Pool last rite — finalize then reclaim; the Pool object outlives the handles</text>
 
   <!-- Handle -->
   <rect class="panel" x="48" y="130" width="340" height="400" rx="12"/>
@@ -42,29 +42,29 @@
 
   <rect class="step-on" x="470" y="230" width="260" height="90" rx="10"/>
   <text class="ink" x="600" y="270" text-anchor="middle" font-size="18" font-weight="600">Finalize</text>
-  <text class="muted mono" x="600" y="298" text-anchor="middle" font-size="15">run ~T</text>
+  <text class="muted mono" x="600" y="298" text-anchor="middle" font-size="15">always run ~T</text>
 
   <path d="M600 320 V350" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
 
   <rect class="step-on" x="470" y="360" width="260" height="90" rx="10"/>
   <text class="ink" x="600" y="400" text-anchor="middle" font-size="18" font-weight="600">Reclaim</text>
-  <text class="muted mono" x="600" y="428" text-anchor="middle" font-size="15">return slot — or no-op</text>
+  <text class="muted mono" x="600" y="428" text-anchor="middle" font-size="15">return slot to freemap</text>
 
-  <!-- Token gate -->
+  <!-- Domain object -->
   <rect class="panel" x="812" y="130" width="340" height="400" rx="12"/>
-  <circle class="amber" cx="852" cy="180" r="18"/>
+  <circle class="accent" cx="852" cy="180" r="18"/>
   <text class="num" x="852" y="186" text-anchor="middle" font-size="16">3</text>
-  <text class="ink" x="882" y="186" font-size="18" font-weight="600">Lifetime token</text>
+  <text class="ink" x="882" y="186" font-size="18" font-weight="600">Pool object</text>
 
-  <rect class="step" x="850" y="230" width="260" height="100" rx="10"/>
-  <text class="ink mono" x="980" y="275" text-anchor="middle" font-size="15">PoolLifetimeToken</text>
-  <text class="muted" x="980" y="305" text-anchor="middle" font-size="14">observes pool alive?</text>
+  <rect class="step-on" x="850" y="230" width="260" height="100" rx="10"/>
+  <text class="ink mono" x="980" y="275" text-anchor="middle" font-size="15">Pool*</text>
+  <text class="muted" x="980" y="305" text-anchor="middle" font-size="14">domain still live</text>
 
   <rect class="step-on" x="850" y="360" width="260" height="70" rx="10"/>
-  <text class="ink" x="980" y="402" text-anchor="middle" font-size="16">alive → reclaim</text>
+  <text class="ink" x="980" y="402" text-anchor="middle" font-size="16">owners die first</text>
 
   <rect class="step" x="850" y="450" width="260" height="50" rx="10" stroke="#A67C1A"/>
-  <text class="warn" x="980" y="482" text-anchor="middle" font-size="15" font-weight="600">!alive → deliberate no-op</text>
+  <text class="warn" x="980" y="482" text-anchor="middle" font-size="15" font-weight="600">dead Pool → misuse</text>
 
-  <text class="muted" x="48" y="590" font-size="15">Stateful deleter costs size — often intentional: the token is the pin</text>
+  <text class="muted" x="48" y="590" font-size="15">Domain object scope is the Pool — allocation scope is make_pool_unique / containers</text>
 </svg>

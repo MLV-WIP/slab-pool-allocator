@@ -30,7 +30,7 @@ so debates stop collapsing levels.
 Pool → Slab → Block → Slot
 ```
 
-Ownership foundations (L01–L05) sit on top of this stack. Composition mistakes
+Ownership foundations (L01–L05, including L04a and L04b) sit on top of this stack. Composition mistakes
 show up as “should we lock the pool?” meaning three different layers — or as
 free that can’t recover size without asking the caller.
 

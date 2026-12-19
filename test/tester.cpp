@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -59,6 +60,7 @@
 #include "spallocator/pool.hpp"
 #include "spallocator/spallocator.hpp"
 #include "spallocator/pool_pmr.hpp"
+#include "spallocator/arena_pmr.hpp"
 
 using namespace std::literals;
 using namespace spallocator;
@@ -620,59 +622,16 @@ namespace
 {
 struct alignas(8) ArenaDtorProbe
 {
-    static int destructions;
-    ~ArenaDtorProbe() { ++destructions; }
+    // atomic: ConcurrentResetEpochWithTrackedDeleters destroys from many threads.
+    static std::atomic<int> destructions;
+    ~ArenaDtorProbe() { destructions.fetch_add(1, std::memory_order_relaxed); }
 };
-int ArenaDtorProbe::destructions = 0;
+std::atomic<int> ArenaDtorProbe::destructions{0};
 } // namespace
 
 
-// Arena teardown: PoolDeleter sees !alive and skips ~T / free.
-TEST(PoolTest, ArenaDestroySkipsTypedDestructorInDeleter)
-{
-    ArenaDtorProbe::destructions = 0;
-    // Prefer a default-empty unique_pool_ptr over optional wrapping: GCC 16
-    // release builds otherwise false-positive -Werror=maybe-uninitialized on
-    // PoolLifetimeToken::block_ through optional's inactive payload.
-    unique_pool_ptr<ArenaDtorProbe> ptr;
-    {
-        Pool pool;
-        ptr = make_pool_unique<ArenaDtorProbe>(pool);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    } // ~Pool: arena mark_dead + free slabs; ~T not run by pool
-    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
-    ptr.reset(); // deleter sees !alive → no-op (still no ~T)
-    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
-}
-
-
-// API.md scratch_phase: one sibling frees while Pool alive; the other escapes
-// ~Pool and resets as an arena no-op (no second ~T, no freemap abort).
-TEST(PoolTest, ArenaTwoUniquePtrsOrderlySiblingThenLeak)
-{
-    ArenaDtorProbe::destructions = 0;
-    // Same default-empty unique pattern as ArenaDestroySkipsTypedDestructorInDeleter
-    // (avoid optional wrapping for GCC maybe-uninitialized).
-    unique_pool_ptr<ArenaDtorProbe> kept;
-    {
-        Pool pool;
-        kept = make_pool_unique<ArenaDtorProbe>(pool);
-        auto sibling = make_pool_unique<ArenaDtorProbe>(pool);
-        ASSERT_NE(kept.get(), nullptr);
-        ASSERT_NE(sibling.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 2u);
-
-        sibling.reset(); // orderly free while arena alive → ~T + reclaim
-        EXPECT_EQ(ArenaDtorProbe::destructions, 1);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-        EXPECT_TRUE(kept.get_deleter().token.alive());
-    } // ~Pool: mark_dead + free slabs (storage for *kept); ~T not run for kept
-    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
-    EXPECT_FALSE(kept.get_deleter().token.alive());
-    kept.reset(); // !alive → skip ~T and free
-    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
-}
+// Pool death order: destroy unique_pool_ptr / shared owners first, then ~Pool.
+// Dispose-with-outstanding-owners is Arena (see ArenaTest.Dispose*).
 
 
 TEST(PoolTest, OrderlyUniquePtrRunsDestructor)
@@ -683,7 +642,7 @@ TEST(PoolTest, OrderlyUniquePtrRunsDestructor)
         auto ptr = make_pool_unique<ArenaDtorProbe>(pool);
         ASSERT_NE(ptr.get(), nullptr);
     }
-    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
     EXPECT_EQ(pool.live_allocation_count(), 0u);
 }
 
@@ -1035,36 +994,80 @@ TEST(PoolTest, PoolHandleCreateRetiresOnLastLargeSlabProxyFree)
 }
 
 
-// Arena + make_pool_shared: control block is heap-allocated; PoolDeleter token
-// outlives slabs. Same no-op model as unique_pool_ptr when !alive.
-TEST(PoolTest, ArenaDestroySharedPtrSkipsTypedDestructor)
+TEST(PoolTest, TokenAndHandleGetNullAfterPoolDeath)
 {
-    ArenaDtorProbe::destructions = 0;
-    std::shared_ptr<ArenaDtorProbe> ptr;
+    PoolLifetimeToken token;
+    PoolHandle handle;
     {
         Pool pool;
-        ptr = make_pool_shared<ArenaDtorProbe>(pool);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
-    } // ~Pool: mark_dead + free slabs; ~T not run by pool
-    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
-    ptr.reset(); // deleter sees !alive → no-op (still no ~T)
-    EXPECT_EQ(ArenaDtorProbe::destructions, 0);
-}
-
-
-TEST(PoolTest, ArenaDestroySharedPtrDeallocateNoops)
-{
-    std::shared_ptr<int> ptr;
-    {
-        Pool pool;
-        ptr = make_pool_shared<int>(pool, 7);
-        ASSERT_NE(ptr.get(), nullptr);
-        EXPECT_EQ(*ptr, 7);
-        EXPECT_EQ(pool.live_allocation_count(), 1u);
+        token = pool.lifetime_token();
+        handle = pool.handle();
+        EXPECT_EQ(token.get(), &pool);
+        EXPECT_EQ(handle.get(), &pool);
     }
-    ptr.reset(); // ~int trivial; PoolDeleter sees !alive → no-op
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+    EXPECT_EQ(handle.get(), nullptr);
 }
+
+
+TEST(PoolTest, ConcurrentTokenGetDuringPoolDeath)
+{
+    auto* pool = new Pool();
+    PoolLifetimeToken token = pool->lifetime_token();
+    PoolHandle handle = pool->handle();
+    handle = PoolHandle{};
+
+    std::atomic<bool> start{false};
+    std::thread observer([&] {
+        while (!start.load(std::memory_order_acquire))
+        {
+        }
+        for (int i = 0; i < 10000; ++i)
+        {
+            (void)token.get();
+            (void)token.alive();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    delete pool;
+    observer.join();
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+}
+
+
+TEST(ArenaTest, ConcurrentTokenGetDuringDispose)
+{
+    auto* arena = new Arena();
+    ArenaLifetimeToken token = arena->lifetime_token();
+
+    std::atomic<bool> start{false};
+    std::thread observer([&] {
+        while (!start.load(std::memory_order_acquire))
+        {
+        }
+        for (int i = 0; i < 10000; ++i)
+        {
+            (void)token.get();
+            (void)token.alive();
+        }
+    });
+
+    start.store(true, std::memory_order_release);
+    arena->dispose();
+    observer.join();
+    delete arena;
+
+    EXPECT_FALSE(token.alive());
+    EXPECT_EQ(token.get(), nullptr);
+}
+
+
+// Pool death order for shared owners is orderly: reset while the Pool is live
+// (OrderlySharedPtrRunsDestructor). Leftover shared_ptr after ~Pool is misuse.
 
 
 TEST(PoolTest, OrderlySharedPtrRunsDestructor)
@@ -1075,8 +1078,614 @@ TEST(PoolTest, OrderlySharedPtrRunsDestructor)
         auto ptr = make_pool_shared<ArenaDtorProbe>(pool);
         ASSERT_NE(ptr.get(), nullptr);
     }
-    EXPECT_EQ(ArenaDtorProbe::destructions, 1);
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
     EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, MakePoolSharedHasNoPoolDeleter)
+{
+    Pool pool;
+    auto ptr = make_pool_shared<int>(pool, 7);
+    ASSERT_NE(ptr.get(), nullptr);
+    EXPECT_EQ(std::get_deleter<PoolDeleter<int>>(ptr), nullptr);
+    ptr.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, MakePoolSharedWeakPtrKeepsAllocation)
+{
+    ArenaDtorProbe::destructions = 0;
+    Pool pool;
+    std::weak_ptr<ArenaDtorProbe> weak;
+    {
+        auto ptr = make_pool_shared<ArenaDtorProbe>(pool);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(pool.live_allocation_count(), 1u);
+        weak = ptr;
+    } // last shared_ptr: ~T runs; allocate_shared keeps the Pool block for weak_ptr
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+    weak.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+// =============================================================================
+// Arena peer (Phase 1 slice) — tracked deleters; dispose / reset with owners
+// =============================================================================
+
+// Moved from Pool ArenaDestroy* / MWL-7: dispose-with-owners lives on Arena.
+TEST(ArenaTest, DisposeSkipsTypedDestructorInDeleter)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    } // ~Arena → dispose; ~T not run
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+    ptr.reset(); // !alive → no-op
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+}
+
+
+TEST(ArenaTest, DisposeThenUniquePtrNoop)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> ptr;
+    Arena arena;
+    ptr = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(ptr.get_deleter().token.alive());
+    arena.dispose();
+    EXPECT_FALSE(ptr.get_deleter().token.alive());
+    EXPECT_FALSE(arena.is_alive());
+    ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+}
+
+
+TEST(ArenaTest, TwoUniquePtrsOrderlySiblingThenDispose)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> kept;
+    {
+        Arena arena;
+        kept = make_arena_unique<ArenaDtorProbe>(arena);
+        auto sibling = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(kept.get(), nullptr);
+        ASSERT_NE(sibling.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 2u);
+
+        sibling.reset(); // orderly free while alive → ~T
+        EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+        EXPECT_TRUE(kept.get_deleter().token.alive());
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+    EXPECT_FALSE(kept.get_deleter().token.alive());
+    kept.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+}
+
+
+TEST(ArenaTest, OrderlyUniquePtrRunsDestructor)
+{
+    ArenaDtorProbe::destructions = 0;
+    Arena arena;
+    {
+        auto ptr = make_arena_unique<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, FreemapFreeWhileAlive)
+{
+    Arena arena;
+    auto* a = arena.allocate(32);
+    auto* b = arena.allocate(32);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 2u);
+    arena.deallocate(a);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    EXPECT_TRUE(arena.try_deallocate(b));
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ResetStalesPriorTokensAndAllowsNewAllocs)
+{
+    ArenaDtorProbe::destructions = 0;
+    Arena arena;
+    unique_arena_ptr<ArenaDtorProbe> stale = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(stale.get_deleter().token.alive());
+    const std::uint64_t epoch0 = stale.get_deleter().token.epoch();
+
+    arena.reset();
+    EXPECT_TRUE(arena.is_alive());
+    EXPECT_FALSE(stale.get_deleter().token.alive());
+    EXPECT_EQ(stale.get_deleter().token.epoch(), epoch0);
+
+    stale.reset(); // stale epoch → no-op
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+
+    auto fresh = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(fresh.get_deleter().token.alive());
+    EXPECT_NE(fresh.get_deleter().token.epoch(), epoch0);
+    fresh.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 1);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ResetRetainCapacityKeepsMappedBlocks)
+{
+    // Grow a size class past the first Block, then reset — mapped capacity must
+    // stay warm (unlike rebuild-reset which destroyed slabs).
+    Arena arena;
+    std::vector<std::byte*> ptrs;
+    ptrs.reserve(512);
+    for (int i = 0; i < 512; ++i)
+    {
+        ptrs.push_back(arena.allocate(32));
+        ASSERT_NE(ptrs.back(), nullptr);
+    }
+    const auto before = arena.stats();
+    ASSERT_GT(before.live_allocations, 0u);
+    ASSERT_GT(before.retained_mapped_bytes, 0u);
+
+    arena.reset();
+
+    const auto after = arena.stats();
+    EXPECT_EQ(after.live_allocations, 0u);
+    EXPECT_EQ(after.retained_mapped_bytes, before.retained_mapped_bytes)
+        << "retain-capacity reset must keep warm Blocks";
+    EXPECT_GE(after.retained_hwm, before.retained_mapped_bytes);
+
+    // Fresh allocs reuse warm capacity; mapped bytes must not need a full rebuild.
+    auto* p = arena.allocate(32);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    EXPECT_EQ(arena.stats().retained_mapped_bytes, before.retained_mapped_bytes);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, ResetBumpsGenerationSoStaleRawFreeFails)
+{
+    Arena arena;
+    std::byte* p = arena.allocate(32);
+    ASSERT_NE(p, nullptr);
+    arena.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    // Header still in the warm Block, but generation bumped → fail closed.
+    EXPECT_THROW(arena.deallocate(p), std::invalid_argument);
+}
+
+
+TEST(ArenaTest, RejectsOversizedWithoutSlabProxy)
+{
+    Arena arena;
+    // Just over ladder max for default alignment must throw (no Proxy).
+    const std::size_t over = maxSizeClassUserBytes() + 1;
+    EXPECT_THROW(arena.allocate(over), std::out_of_range);
+    // At the cap still succeeds; Pool would still accept larger via Proxy.
+    auto* ok = arena.allocate(maxSizeClassUserBytes());
+    ASSERT_NE(ok, nullptr);
+    arena.deallocate(ok);
+    Pool pool;
+    std::byte* pool_over = nullptr;
+    EXPECT_NO_THROW(pool_over = pool.allocate(over));
+    ASSERT_NE(pool_over, nullptr);
+    pool.deallocate(pool_over);
+}
+
+
+TEST(ArenaTest, ResetRetainCapacityFasterThanReconstruct)
+{
+    // Soft CI smoke vs construct/destroy (not a calibrated SLA). Always log
+    // numbers for review; primary correctness is KeepMappedBlocks.
+    constexpr int kWarm = 256;
+    constexpr int kIters = 200;
+
+    auto grow = [](Arena& a) {
+        for (int i = 0; i < kWarm; ++i)
+        {
+            (void)a.allocate(64);
+        }
+    };
+
+    Arena retain;
+    grow(retain);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i)
+    {
+        grow(retain);
+        retain.reset();
+    }
+    const auto retain_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - t0)
+                               .count();
+
+    const auto t1 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIters; ++i)
+    {
+        Arena rebuilt;
+        grow(rebuilt);
+    }
+    const auto rebuild_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t1)
+                                .count();
+
+    const double ratio =
+        rebuild_ns > 0 ? static_cast<double>(retain_ns) / static_cast<double>(rebuild_ns)
+                       : 0.0;
+    RecordProperty("retain_ns", retain_ns);
+    RecordProperty("rebuild_ns", rebuild_ns);
+    RecordProperty("retain_over_rebuild", ratio);
+    std::cout << "[Arena reset bench] retain_ns=" << retain_ns
+              << " rebuild_ns=" << rebuild_ns << " ratio=" << ratio << '\n';
+
+    // Soft expectation: retain path should not be dramatically slower.
+    EXPECT_LT(retain_ns, rebuild_ns * 4)
+        << "retain_ns=" << retain_ns << " rebuild_ns=" << rebuild_ns;
+}
+
+
+TEST(ArenaTest, DisposeSharedPtrSkipsTypedDestructor)
+{
+    ArenaDtorProbe::destructions = 0;
+    std::shared_ptr<ArenaDtorProbe> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_shared<ArenaDtorProbe>(arena);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    }
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+    ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+}
+
+
+TEST(ArenaTest, DisposeSharedPtrDeallocateNoops)
+{
+    std::shared_ptr<int> ptr;
+    {
+        Arena arena;
+        ptr = make_arena_shared<int>(arena, 7);
+        ASSERT_NE(ptr.get(), nullptr);
+        EXPECT_EQ(*ptr, 7);
+        EXPECT_EQ(arena.live_allocation_count(), 1u);
+    }
+    ptr.reset(); // ~int trivial; ArenaDeleter sees !alive → no-op
+}
+
+
+TEST(ArenaTest, MultiArenaIndependentDispose)
+{
+    ArenaDtorProbe::destructions = 0;
+    unique_arena_ptr<ArenaDtorProbe> a_ptr;
+    unique_arena_ptr<ArenaDtorProbe> b_ptr;
+    {
+        Arena a;
+        Arena b;
+        a_ptr = make_arena_unique<ArenaDtorProbe>(a);
+        b_ptr = make_arena_unique<ArenaDtorProbe>(b);
+        a.dispose();
+        EXPECT_FALSE(a_ptr.get_deleter().token.alive());
+        EXPECT_TRUE(b_ptr.get_deleter().token.alive());
+    }
+    a_ptr.reset();
+    b_ptr.reset();
+    EXPECT_EQ(ArenaDtorProbe::destructions.load(), 0);
+}
+
+
+TEST(ArenaTest, LockPolicyParityWithPool)
+{
+    Arena arena_default;
+    Pool pool_default;
+    EXPECT_EQ(arena_default.lockPolicyName(), pool_default.lockPolicyName());
+    EXPECT_EQ(arena_default.isThreadSafe(), pool_default.isThreadSafe());
+
+    Arena arena_null(std::in_place_type<mlvlib::NullLock>);
+    Pool pool_null(std::in_place_type<mlvlib::NullLock>);
+    EXPECT_EQ(arena_null.lockPolicyName(), pool_null.lockPolicyName());
+    EXPECT_FALSE(arena_null.isThreadSafe());
+}
+
+
+TEST(ArenaTest, MakeArenaSharedArrayAndFill)
+{
+    Arena arena;
+    auto arr = make_arena_shared<int[]>(arena, 4);
+    ASSERT_NE(arr.get(), nullptr);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+    arr[0] = 1;
+    arr[3] = 4;
+    arr.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+
+    auto filled = make_arena_shared<int[]>(arena, 3, 7);
+    ASSERT_NE(filled.get(), nullptr);
+    EXPECT_EQ(filled[0], 7);
+    EXPECT_EQ(filled[1], 7);
+    EXPECT_EQ(filled[2], 7);
+    filled.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ArrayFactoriesRejectOverflowingCounts)
+{
+    Arena arena;
+    const std::size_t too_many =
+        std::numeric_limits<std::size_t>::max() / sizeof(int) + 1;
+
+    EXPECT_THROW((void)make_arena_unique<int[]>(arena, too_many),
+                 std::bad_array_new_length);
+    EXPECT_THROW((void)make_arena_shared<int[]>(arena, too_many),
+                 std::bad_array_new_length);
+    EXPECT_THROW((void)make_arena_shared<int[]>(arena, too_many, 0),
+                 std::bad_array_new_length);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, MakeArenaSharedCtorThrowReturnsSlot)
+{
+    struct ThrowOnConstruct
+    {
+        ThrowOnConstruct() { throw std::runtime_error("ThrowOnConstruct"); }
+    };
+
+    Arena arena;
+    EXPECT_THROW((void)make_arena_shared<ThrowOnConstruct>(arena),
+                 std::runtime_error);
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    auto* p = arena.allocate(sizeof(int), alignof(int));
+    ASSERT_NE(p, nullptr);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, MakeArenaSharedControlBlockThrowFreesOnce)
+{
+    Arena arena;
+    // Warm a size-class Block so the later factory does not grow storage
+    // before the shared_ptr control block.
+    auto* warm = arena.allocate(sizeof(int), alignof(int));
+    ASSERT_NE(warm, nullptr);
+    arena.deallocate(warm);
+
+    detail::arm_arena_test_failure(detail::ArenaTestFailPoint::shared_control_block);
+    EXPECT_THROW((void)make_arena_shared<int>(arena, 7), std::bad_alloc);
+    detail::clear_arena_test_failure();
+
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    auto again = make_arena_shared<int>(arena, 9);
+    ASSERT_NE(again.get(), nullptr);
+    EXPECT_EQ(*again, 9);
+    again.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ConstructorReleasesControlBlockIfEngineThrows)
+{
+    detail::arm_arena_test_failure(detail::ArenaTestFailPoint::engine_construct);
+    EXPECT_THROW((void)Arena{}, std::bad_alloc);
+    detail::clear_arena_test_failure();
+
+    Arena arena;
+    auto* p = arena.allocate(16);
+    ASSERT_NE(p, nullptr);
+    arena.deallocate(p);
+}
+
+
+TEST(ArenaTest, ResetLiveHwmIgnoresAbandonedAllocations)
+{
+    ASSERT_TRUE(kPoolCountersEnabled);
+    Arena arena;
+    auto* first = arena.allocate(16);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(arena.stats().live_hwm, 1u);
+    EXPECT_EQ(arena.stats().alloc_ok, 1u);
+    EXPECT_EQ(arena.stats().free_ok, 0u);
+
+    arena.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    ArenaStats after_reset = arena.stats();
+    EXPECT_EQ(after_reset.alloc_ok, 1u);
+    EXPECT_EQ(after_reset.free_ok, 0u);
+    EXPECT_EQ(after_reset.live_hwm, 1u);
+
+    auto* second = arena.allocate(16);
+    ASSERT_NE(second, nullptr);
+    ArenaStats after_second = arena.stats();
+    EXPECT_EQ(after_second.live_allocations, 1u);
+    EXPECT_EQ(after_second.alloc_ok, 2u);
+    EXPECT_EQ(after_second.free_ok, 0u);
+    EXPECT_EQ(after_second.live_hwm, 1u);
+    arena.deallocate(second);
+}
+
+
+TEST(ArenaTest, WrongDomainOversizedPoolFreeRestoresHeader)
+{
+    Pool pool;
+    Arena arena;
+    const std::size_t over = maxSizeClassUserBytes() + 1;
+    std::byte* p = pool.allocate(over);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+
+    EXPECT_FALSE(arena.try_deallocate(p));
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+    EXPECT_NO_THROW(pool.deallocate(p));
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ArenaAllocatorOversizeThrowsBadAlloc)
+{
+    Arena arena;
+    ArenaAllocator<int> alloc(arena);
+    const std::size_t over_elems =
+        maxSizeClassUserBytes(alignof(int)) / sizeof(int) + 1;
+    EXPECT_THROW((void)alloc.allocate(over_elems), std::bad_alloc);
+}
+
+
+TEST(ArenaTest, TypedAlignBelowMinIsClamped)
+{
+    Arena arena;
+    auto c = make_arena_unique<char>(arena, 'x');
+    ASSERT_NE(c.get(), nullptr);
+    EXPECT_EQ(*c, 'x');
+    c.reset();
+
+    ArenaAllocator<char> alloc(arena);
+    char* p = alloc.allocate(4);
+    ASSERT_NE(p, nullptr);
+    alloc.deallocate(p, 4);
+
+    EXPECT_THROW((void)arena.allocate(8, 1), std::invalid_argument);
+    EXPECT_THROW((void)arena.allocate(8, 2), std::invalid_argument);
+}
+
+
+TEST(ArenaTest, ArrayUniqueHandleAssignAndSwap)
+{
+    Arena arena;
+    unique_arena_ptr<int[]> empty;
+    EXPECT_EQ(empty.get(), nullptr);
+
+    auto x = make_arena_unique<int[]>(arena, 2);
+    auto y = make_arena_unique<int[]>(arena, 3);
+    ASSERT_NE(x.get(), nullptr);
+    ASSERT_NE(y.get(), nullptr);
+    x[0] = 10;
+    x[1] = 11;
+    y[0] = 20;
+    y[2] = 22;
+    EXPECT_EQ(arena.live_allocation_count(), 2u);
+
+    x = std::move(y);
+    EXPECT_EQ(y.get(), nullptr);
+    ASSERT_NE(x.get(), nullptr);
+    EXPECT_EQ(x[0], 20);
+    EXPECT_EQ(x[2], 22);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+
+    empty.swap(x);
+    EXPECT_EQ(x.get(), nullptr);
+    ASSERT_NE(empty.get(), nullptr);
+    EXPECT_EQ(empty[0], 20);
+    EXPECT_EQ(empty[2], 22);
+    empty.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
+{
+    Arena arena;
+    ArenaAllocator<int> alloc(arena);
+    std::vector<int, ArenaAllocator<int>> v(alloc);
+    for (int i = 0; i < 50; ++i)
+    {
+        v.push_back(i);
+    }
+    ASSERT_EQ(v.size(), 50u);
+    EXPECT_EQ(v.front(), 0);
+    EXPECT_EQ(v.back(), 49);
+    v.clear();
+    v.shrink_to_fit();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+TEST(ArenaMemoryResourceTest, AllocateDeallocateRoundTrip)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+
+    // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks) — paired deallocate below
+    void* p = resource.allocate(128, 8);
+    ASSERT_NE(p, nullptr);
+    resource.deallocate(p, 128, 8);
+}
+
+
+TEST(ArenaMemoryResourceTest, IsEqualSameControlAndEpoch)
+{
+    Arena a;
+    Arena b;
+    ArenaMemoryResource ra(a);
+    ArenaMemoryResource ra2(a);
+    ArenaMemoryResource rb(b);
+    EXPECT_TRUE(ra.is_equal(ra2));
+    EXPECT_FALSE(ra.is_equal(rb));
+
+    a.reset();
+    ArenaMemoryResource ra_after(a);
+    EXPECT_FALSE(ra.is_equal(ra_after)); // epoch bumped
+}
+
+
+TEST(ArenaMemoryResourceTest, PmrVectorBasicUse)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+    std::pmr::vector<int> v{&resource};
+    for (int i = 0; i < 100; ++i)
+    {
+        v.push_back(i);
+    }
+    ASSERT_EQ(v.size(), 100u);
+    EXPECT_EQ(v.front(), 0);
+    EXPECT_EQ(v.back(), 99);
+    v.clear();
+}
+
+
+// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
+TEST(ArenaMemoryResourceTest, DisposeAllocateThrowsDeallocateNoops)
+{
+    void* dangling = nullptr;
+    ArenaMemoryResource resource{[&] {
+        Arena arena;
+        ArenaMemoryResource live(arena);
+        dangling = live.allocate(32, 8);
+        EXPECT_NE(dangling, nullptr);
+        return ArenaMemoryResource(arena.lifetime_token());
+    }()};
+
+    EXPECT_THROW((void)resource.allocate(32, 8), std::bad_alloc);
+    EXPECT_NO_THROW(resource.deallocate(dangling, 32, 8));
+}
+// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+
+TEST(ArenaMemoryResourceTest, OversizedMapsToBadAlloc)
+{
+    Arena arena;
+    ArenaMemoryResource resource(arena);
+    // Cap is alignment-dependent (default new align is often 16; request is 8).
+    constexpr std::size_t align = 8;
+    const std::size_t over = maxSizeClassUserBytes(align) + 1;
+    EXPECT_THROW((void)resource.allocate(over, align), std::bad_alloc);
 }
 
 
@@ -1829,6 +2438,57 @@ TEST(PoolTest, Align8CompactDeallocateRejectsForgedHeader)
 }
 
 
+TEST(PoolAllocatorTest, AllocateAfterPoolDeathThrows)
+{
+    PoolLifetimeToken token;
+    {
+        Pool pool;
+        token = pool.lifetime_token();
+        PoolAllocator<int> live(pool);
+        int* p = live.allocate(1);
+        ASSERT_NE(p, nullptr);
+        live.deallocate(p, 1);
+    }
+    PoolAllocator<int> dead(token);
+    EXPECT_EQ(dead.pool(), nullptr);
+    EXPECT_THROW((void)dead.allocate(1), std::bad_alloc);
+}
+
+
+TEST(PoolDeathTest, AllocatorDeallocateFromDeadTokenAborts)
+{
+    EXPECT_DEATH(
+        {
+            PoolLifetimeToken token;
+            {
+                Pool pool;
+                token = pool.lifetime_token();
+            }
+            PoolAllocator<int> dead(token);
+            alignas(alignof(int)) int dummy{};
+            dead.deallocate(&dummy, 1);
+        },
+        "Pool misuse");
+}
+
+
+TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
+{
+    // Release leftover unique drop prints "Pool misuse" and aborts.
+    // ASan may terminate first with stack-use-after-scope on the dangling Pool*.
+    EXPECT_DEATH(
+        {
+            unique_pool_ptr<int> ptr;
+            {
+                Pool pool;
+                ptr = make_pool_unique<int>(pool, 7);
+            } // ~Pool while the unique handle remains
+            ptr.reset();
+        },
+        "Pool misuse|stack-use-after-scope");
+}
+
+
 TEST(PoolAllocatorTest, DeallocateIsNoexcept)
 {
     Pool pool;
@@ -1890,27 +2550,38 @@ TEST(PoolMemoryResourceTest, PmrVectorBasicUse)
 }
 
 
-// NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
-// Intentional cross-scope pointer: allocate under a live Pool, then
-// deallocate via a dead-token resource after the Pool is destroyed.
-TEST(PoolMemoryResourceTest, ArenaAllocateThrowsDeallocateNoops)
+TEST(PoolMemoryResourceTest, AllocateAfterPoolDeathThrows)
 {
-    void* dangling = nullptr;
-    PoolMemoryResource resource{[&] {
+    PoolLifetimeToken token;
+    {
         Pool pool;
+        token = pool.lifetime_token();
         PoolMemoryResource live(pool);
-        dangling = live.allocate(32, 8);
-        EXPECT_NE(dangling, nullptr);
-        return PoolMemoryResource(pool.lifetime_token());
-    }()};
-
-    // Pool already destroyed; token observes !alive.
-    EXPECT_THROW((void)resource.allocate(32, 8), std::bad_alloc);
-
-    // deallocate must not throw / abort when the domain is dead.
-    EXPECT_NO_THROW(resource.deallocate(dangling, 32, 8));
+        void* p = live.allocate(32, 8);
+        ASSERT_NE(p, nullptr);
+        live.deallocate(p, 32, 8);
+    }
+    PoolMemoryResource dead(token);
+    EXPECT_EQ(dead.pool(), nullptr);
+    EXPECT_THROW((void)dead.allocate(32, 8), std::bad_alloc);
 }
-// NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+
+TEST(PoolDeathTest, MemoryResourceDeallocateFromDeadTokenAborts)
+{
+    EXPECT_DEATH(
+        {
+            PoolLifetimeToken token;
+            {
+                Pool pool;
+                token = pool.lifetime_token();
+            }
+            PoolMemoryResource dead(token);
+            alignas(8) std::byte dummy[32]{};
+            dead.deallocate(dummy, 32, 8);
+        },
+        "Pool misuse");
+}
 
 
 TEST(PoolMemoryResourceTest, MaxAlignSucceedsOversizeAlignThrows)
@@ -2100,6 +2771,39 @@ TEST(PoolTest, uniquePoolPtr)
 }
 
 
+TEST(PoolTest, ArrayUniqueHandleAssignAndSwap)
+{
+    Pool pool;
+    unique_pool_ptr<int[]> empty;
+    EXPECT_EQ(empty.get(), nullptr);
+
+    auto x = make_pool_unique<int[]>(pool, 2);
+    auto y = make_pool_unique<int[]>(pool, 3);
+    ASSERT_NE(x.get(), nullptr);
+    ASSERT_NE(y.get(), nullptr);
+    x[0] = 10;
+    x[1] = 11;
+    y[0] = 20;
+    y[2] = 22;
+    EXPECT_EQ(pool.live_allocation_count(), 2u);
+
+    x = std::move(y);
+    EXPECT_EQ(y.get(), nullptr);
+    ASSERT_NE(x.get(), nullptr);
+    EXPECT_EQ(x[0], 20);
+    EXPECT_EQ(x[2], 22);
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+
+    empty.swap(x);
+    EXPECT_EQ(x.get(), nullptr);
+    ASSERT_NE(empty.get(), nullptr);
+    EXPECT_EQ(empty[0], 20);
+    EXPECT_EQ(empty[2], 22);
+    empty.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
 // Throws on the Nth successful live object when constructed == throw_at.
 // alignas(8): Pool::allocate requires alignment in [4, 128]; empty types are
 // often alignof 1 and would hit the alignment check before the ctor path.
@@ -2122,6 +2826,40 @@ struct alignas(8) ThrowOnNthConstruct
         --live;
     }
 };
+
+
+TEST(PoolTest, UniqueArrayRejectsOverflowingCounts)
+{
+    Pool pool;
+    const std::size_t too_many =
+        std::numeric_limits<std::size_t>::max() / sizeof(int) + 1;
+    EXPECT_THROW((void)make_pool_unique<int[]>(pool, too_many),
+                 std::bad_array_new_length);
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
+TEST(PoolTest, TypedAlignBelowMinIsClamped)
+{
+    Pool pool;
+    auto c = make_pool_unique<char>(pool, 'y');
+    ASSERT_NE(c.get(), nullptr);
+    EXPECT_EQ(*c, 'y');
+    c.reset();
+
+    auto shared_bytes = make_pool_shared<char[]>(pool, 4);
+    ASSERT_NE(shared_bytes.get(), nullptr);
+    shared_bytes[0] = 'a';
+    shared_bytes.reset();
+
+    PoolAllocator<char> alloc(pool);
+    char* p = alloc.allocate(4);
+    ASSERT_NE(p, nullptr);
+    alloc.deallocate(p, 4);
+
+    EXPECT_THROW((void)pool.allocate(8, 1), std::invalid_argument);
+    EXPECT_THROW((void)pool.allocate(8, 2), std::invalid_argument);
+}
 
 
 TEST(PoolTest, uniquePoolPtrArrayStrongExceptionSafety)
@@ -2738,6 +3476,58 @@ TYPED_TEST(LockPolicyTest, ThreadedChurnWhenThreadSafe)
         th.join();
     }
     EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+// Phase 1.7: lock-policy MT parity for Arena (slice 1 only checked name/safety flags).
+TYPED_TEST(LockPolicyTest, ArenaThreadedChurnWhenThreadSafe)
+{
+    using Lock = TypeParam;
+    if constexpr (!mlvlib::lock_traits<Lock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "Lock policy '" << mlvlib::lock_traits<Lock>::name
+                     << "' is not thread-safe";
+    }
+
+    Arena arena(std::in_place_type<Lock>);
+    const std::size_t kThreads = spa_mt_torture::configuredTestThreads();
+    ASSERT_GT(kThreads, 0u);
+    constexpr int kPairsPerThread = 2000;
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t)
+    {
+        threads.emplace_back([&arena, t]() {
+            std::mt19937 gen(static_cast<std::uint32_t>(0xA7E11Au + t * 991u));
+            std::uniform_int_distribution<std::size_t> size_dist(16, 512);
+
+            std::vector<std::byte*> live;
+            live.reserve(128);
+            for (int i = 0; i < kPairsPerThread; ++i)
+            {
+                std::byte* p = arena.allocate(size_dist(gen));
+                ASSERT_NE(p, nullptr);
+                live.push_back(p);
+                if (live.size() >= 64)
+                {
+                    const std::size_t idx = gen() % live.size();
+                    arena.deallocate(live[idx]);
+                    live[idx] = live.back();
+                    live.pop_back();
+                }
+            }
+            for (std::byte* p : live)
+            {
+                arena.deallocate(p);
+            }
+        });
+    }
+
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
 }
 
 TEST(LockPolicyLayoutTest, DefaultPolicyAndEmptyLockOptimization)
@@ -5075,6 +5865,558 @@ TEST(PoolApiBoundaryTest, NullLockPrivatePoolPerThreadIsolation)
     {
         EXPECT_EQ(pools[i]->live_allocation_count(), 0u) << "pool " << i;
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 1.7 — Multi-Arena / MT lock-policy stress (beyond slice 1)
+// Mirrors PoolApiBoundary MT scenarios; sizes stay within ladder max (no Proxy).
+// ---------------------------------------------------------------------------
+
+TEST(ArenaApiBoundaryTest, MultiThreadPublicApiChurn)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    Arena arena;
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+    constexpr int kOps = 1500;
+
+    FailState fail;
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0xA7E1Cu));
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(t + 1);
+
+                std::vector<LiveTagged> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps; ++i)
+                {
+                    if (!fail.ok())
+                    {
+                        break;
+                    }
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t max_bytes = maxSizeClassUserBytes(align);
+                        std::uniform_int_distribution<std::size_t> size_dist(
+                            1, max_bytes > 1 ? max_bytes : 1);
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = arena.allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("arena allocate returned null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveTagged{p, size, tag});
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveTagged item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("arena sentinel mismatch before free");
+                            break;
+                        }
+                        if (!arena.try_deallocate(item.ptr))
+                        {
+                            fail.record("arena try_deallocate failed for live pointer");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+                }
+                for (const LiveTagged& item : live)
+                {
+                    if (!arena.try_deallocate(item.ptr))
+                    {
+                        fail.record("arena drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+    (void)arena.trim(1);
+}
+
+
+TEST(ArenaApiBoundaryTest, ConcurrentTrimWhileAllocating)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    Arena arena;
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+
+    FailState fail;
+    std::atomic<bool> stop{false};
+    std::thread trimmer([&]() {
+        while (!stop.load(std::memory_order_relaxed) && fail.ok())
+        {
+            (void)arena.trim(1);
+            std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0xB0A7Au));
+                const auto tag = static_cast<std::uint8_t>(0x40 + t);
+                for (int round = 0; round < 40 && fail.ok(); ++round)
+                {
+                    std::vector<LiveTagged> batch;
+                    batch.reserve(64);
+                    for (int i = 0; i < 64; ++i)
+                    {
+                        const std::size_t size = 48 + (gen() % 200);
+                        std::byte* p = arena.allocate(size, 16);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % 16u) != 0u)
+                        {
+                            fail.record("arena allocate null/misaligned under trim");
+                            return;
+                        }
+                        paintSentinel(p, size, tag);
+                        batch.push_back(LiveTagged{p, size, tag});
+                    }
+                    shuffleInPlace(batch, gen);
+                    for (const LiveTagged& item : batch)
+                    {
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("arena sentinel mismatch under concurrent trim");
+                            return;
+                        }
+                        arena.deallocate(item.ptr);
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    trimmer.join();
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
+// Four adjacent stack Arenas + N workers; wrong-arena try_deallocate fail-closed;
+// rotating trim. Arena-specific: sizes capped to ladder max.
+TEST(ArenaApiBoundaryTest, FourArenaMultiThreadDomainIsolation)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    constexpr std::size_t kArenas = 4;
+    Arena arenas[kArenas];
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+    constexpr int kOps = 1200;
+
+    struct LiveAcrossArena
+    {
+        std::size_t arena_id{0};
+        std::byte* ptr{nullptr};
+        std::size_t size{0};
+        std::uint8_t tag{0};
+    };
+
+    FailState fail;
+    std::atomic<bool> stop_trim{false};
+    std::thread trimmer([&]() {
+        std::size_t rotating = 0;
+        while (!stop_trim.load(std::memory_order_relaxed) && fail.ok())
+        {
+            (void)arenas[rotating % kArenas].trim(1);
+            ++rotating;
+            std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                std::mt19937 gen(threadSeed(t, 0x4A7E1u));
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(0x10 + t);
+
+                std::vector<LiveAcrossArena> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps && fail.ok(); ++i)
+                {
+                    const std::size_t arena_id =
+                        ((gen() & 1u) != 0u) ? ((t + static_cast<std::size_t>(i)) % kArenas)
+                                             : (gen() % kArenas);
+
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t max_bytes = maxSizeClassUserBytes(align);
+                        std::uniform_int_distribution<std::size_t> size_dist(
+                            1, max_bytes > 1 ? max_bytes : 1);
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = arenas[arena_id].allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("multi-arena allocate null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveAcrossArena{arena_id, p, size, tag});
+
+                        if (!live.empty() && (gen() % 17u) == 0u)
+                        {
+                            const LiveAcrossArena& probe = live[gen() % live.size()];
+                            const std::size_t wrong =
+                                (probe.arena_id + 1u + (gen() % (kArenas - 1u))) % kArenas;
+                            if (arenas[wrong].try_deallocate(probe.ptr))
+                            {
+                                fail.record("wrong-arena try_deallocate unexpectedly succeeded");
+                                return;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveAcrossArena item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("multi-arena sentinel mismatch before free");
+                            break;
+                        }
+                        if (!arenas[item.arena_id].try_deallocate(item.ptr))
+                        {
+                            fail.record("matching-arena try_deallocate failed");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+                }
+                for (const LiveAcrossArena& item : live)
+                {
+                    if (!checkSentinel(item.ptr, item.size, item.tag))
+                    {
+                        fail.record("multi-arena sentinel mismatch on drain");
+                        break;
+                    }
+                    if (!arenas[item.arena_id].try_deallocate(item.ptr))
+                    {
+                        fail.record("multi-arena drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    stop_trim.store(true, std::memory_order_relaxed);
+    trimmer.join();
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    if (fail.ok())
+    {
+        for (std::size_t i = 0; i < kArenas; ++i)
+        {
+            EXPECT_EQ(arenas[i].live_allocation_count(), 0u) << "arena " << i;
+        }
+    }
+}
+
+
+// N NullLock private Arenas — thread i only touches arenas[i], all concurrent.
+TEST(ArenaApiBoundaryTest, NullLockPrivateArenaPerThreadIsolation)
+{
+    using namespace spa_mt_torture;
+    const std::size_t n = configuredTestThreads();
+    ASSERT_GT(n, 0u);
+    constexpr int kOps = 1500;
+
+    std::vector<std::unique_ptr<Arena>> arenas;
+    arenas.reserve(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        arenas.push_back(std::make_unique<Arena>(std::in_place_type<mlvlib::NullLock>));
+        ASSERT_FALSE(arenas.back()->isThreadSafe());
+        EXPECT_EQ(arenas.back()->lockPolicyName(), mlvlib::lock_traits<mlvlib::NullLock>::name);
+    }
+
+    FailState fail;
+    std::vector<std::thread> threads;
+    threads.reserve(n);
+    for (std::size_t t = 0; t < n; ++t)
+    {
+        threads.emplace_back([&, t]() {
+            try
+            {
+                Arena& arena = *arenas[t];
+                std::mt19937 gen(threadSeed(t, 0xA011Au));
+                std::uniform_int_distribution<int> align_pick(0, 4);
+                static constexpr std::size_t kAligns[] = {8, 16, 32, 64, 128};
+                const auto tag = static_cast<std::uint8_t>(0x80 + (t & 0x7Fu));
+
+                std::vector<LiveTagged> live;
+                live.reserve(64);
+                for (int i = 0; i < kOps && fail.ok(); ++i)
+                {
+                    const bool do_alloc =
+                        live.empty() || ((gen() & 3u) != 0u) || live.size() < 8;
+                    if (do_alloc)
+                    {
+                        const std::size_t align = kAligns[align_pick(gen)];
+                        const std::size_t max_bytes = maxSizeClassUserBytes(align);
+                        std::uniform_int_distribution<std::size_t> size_dist(
+                            1, max_bytes > 1 ? max_bytes : 1);
+                        const std::size_t size = size_dist(gen);
+                        std::byte* p = arena.allocate(size, align);
+                        if (p == nullptr ||
+                            (reinterpret_cast<std::uintptr_t>(p) % align) != 0u)
+                        {
+                            fail.record("NullLock private arena allocate null or misaligned");
+                            break;
+                        }
+                        paintSentinel(p, size, tag);
+                        live.push_back(LiveTagged{p, size, tag});
+                    }
+                    else
+                    {
+                        const std::size_t idx = gen() % live.size();
+                        LiveTagged item = live[idx];
+                        if (!checkSentinel(item.ptr, item.size, item.tag))
+                        {
+                            fail.record("NullLock private arena sentinel mismatch before free");
+                            break;
+                        }
+                        if (!arena.try_deallocate(item.ptr))
+                        {
+                            fail.record("NullLock private arena try_deallocate failed");
+                            break;
+                        }
+                        live[idx] = live.back();
+                        live.pop_back();
+                    }
+
+                    if ((i % 64) == 0)
+                    {
+                        (void)arena.trim(1);
+                    }
+                }
+                for (const LiveTagged& item : live)
+                {
+                    if (!checkSentinel(item.ptr, item.size, item.tag))
+                    {
+                        fail.record("NullLock private arena sentinel mismatch on drain");
+                        break;
+                    }
+                    if (!arena.try_deallocate(item.ptr))
+                    {
+                        fail.record("NullLock private arena drain try_deallocate failed");
+                        break;
+                    }
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        EXPECT_EQ(arenas[i]->live_allocation_count(), 0u) << "arena " << i;
+    }
+}
+
+
+// Arena-specific: concurrent reset bumps epoch; outstanding unique_arena_ptrs no-op;
+// fresh allocs after barrier still succeed. Workers pause across reset (no UAF).
+TEST(ArenaApiBoundaryTest, ConcurrentResetEpochWithTrackedDeleters)
+{
+    if constexpr (!mlvlib::lock_traits<DefaultSlabLock>::is_thread_safe)
+    {
+        GTEST_SKIP() << "DefaultSlabLock (" << mlvlib::lock_traits<DefaultSlabLock>::name
+                     << ") is not thread-safe";
+    }
+
+    using namespace spa_mt_torture;
+    Arena arena;
+    const std::size_t workers = configuredTestThreads();
+    ASSERT_GT(workers, 0u);
+    constexpr int kPhases = 8;
+    constexpr int kAllocsPerPhase = 64;
+
+    FailState fail;
+    std::atomic<std::size_t> phase{0};
+    std::atomic<std::size_t> arrived{0};
+    std::atomic<std::size_t> released{0};
+
+    auto barrier = [&](std::size_t target_phase) {
+        arrived.fetch_add(1, std::memory_order_acq_rel);
+        while (phase.load(std::memory_order_acquire) < target_phase)
+        {
+            if (!fail.ok())
+            {
+                return;
+            }
+            std::this_thread::yield();
+        }
+        released.fetch_add(1, std::memory_order_acq_rel);
+    };
+
+    std::thread resetter([&]() {
+        try
+        {
+            for (int p = 0; p < kPhases; ++p)
+            {
+                while (arrived.load(std::memory_order_acquire) < workers * static_cast<std::size_t>(p + 1) &&
+                       fail.ok())
+                {
+                    std::this_thread::yield();
+                }
+                if (!fail.ok())
+                {
+                    break;
+                }
+                // All workers have dropped their phase-p ptrs (or will no-op after reset).
+                arena.reset();
+                phase.fetch_add(1, std::memory_order_release);
+                while (released.load(std::memory_order_acquire) <
+                           workers * static_cast<std::size_t>(p + 1) &&
+                       fail.ok())
+                {
+                    std::this_thread::yield();
+                }
+            }
+        }
+        catch (const std::exception& ex)
+        {
+            fail.record(ex);
+        }
+    });
+
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (std::size_t t = 0; t < workers; ++t)
+    {
+        (void)t;
+        threads.emplace_back([&]() {
+            try
+            {
+                for (int p = 0; p < kPhases && fail.ok(); ++p)
+                {
+                    std::vector<unique_arena_ptr<ArenaDtorProbe>> held;
+                    held.reserve(kAllocsPerPhase);
+                    for (int i = 0; i < kAllocsPerPhase; ++i)
+                    {
+                        held.push_back(make_arena_unique<ArenaDtorProbe>(arena));
+                        if (!held.back())
+                        {
+                            fail.record("make_arena_unique failed under MT reset stress");
+                            return;
+                        }
+                    }
+                    // Drop owners before reset so ~T runs while alive; leftover
+                    // would no-op after epoch bump (covered by slice-1 dispose tests).
+                    held.clear();
+                    barrier(static_cast<std::size_t>(p + 1));
+                }
+            }
+            catch (const std::exception& ex)
+            {
+                fail.record(ex);
+            }
+        });
+    }
+
+    for (auto& th : threads)
+    {
+        th.join();
+    }
+    resetter.join();
+
+    EXPECT_TRUE(fail.ok()) << fail.msg;
+    EXPECT_TRUE(arena.is_alive());
+    auto fresh = make_arena_unique<ArenaDtorProbe>(arena);
+    ASSERT_TRUE(fresh);
+    EXPECT_TRUE(fresh.get_deleter().token.alive());
+    fresh.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
 }
 
 
