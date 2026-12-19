@@ -44,7 +44,7 @@ to weaken them.
 - [Choosing a memory strategy](#choosing-a-memory-strategy)
 - [Terminology](#terminology)
 - [Further reading](#further-reading)
-- Short ownership path: [learning/](learning/) (L01–L05, including L04a Arena)
+- Short ownership path: [learning/](learning/) (L01–L05, including L04a and L04b)
 
 ---
 
@@ -56,7 +56,8 @@ Suggested path:
 2. **This doc** — build intuition for the moving parts  
 3. Optional short tour: [learning/](learning/) — prologue + ownership
    foundations (L00, then RAII → unique → shared → Pool deleters → Arena
-   tracked deleters → throw-safe factories) with diagrams  
+   tracked deleters → post-destroy Arena owners → throw-safe factories)
+   with diagrams  
 4. [API.md](API.md) — call the types correctly  
 5. [IMPLEMENTATION.md](IMPLEMENTATION.md) — invariants and trade-offs when you
    change or audit the code  
@@ -164,7 +165,7 @@ After you pick Pool or Arena, pick **where the Pool or Arena object lives**.
 | | **Stack / scope** | **Heap** |
 |--|-------------------|----------|
 | **Pool** | `Pool pool;` in a function, handler, or member. Scope exit (or the enclosing object’s destructor) runs `~Pool` after `make_pool_unique<Type>` results and other Pool allocations are gone. | `PoolHandle::create()` when the Pool object must outlive any one stack frame. The heap Pool retires when the last handle drops **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
-| **Arena** | `Arena arena;` in a function or phase scope. `~Arena`, `dispose`, or `reset` runs when that scope or phase ends. Leftover `make_arena_unique<Type>` results may outlive the Arena object. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object lives outside one stack frame. The caller still disposes or destroys the Arena object. |
+| **Arena** | `Arena arena;` in a function or phase scope. `~Arena`, `dispose`, or `reset` runs when that scope or phase ends. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object; destroying those handles is rescued, using the objects is not. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object lives outside one stack frame. The caller still disposes or destroys the Arena object. |
 
 Stack/scope is the default whenever a C++ scope already matches the **domain
 object** lifetime. Heap is for sharing the Pool or Arena object across calls,
@@ -769,8 +770,9 @@ remain is misuse. Dispose rescue lives only on Arena.
 
 **Takeaway:** pair every allocation with RAII; use **Pool** when the Pool object
 outlives `make_pool_unique<Type>` results, **Arena** when quick
-teardown-and-dispose (with leftover `make_arena_unique<Type>` results) is the
-job. Both are valid production APIs and teaching surfaces.
+teardown-and-dispose (with leftover `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results) is the job. Both are valid production APIs
+and teaching surfaces.
 
 ### Finalization vs reclamation
 
@@ -794,9 +796,11 @@ disposed object observing another during skipped finalization — there is no
 destruction order.
 
 `ArenaDeleter` is **stateful** (it holds an `ArenaLifetimeToken`). That pin cost sits
-only on Arena — the product place where dispose while `make_arena_unique<Type>`
-results still exist is supported. See also
-[allocator-comparison-matrix.md — post-destroy smart pointers](allocator-comparison-matrix.md#smart-pointers-outlive-domain-dispose).
+only on Arena — the product place where dispose while `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results still exist is supported. Destroying those
+leftover handles is rescued; using the objects after dispose is not. See also
+[allocator-comparison-matrix.md — post-destroy smart pointers](allocator-comparison-matrix.md#smart-pointers-outlive-domain-dispose)
+and [L04b](learning/L04b-post-destroy-arena-owners.md).
 
 ### Destroying delete (future, type-local)
 
@@ -988,7 +992,7 @@ Start with [Pool vs Arena use cases](#pool-vs-arena-use-cases): pick **Pool** or
 | General-purpose alloc/free; no special lifetime story | `new` / `delete`, `std::allocator`, containers as usual | Highly tuned; zero maintenance in *your* code |
 | STL containers with a shared runtime resource; stack buffers; easy composition | `std::pmr` (`monotonic_buffer_resource`, `synchronized_pool_resource` / `unsynchronized_pool_resource`, custom `memory_resource`) | Value-based allocators; virtual dispatch is usually cheap vs allocation itself |
 | Long-lived namespace(s); concurrent churn; size-class recycle; RAII / STL; **`make_pool_unique<Type>` results die before the Pool object** | **`spallocator::Pool`** — stack/scope `Pool pool;`, or heap `PoolHandle::create()` / `unique_ptr<Pool>` | Size-class slabs + large fallback + `make_pool_*` / `PoolAllocator` |
-| Phase / scratch; allocate then **dispose** (`make_arena_unique<Type>` results may outlive the Arena object); freemap free OK while alive; **size-class only** | **`spallocator::Arena`** — stack/scope `Arena arena;`, or heap `unique_ptr<Arena>` | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
+| Phase / scratch; allocate then **dispose** (`make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object; handle destruction is rescued); freemap free OK while alive; **size-class only** | **`spallocator::Arena`** — stack/scope `Arena arena;`, or heap `unique_ptr<Arena>` | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
 | Bounded phase; allocate forward; almost no individual free; visit-order pack | **BumpArena** (**deferred**) | Monotonic cursor — not this slab-backed Arena. Prefer Arena (above) when size-class recycle + dispose rescue matter |
 
 If profiling cannot show a win over the standard library (or over `std::pmr`
@@ -1042,7 +1046,7 @@ Locked stack: **Pool** → **Slab** (size-class engine) → **Block** (mapped ch
 
 ## Further reading
 
-- [learning/](learning/) — short ownership path (L01–L05, including L04a Arena) with diagrams  
+- [learning/](learning/) — short ownership path (L01–L05, including L04a and L04b) with diagrams  
 - [terminology-glossary.md](terminology-glossary.md) — locked Pool / Slab / Block / Slot vocabulary  
 - [allocator-comparison-matrix.md](allocator-comparison-matrix.md) — GP heaps / bump arenas vs Pool/Slab domain (research note)  
 - Patrice Roy - *C++ Memory Management* (Packt, 2025), especially Ch. 10

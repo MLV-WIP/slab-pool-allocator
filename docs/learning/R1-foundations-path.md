@@ -15,6 +15,7 @@ on a custom domain.
 | 3 | [L03 — Sharing isn’t free](L03-shared-ownership.md) | Shared responsibility + control block |
 | 4 | [L04 — delete is just the default last rite](L04-custom-deleters.md) | Pool: finalize then reclaim; owners die first |
 | 4a | [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md) | Tracked deleters; dispose with outstanding owners |
+| 4b | [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md) | Arena handle-after-dispose is uncommon; using the object is still invalid |
 | 5 | [L05 — What must already be gone?](L05-exception-safety.md) | Array factories encode the strong guarantee |
 
 ## How the path compounds
@@ -29,6 +30,8 @@ on a custom domain.
 4a. **Arena dispose** — tracked deleters belong to **Arena**. The Arena object
    may die while leftover handles remain; those deleters no-op. Domain object
    scope is the Arena; allocation scope is what lives in it.
+4b. **Uncommon contract** — leftover Arena handles may be destroyed after
+   dispose. Using the object is still invalid. Pool does not offer this.
 5. **Throw-safe factories** — the strong guarantee encoded once, not reinvented
    at every call site.
 
@@ -48,6 +51,7 @@ If the happy path is a raw pointer, every caller reinvents the path. Factories
 | L03 Shared | Meyers *Effective Modern C++* Item 19 (then 21, 20) · CCS Item 13 |
 | L04 Deleters | Meyers *EMC++* Items 18–19 · Roy Ch. 11 (deferred reclaim) · *Effective C++* Item 14 |
 | L04a Arena | Roy Ch. 11 (deferred reclaim) · Meyers *EMC++* Items 18–19 · *Effective C++* Item 14 |
+| L04b Landscape | Roy Ch. 10–11 · Meyers *EMC++* Items 18–19 · protobuf Arena Allocation Guide |
 | L05 Throw-safe | Meyers *Effective C++* Item 29 · Sutter *Exceptional C++* Items 8–11 · *More Effective C++* Item 10 |
 
 Details live on each note’s Classic references section.

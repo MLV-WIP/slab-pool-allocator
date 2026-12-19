@@ -22,6 +22,7 @@ social-media post draft.
 | 03 | [Sharing isn’t free — shared_ptr has a tax](L03-shared-ownership.md) | Shared responsibility + control block |
 | 04 | [delete is just the default last rite for memory](L04-custom-deleters.md) | Pool: finalize then reclaim; owners die first |
 | 04a | [The Arena may die while handles remain](L04a-arena-tracked-deleters.md) | Tracked deleters; dispose with outstanding owners |
+| 04b | [Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md) | Arena handle-after-dispose is uncommon; using the object is still invalid |
 | 05 | [What must already be gone when construction throws?](L05-exception-safety.md) | Strong guarantee for array factories |
 | — | [Steps off the raw-pointer happy path](R1-foundations-path.md) | How L01→L05 fit together |
 
@@ -43,7 +44,7 @@ library lessons** — not LinkedIn article/post kits.
 ## How to read
 
 1. Start with [L00](L00-spallocator-prologue.md) for context, then L01–L05
-   (including L04a; + R1), then L06–L10 (+ R2).
+   (including L04a and L04b; + R1), then L06–L10 (+ R2).
 2. Skim the hero SVG, then the article body.
 3. Follow links into [CONCEPTS.md](../CONCEPTS.md) / [API.md](../API.md) for
    mechanics.

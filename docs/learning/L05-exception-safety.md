@@ -76,5 +76,5 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 - [API.md — Smart pointers](../API.md#smart-pointers)
 - [IMPLEMENTATION.md — Exception safety](../IMPLEMENTATION.md#exception-safety)
 - Tests: throw-safety coverage in `test/tester.cpp`
-- Previous: [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md)
+- Previous: [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md)
 - Path overview: [R1 — Foundations path](R1-foundations-path.md)

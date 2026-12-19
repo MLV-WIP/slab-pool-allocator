@@ -93,4 +93,4 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 - [CONCEPTS.md — Finalization vs reclamation](../CONCEPTS.md#finalization-vs-reclamation)
 - [API.md — Arena dispose](../API.md#lifetime-models)
 - Previous: [L04 — delete is just the default last rite](L04-custom-deleters.md)
-- Next: [L05 — What must already be gone?](L05-exception-safety.md)
+- Next: [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md)

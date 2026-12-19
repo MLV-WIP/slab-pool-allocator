@@ -60,8 +60,9 @@ Suggested path after this prologue:
 3. [L03 — Sharing isn’t free](L03-shared-ownership.md)
 4. [L04 — delete is just the default last rite](L04-custom-deleters.md)
 5. [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md)
-6. [L05 — What must already be gone?](L05-exception-safety.md)
-7. [Path overview](R1-foundations-path.md)
+6. [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md)
+7. [L05 — What must already be gone?](L05-exception-safety.md)
+8. [Path overview](R1-foundations-path.md)
 
 ## Takeaways
 

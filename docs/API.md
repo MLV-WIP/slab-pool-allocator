@@ -86,7 +86,7 @@ These rows are about where the **Pool or Arena object** lives, not where
 | | **Stack / scope** | **Heap** |
 |--|-------------------|----------|
 | **Pool** | `Pool pool;` — the enclosing C++ scope or member destroys the Pool object after its allocations are gone | `PoolHandle::create()` — heap Pool object with no stack/scope home; retires when handles and live allocations are both zero. `std::unique_ptr<Pool>` / `new Pool` is heap storage for the Pool object; the caller still destroys that Pool |
-| **Arena** | `Arena arena;` — scope end runs `~Arena` (or you call `dispose` / `reset`). Leftover `make_arena_unique<Type>` results may outlive the Arena object | `std::unique_ptr<Arena>`, heap member, or `new Arena` — the caller still disposes or destroys the Arena object |
+| **Arena** | `Arena arena;` — scope end runs `~Arena` (or you call `dispose` / `reset`). Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object; destroying those handles is rescued | `std::unique_ptr<Arena>`, heap member, or `new Arena` — the caller still disposes or destroys the Arena object |
 
 Details and sketches: [Lifetime models](#lifetime-models). Concepts:
 [CONCEPTS.md — Pool vs Arena use cases](CONCEPTS.md#pool-vs-arena-use-cases).
@@ -186,8 +186,8 @@ writes a small hidden header, and returns a pointer to the user payload.
 - The pool is non-copyable and non-movable (it owns slab registries and locks).
 - Prefer **orderly** teardown on a **Pool**: destroy allocations
   (`make_pool_unique<Type>`, containers) first, then the Pool object (normal
-  `~T()` + return slots). For phase dispose while `make_arena_unique<Type>`
-  results still exist, use **`Arena`** (`dispose` / `~Arena` + `ArenaDeleter` no-op).
+  `~T()` + return slots). For phase dispose while `make_arena_unique<Type>` /
+  `make_arena_shared<Type>` results still exist, use **`Arena`** (`dispose` / `~Arena` + `ArenaDeleter` no-op).
   See [Lifetime models](#lifetime-models).
 
 Routing uses **footprint** `size + header_size` where
@@ -251,7 +251,7 @@ PoolControlBlock* control() const noexcept;  // diagnostics
 | **Effects** | Constructs an empty pool with a heap `PoolControlBlock` (`heap_owned_ == false`); all alignment-class Slabs installed with `DefaultSlabLock` (or the requested `Lock` via `std::in_place_type<Lock>`); first **Blocks** follow preallocate knobs (default: alignment class ≤16 and ElemSize ≤256). |
 | **Default lock macro** | Define at most one of `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Defining more than one is a compile-time error (`slab_mutex.hpp`). |
 | **`isThreadSafe()` / `lockPolicyName()`** | Report whether this `Pool`’s slabs use a thread-safe lock (`mlvlib::lock_traits<Lock>::is_thread_safe`) and its policy name (`"spinlock"`, `"std::mutex"`, `"null"`, or `"custom"`). |
-| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`; leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse. Dispose while `make_arena_unique<Type>` results remain is **Arena**. |
+| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`; leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
 | **Thread safety** | Construct/destroy from one thread; do not use the pool concurrently with its destructor. Runtime allocate/free concurrency is supported iff `isThreadSafe()` is `true` (pools built with `mlvlib::NullLock` require single-threaded or externally serialized access). |
 | **Copy / move** | Deleted. |
 
@@ -345,8 +345,9 @@ retires when idle.
 Vocabulary: [terminology-glossary.md](terminology-glossary.md). Design depth:
 [IMPLEMENTATION.md — Pool lifetime](IMPLEMENTATION.md#pool-lifetime-controlblock--poolhandle).
 Destroying a Pool object while `make_pool_unique<Type>` results remain is misuse
-(`PoolDeleter` always `~T` and free). Dispose while `make_arena_unique<Type>`
-results remain uses **`Arena`**.
+(`PoolDeleter` always `~T` and free). Dispose while `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results remain uses **`Arena`**. Destroying those
+leftover Arena handles is rescued; using the objects after dispose is not.
 
 #### Orderly Pool (long-lived namespaces)
 
