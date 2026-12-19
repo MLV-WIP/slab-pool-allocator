@@ -128,8 +128,9 @@ namespace spallocator
     struct PoolDeleter<T[]>
     {
         Pool* pool = nullptr;
-        const std::size_t size;
+        std::size_t size = 0;
 
+        PoolDeleter() noexcept = default;
         PoolDeleter(Pool* p, std::size_t n) noexcept
             : pool(p), size(n)
         {

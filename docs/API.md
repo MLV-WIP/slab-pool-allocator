@@ -778,7 +778,7 @@ struct PoolDeleter<T[]> {
 | Piece | Description |
 |-------|-------------|
 | `pool` | Non-owning `Pool*` (from `Pool&` / `PoolHandle` / token ctors). Pool must outlive the deleter. |
-| `size` (array) | Number of elements to destroy; stored in the deleter when the array was created. |
+| `size` (array) | Number of elements to destroy; stored in the deleter when the array was created. Array unique handles default-construct, move-assign, and swap like scalar handles. |
 | `operator()` | If `p` is null: no-op. Else: destructor(s), then `try_deallocate`. Bad pointers, a missing Pool, or free after `~Pool` **`std::abort()`**. Dispose-with-owners is Arena. |
 
 Array destruction order matches stack arrays (last constructed → first
@@ -889,6 +889,8 @@ using unique_arena_ptr = std::unique_ptr<T, ArenaDeleter<T>>;
 matches, the deleter runs `~T()` and frees. After `dispose` / `~Arena` or a
 `reset` that stales the epoch, the deleter skips `~T()` and free. Leftover
 handles may be destroyed after dispose; using `*p` after dispose is invalid.
+Array unique handles default-construct, move-assign, and swap like scalar
+handles; the stored element count travels with the deleter.
 
 ### `make_arena_unique` / `make_arena_shared`
 

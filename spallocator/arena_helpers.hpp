@@ -96,8 +96,9 @@ namespace spallocator
     struct ArenaDeleter<T[]>
     {
         ArenaLifetimeToken token;
-        const std::size_t size;
+        std::size_t size;
 
+        ArenaDeleter() noexcept : size(0) {}
         ArenaDeleter(ArenaLifetimeToken t, std::size_t n) noexcept
             : token(std::move(t)), size(n)
         {

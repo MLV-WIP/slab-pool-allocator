@@ -1527,6 +1527,39 @@ TEST(ArenaTest, TypedAlignBelowMinIsClamped)
 }
 
 
+TEST(ArenaTest, ArrayUniqueHandleAssignAndSwap)
+{
+    Arena arena;
+    unique_arena_ptr<int[]> empty;
+    EXPECT_EQ(empty.get(), nullptr);
+
+    auto x = make_arena_unique<int[]>(arena, 2);
+    auto y = make_arena_unique<int[]>(arena, 3);
+    ASSERT_NE(x.get(), nullptr);
+    ASSERT_NE(y.get(), nullptr);
+    x[0] = 10;
+    x[1] = 11;
+    y[0] = 20;
+    y[2] = 22;
+    EXPECT_EQ(arena.live_allocation_count(), 2u);
+
+    x = std::move(y);
+    EXPECT_EQ(y.get(), nullptr);
+    ASSERT_NE(x.get(), nullptr);
+    EXPECT_EQ(x[0], 20);
+    EXPECT_EQ(x[2], 22);
+    EXPECT_EQ(arena.live_allocation_count(), 1u);
+
+    empty.swap(x);
+    EXPECT_EQ(x.get(), nullptr);
+    ASSERT_NE(empty.get(), nullptr);
+    EXPECT_EQ(empty[0], 20);
+    EXPECT_EQ(empty[2], 22);
+    empty.reset();
+    EXPECT_EQ(arena.live_allocation_count(), 0u);
+}
+
+
 TEST(ArenaTest, ArenaAllocatorVectorRoundTrip)
 {
     Arena arena;
@@ -2697,6 +2730,39 @@ TEST(PoolTest, uniquePoolPtr)
             EXPECT_EQ(item3[i], i * 10);
         }
     } // items go out of scope and are deallocated
+}
+
+
+TEST(PoolTest, ArrayUniqueHandleAssignAndSwap)
+{
+    Pool pool;
+    unique_pool_ptr<int[]> empty;
+    EXPECT_EQ(empty.get(), nullptr);
+
+    auto x = make_pool_unique<int[]>(pool, 2);
+    auto y = make_pool_unique<int[]>(pool, 3);
+    ASSERT_NE(x.get(), nullptr);
+    ASSERT_NE(y.get(), nullptr);
+    x[0] = 10;
+    x[1] = 11;
+    y[0] = 20;
+    y[2] = 22;
+    EXPECT_EQ(pool.live_allocation_count(), 2u);
+
+    x = std::move(y);
+    EXPECT_EQ(y.get(), nullptr);
+    ASSERT_NE(x.get(), nullptr);
+    EXPECT_EQ(x[0], 20);
+    EXPECT_EQ(x[2], 22);
+    EXPECT_EQ(pool.live_allocation_count(), 1u);
+
+    empty.swap(x);
+    EXPECT_EQ(x.get(), nullptr);
+    ASSERT_NE(empty.get(), nullptr);
+    EXPECT_EQ(empty[0], 20);
+    EXPECT_EQ(empty[2], 22);
+    empty.reset();
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
 }
 
 
