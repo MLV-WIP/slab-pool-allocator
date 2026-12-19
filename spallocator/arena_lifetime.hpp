@@ -35,11 +35,51 @@
 
 #include <atomic>
 #include <cstdint>
+#include <new>
 
 namespace spallocator
 {
 
     class Arena;
+
+    namespace detail
+    {
+        // Test-only one-shot failure injection. Production code leaves this at 0.
+        enum class ArenaTestFailPoint : int
+        {
+            none = 0,
+            control_block_create = 1,
+            engine_construct = 2,
+            shared_control_block = 3,
+        };
+
+        inline std::atomic<int>& arena_test_fail_point() noexcept
+        {
+            static std::atomic<int> point{0};
+            return point;
+        }
+
+        inline void arm_arena_test_failure(ArenaTestFailPoint point) noexcept
+        {
+            arena_test_fail_point().store(static_cast<int>(point),
+                                          std::memory_order_relaxed);
+        }
+
+        inline void clear_arena_test_failure() noexcept
+        {
+            arena_test_fail_point().store(0, std::memory_order_relaxed);
+        }
+
+        inline void throw_if_arena_test_failure(ArenaTestFailPoint point)
+        {
+            int expected = static_cast<int>(point);
+            if (arena_test_fail_point().compare_exchange_strong(
+                    expected, 0, std::memory_order_relaxed))
+            {
+                throw std::bad_alloc();
+            }
+        }
+    }
 
     // Heap control block that outlives dispose / ~Arena while tokens remain.
     // Tokens also pin an epoch so Arena::reset stale owners no-op safely.
@@ -116,6 +156,8 @@ namespace spallocator
 
     inline ArenaControlBlock* ArenaControlBlock::create(Arena* arena)
     {
+        detail::throw_if_arena_test_failure(
+            detail::ArenaTestFailPoint::control_block_create);
         auto* block = new ArenaControlBlock();
         block->arena_.store(arena, std::memory_order_relaxed);
         block->alive_.store(true, std::memory_order_release);

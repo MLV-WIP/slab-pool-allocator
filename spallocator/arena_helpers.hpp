@@ -152,6 +152,47 @@ namespace spallocator
             }
             return count * elem_size;
         }
+
+        // Heap allocator for make_arena_shared control blocks. Default path is
+        // ordinary aligned new/delete. The tester can arm a one-shot throw so
+        // shared_ptr construction fails the same way a real control-block
+        // allocation would: the deleter runs once, then bad_alloc propagates.
+        template<typename T>
+        class ArenaSharedHeapAllocator
+        {
+        public:
+            using value_type = T;
+
+            ArenaSharedHeapAllocator() noexcept = default;
+
+            template<typename U>
+            ArenaSharedHeapAllocator(const ArenaSharedHeapAllocator<U>&) noexcept
+            {
+            }
+
+            [[nodiscard]] T* allocate(std::size_t n)
+            {
+                throw_if_arena_test_failure(ArenaTestFailPoint::shared_control_block);
+                if (n > (std::numeric_limits<std::size_t>::max)() / sizeof(T))
+                {
+                    throw std::bad_alloc();
+                }
+                return static_cast<T*>(::operator new(
+                    n * sizeof(T), std::align_val_t{alignof(T)}));
+            }
+
+            void deallocate(T* p, std::size_t) noexcept
+            {
+                ::operator delete(p, std::align_val_t{alignof(T)});
+            }
+        };
+
+        template<typename T, typename U>
+        bool operator==(const ArenaSharedHeapAllocator<T>&,
+                        const ArenaSharedHeapAllocator<U>&) noexcept
+        {
+            return true;
+        }
     }
 
     template<typename T, typename... Args>
@@ -252,7 +293,8 @@ namespace spallocator
         // shared_ptr control-block allocation is outside the ctor catch: if it
         // throws, the shared_ptr constructor runs ArenaDeleter, which already
         // frees the slot. Catching that throw here would free the slot twice.
-        return std::shared_ptr<T>(obj, ArenaDeleter<T>{std::move(token)});
+        return std::shared_ptr<T>(obj, ArenaDeleter<T>{std::move(token)},
+                                  detail::ArenaSharedHeapAllocator<T>{});
     }
 
     template<typename T, typename... Args>
@@ -298,7 +340,8 @@ namespace spallocator
             throw;
         }
 
-        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size});
+        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size},
+                                  detail::ArenaSharedHeapAllocator<ElementType>{});
     }
 
     template<typename T>
@@ -345,7 +388,8 @@ namespace spallocator
             throw;
         }
 
-        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size});
+        return std::shared_ptr<T>(array_ptr, ArenaDeleter<T>{std::move(token), size},
+                                  detail::ArenaSharedHeapAllocator<ElementType>{});
     }
 
     template<typename T>

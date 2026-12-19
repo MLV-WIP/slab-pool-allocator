@@ -1441,38 +1441,6 @@ TEST(ArenaTest, ArrayFactoriesRejectOverflowingCounts)
 }
 
 
-namespace
-{
-    std::atomic<int> g_heap_new_count{0};
-    std::atomic<int> g_fail_heap_new_on{-1}; // -1 disables; N fails the Nth new
-}
-
-void* operator new(std::size_t size)
-{
-    const int n = g_heap_new_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    const int fail_on = g_fail_heap_new_on.load(std::memory_order_relaxed);
-    if (fail_on > 0 && n == fail_on)
-    {
-        throw std::bad_alloc();
-    }
-    if (void* p = std::malloc(size == 0 ? 1 : size))
-    {
-        return p;
-    }
-    throw std::bad_alloc();
-}
-
-void operator delete(void* p) noexcept
-{
-    std::free(p);
-}
-
-void operator delete(void* p, std::size_t) noexcept
-{
-    std::free(p);
-}
-
-
 TEST(ArenaTest, MakeArenaSharedCtorThrowReturnsSlot)
 {
     struct ThrowOnConstruct
@@ -1494,15 +1462,14 @@ TEST(ArenaTest, MakeArenaSharedControlBlockThrowFreesOnce)
 {
     Arena arena;
     // Warm a size-class Block so the later factory does not grow storage
-    // through operator new before the shared_ptr control block.
+    // before the shared_ptr control block.
     auto* warm = arena.allocate(sizeof(int), alignof(int));
     ASSERT_NE(warm, nullptr);
     arena.deallocate(warm);
 
-    g_heap_new_count.store(0, std::memory_order_relaxed);
-    g_fail_heap_new_on.store(1, std::memory_order_relaxed);
+    detail::arm_arena_test_failure(detail::ArenaTestFailPoint::shared_control_block);
     EXPECT_THROW((void)make_arena_shared<int>(arena, 7), std::bad_alloc);
-    g_fail_heap_new_on.store(-1, std::memory_order_relaxed);
+    detail::clear_arena_test_failure();
 
     EXPECT_EQ(arena.live_allocation_count(), 0u);
     auto again = make_arena_shared<int>(arena, 9);
@@ -1515,10 +1482,9 @@ TEST(ArenaTest, MakeArenaSharedControlBlockThrowFreesOnce)
 
 TEST(ArenaTest, ConstructorReleasesControlBlockIfEngineThrows)
 {
-    g_heap_new_count.store(0, std::memory_order_relaxed);
-    g_fail_heap_new_on.store(2, std::memory_order_relaxed); // 1 = control block
+    detail::arm_arena_test_failure(detail::ArenaTestFailPoint::engine_construct);
     EXPECT_THROW((void)Arena{}, std::bad_alloc);
-    g_fail_heap_new_on.store(-1, std::memory_order_relaxed);
+    detail::clear_arena_test_failure();
 
     Arena arena;
     auto* p = arena.allocate(16);

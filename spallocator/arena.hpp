@@ -118,6 +118,10 @@ namespace spallocator
     {
         try
         {
+            // Test-only: fail after the control block exists so the constructor
+            // catch can release it. Production leaves the hook disarmed.
+            detail::throw_if_arena_test_failure(
+                detail::ArenaTestFailPoint::engine_construct);
             engine_ = std::make_unique<impl::ArenaDomainEngine>(tag);
         }
         catch (...)
