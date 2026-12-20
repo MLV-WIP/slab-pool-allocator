@@ -480,6 +480,18 @@ namespace spallocator
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         pool = detail::require_live_pool(pool);
+
+        // allocate_shared adds control-block storage to `size`. For byte
+        // elements that sum can wrap, and PoolAllocator then sees only the
+        // wrapped count. Reject multiply overflow and the Pool byte cap first.
+        const std::size_t array_bytes =
+            detail::pool_array_bytes(size, sizeof(ElementType));
+        if (array_bytes > kMaxAllocationBytes)
+        {
+            throw std::out_of_range(
+                "Allocation size exceeds maximum limit for domain allocator");
+        }
+
         PoolAllocator<ElementType> alloc(pool);
         return std::allocate_shared<T>(alloc, size);
     }
@@ -516,6 +528,17 @@ namespace spallocator
             "make_pool_shared: alignof(element) exceeds Pool max alignment (128)");
 
         pool = detail::require_live_pool(pool);
+
+        // Same pre-check as the default array overload: allocate_shared can
+        // wrap `size` plus control-block storage before PoolAllocator sees it.
+        const std::size_t array_bytes =
+            detail::pool_array_bytes(size, sizeof(ElementType));
+        if (array_bytes > kMaxAllocationBytes)
+        {
+            throw std::out_of_range(
+                "Allocation size exceeds maximum limit for domain allocator");
+        }
+
         PoolAllocator<ElementType> alloc(pool);
         return std::allocate_shared<T>(alloc, size, init_value);
     }

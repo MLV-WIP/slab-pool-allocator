@@ -2878,6 +2878,46 @@ TEST(PoolTest, UniqueArrayRejectsOverflowingCounts)
 }
 
 
+TEST(PoolTest, SharedArrayRejectsSizeMaxCounts)
+{
+    Pool pool;
+    const std::size_t size_max = std::numeric_limits<std::size_t>::max();
+
+    // Byte counts of SIZE_MAX do not overflow size_t, but they exceed the
+    // Pool allocation cap. Reject before allocate_shared, which would wrap.
+    EXPECT_THROW((void)make_pool_shared<char[]>(pool, size_max),
+                 std::out_of_range);
+    EXPECT_THROW((void)make_pool_shared<char[]>(pool, size_max, 'x'),
+                 std::out_of_range);
+    EXPECT_THROW((void)make_pool_shared<std::byte[]>(pool, size_max),
+                 std::out_of_range);
+    EXPECT_THROW((void)make_pool_shared<std::byte[]>(pool, size_max, std::byte{1}),
+                 std::out_of_range);
+
+    // SIZE_MAX * sizeof(int) overflows, so this stays bad_array_new_length.
+    EXPECT_THROW((void)make_pool_shared<int[]>(pool, size_max),
+                 std::bad_array_new_length);
+    EXPECT_THROW((void)make_pool_shared<int[]>(pool, size_max, 7),
+                 std::bad_array_new_length);
+
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+
+    auto chars = make_pool_shared<char[]>(pool, 4);
+    ASSERT_NE(chars.get(), nullptr);
+    chars[0] = 'a';
+    EXPECT_EQ(chars[0], 'a');
+    chars.reset();
+
+    auto filled = make_pool_shared<int[]>(pool, 3, 7);
+    ASSERT_NE(filled.get(), nullptr);
+    EXPECT_EQ(filled[0], 7);
+    EXPECT_EQ(filled[2], 7);
+    filled.reset();
+
+    EXPECT_EQ(pool.live_allocation_count(), 0u);
+}
+
+
 TEST(PoolTest, TypedAlignBelowMinIsClamped)
 {
     Pool pool;
