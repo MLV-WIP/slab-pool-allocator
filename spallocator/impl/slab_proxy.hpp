@@ -88,6 +88,10 @@ namespace spallocator
                             std::uint16_t block_generation = 0,
                             std::size_t alignment = 0) override;
 
+        // No chunk reuse: abandon outstanding new[] (same as destroy-without-free)
+        // and zero the live counter so DomainEngine can reuse this Proxy.
+        void resetRetainCapacity() override;
+
         std::uint64_t liveAllocationCount() const override;
 
         bool isThreadSafe() const noexcept override { return lock_traits::is_thread_safe; }
@@ -187,6 +191,15 @@ namespace spallocator
         return false;
     }
 
+
+    template<mlvlib::BasicLockable Lock>
+    inline void SlabProxy<Lock>::resetRetainCapacity()
+    {
+        typename lock_traits::guard_type guard(live_lock_);
+        // Outstanding Proxy pointers are abandoned (Arena dispose/reset contract).
+        // Size-class Slabs retain mapped Blocks; Proxy has no warm chunk list.
+        live_allocs_ = 0;
+    }
 
     template<mlvlib::BasicLockable Lock>
     inline std::uint64_t SlabProxy<Lock>::liveAllocationCount() const

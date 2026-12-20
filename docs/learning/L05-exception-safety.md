@@ -25,9 +25,10 @@ or leak slots the pool thinks are live.
 
 ## How spallocator applies
 
-Array overloads of `make_pool_unique` / `make_pool_shared` encode that protocol
-once so callers don’t reinvent it. If construction of element *k* throws, the
-factory reverse-destroys `k-1 … 0`, reclaims the slots, and rethrows.
+Array overloads of `make_pool_unique` / `make_pool_shared` (and the Arena
+twins) encode that protocol once so callers don’t reinvent it. If construction
+of element *k* throws, the factory reverse-destroys `k-1 … 0`, reclaims the
+slots, and rethrows.
 
 The caller observes either a fully built smart pointer or no allocation left
 behind. Tests lock the rollback path — the three steps are the teaching payload,
@@ -75,4 +76,5 @@ Ordered most topic-specific → looser (focused items before denser chapters):
 - [API.md — Smart pointers](../API.md#smart-pointers)
 - [IMPLEMENTATION.md — Exception safety](../IMPLEMENTATION.md#exception-safety)
 - Tests: throw-safety coverage in `test/tester.cpp`
+- Previous: [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md)
 - Path overview: [R1 — Foundations path](R1-foundations-path.md)

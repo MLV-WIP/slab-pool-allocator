@@ -126,6 +126,12 @@ namespace spallocator
         // (SlabProxy). Returns the number of Blocks deleted.
         virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
 
+        // Arena::reset retain-capacity: abandon live items, keep warm size-class
+        // Blocks/freemaps (bump Block generations). Default: no-op.
+        // SlabProxy abandons outstanding new[] (same leak as destroy-without-free)
+        // and zeroes its live count so the engine stays reusable.
+        virtual void resetRetainCapacity();
+
     public: // observability & lifetime integration
         [[nodiscard]] virtual std::size_t getAllocatedMemory() const { return 0; }
         [[nodiscard]] virtual std::uint64_t liveAllocationCount() const = 0;
@@ -197,6 +203,10 @@ namespace spallocator
     inline std::size_t ISlab::reclaimEmptyBlocks(std::size_t /*keep_min*/)
     {
         return 0;
+    }
+
+    inline void ISlab::resetRetainCapacity()
+    {
     }
 
 } // namespace spallocator

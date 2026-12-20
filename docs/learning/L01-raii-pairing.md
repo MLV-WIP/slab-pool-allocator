@@ -66,13 +66,20 @@ Factories complete the pairing so app code rarely touches `std::byte*`:
 
 | Helper | Role |
 |--------|------|
-| `make_pool_unique` | Exclusive ownership; deleter pairs finalize + reclaim |
-| `make_pool_shared` | Shared ownership; same pairing at last-owner drop |
+| `make_pool_unique` / `make_arena_unique` | Exclusive ownership; deleter pairs finalize + reclaim while the domain is live |
+| `make_pool_shared` / `make_arena_shared` | Shared ownership; same pairing at last-owner drop |
 | Raw `allocate` + placement new | Escape hatch — not the application happy path |
 
-The handle owns the *pairing*; the pool still owns the *bytes*. Arena teardown
-can turn reclaim into a deliberate no-op — see later notes. Custom pools do not
-get a free pass: same RAII discipline as the global heap.
+The handle owns the *pairing*; the domain still owns the *bytes*. On **Pool**,
+the last rite always finalizes and reclaims, and the Pool object outlives its
+allocation handles. On **Arena**, callers quiesce allocate, free, factories,
+and live-handle destruction; then dispose may run first and leftover handles
+no-op — see [L04](L04-custom-deleters.md) and
+[L04a](L04a-arena-tracked-deleters.md). Concurrent leftover drop during
+phase end is undefined. `make_arena_shared` payloads derived from
+`std::enable_shared_from_this` must be destroyed while the Arena is still
+live. Custom domains do not get a free pass:
+same RAII discipline as the global heap.
 
 ## Takeaways
 

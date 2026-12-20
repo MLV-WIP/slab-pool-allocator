@@ -43,11 +43,32 @@ unusedStructMember:spallocator/impl/slab.hpp
 
 # Allocator converting ctor PoolAllocator<U>→PoolAllocator<T> must stay
 # non-explicit (Allocator Completeness Requirements / container rebind).
+# Helpers hold the types after Arena/Pool peer split (umbrella still pulls them).
 noExplicitConstructor:spallocator/spallocator.hpp
+noExplicitConstructor:spallocator/pool_helpers.hpp
+noExplicitConstructor:spallocator/arena_helpers.hpp
 
 # FP: restoreAllocHeaderOnFailure writes header bytes via reinterpret_cast;
 # cppcheck still wants const std::byte* on user_ptr.
 constParameterPointer:spallocator/impl/alloc_header.hpp
+
+# Deleter operator() must take non-const T& for elem.~T() (same as #17; helpers).
+constParameterReference:spallocator/pool_helpers.hpp
+constParameterReference:spallocator/arena_helpers.hpp
+
+# functionStatic: template Alignment/Lock methods look "static" to cppcheck but
+# are intentional non-static API / shard helpers. Surfaced once max-configs rose
+# past the old 12/16 cutoff (extra ifdef paths instantiate more templates).
+functionStatic:spallocator/impl/slab.hpp
+functionStatic:spallocator/impl/block.hpp
+functionStatic:spallocator/impl/alloc_header.hpp
+functionStatic:bench/bench_allocators.cpp
+
+# useStlAlgorithm — freemap word scans keep raw loops (early exit + side effects).
+useStlAlgorithm:spallocator/impl/block.hpp
+
+# Bench sink pointer is written through; const is pedantic for the callee API.
+constParameterPointer:bench/bench_allocators.cpp
 
 # Demo TUs are separate programs (never linked). CTU ODR on repeated teaching
 # type names (Widget, Tip, …) across demos/*.cpp is a false positive.

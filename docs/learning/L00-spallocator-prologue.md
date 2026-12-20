@@ -6,30 +6,31 @@ These notes teach C++ ownership, lifetime, and allocator habits from a library
 aimed at production services — not from toy slides.
 
 Toy examples hide the hard parts: early returns, throws mid-construction,
-arenas that skip destructors on purpose, locks you measured before you kept.
+Arena dispose that skips destructors on purpose, locks you measured before you kept.
 A production design forces those questions into the open.
 
 ## What spallocator is
 
-**spallocator** (`slab-pool-allocator`) is a C++ memory **pool** backed by
-**slab** size-class storage: fast, thread-aware allocation with a deliberate
-separation of concerns.
+**spallocator** (`slab-pool-allocator`) ships two first-class domain types,
+**Pool** and **Arena**, both backed by **slab** size-class storage: fast,
+thread-aware allocation with a deliberate separation of concerns.
 
 | Idea | What it names | What it is *not* |
 |------|---------------|------------------|
-| **Pool** | A *lifetime / ownership / isolation* boundary | A layout engine |
+| **Pool** | A long-lived *lifetime / ownership / isolation* namespace | A layout engine; not an arena |
+| **Arena** | A phase domain: allocate, then `dispose` / `reset` | BumpArena (deferred) |
 | **Slab** | A *layout and recycling* strategy for fixed-size slots | A lifetime domain |
 
-The library’s `Pool` uses many `Slab`s. Neither idea subsumes the other.
-Confusing them is the most common mental-model bug in this space — and it shows
-up again in composition, arenas, and freemaps. See [CONCEPTS.md](../CONCEPTS.md)
+The library’s Pool and Arena use many `Slab`s. None of those ideas subsumes
+the others. Confusing them is the most common mental-model bug in this space —
+and it shows up again in composition and freemaps. See [CONCEPTS.md](../CONCEPTS.md)
 and the [terminology glossary](../terminology-glossary.md).
 
 Pools show up in servers for reasons that are operational as much as
 micro-architectural:
 
 - **Disposable lifetime** — create a domain for a request, job, or component;
-  tear it down as a unit (arena) or orderly via smart pointers.
+  tear it down as a unit on **Arena**, or orderly via smart pointers on **Pool**.
 - **Isolation** — confine blast radius, accounting, and ownership to a named
   object you can pass around.
 - **Policy in one place** — alignment defaults, trim, lock policy attach to the
@@ -42,8 +43,9 @@ in one pool or many.
 
 ## How this learning path uses it
 
-Concrete APIs (`make_pool_unique`, deleters, arenas, lock policy, and later CI /
-measure habits) are the lab bench for questions every serious C++ codebase asks:
+Concrete APIs (`make_pool_unique`, `make_arena_unique`, deleters, lock policy,
+and later CI / measure habits) are the lab bench for questions every serious
+C++ codebase asks:
 
 - Who owns this?
 - What remains if construction throws?
@@ -57,13 +59,16 @@ Suggested path after this prologue:
 2. [L02 — One owner at a time](L02-unique-ownership.md)
 3. [L03 — Sharing isn’t free](L03-shared-ownership.md)
 4. [L04 — delete is just the default last rite](L04-custom-deleters.md)
-5. [L05 — What must already be gone?](L05-exception-safety.md)
-6. [Path overview](R1-foundations-path.md)
+5. [L04a — The Arena may die while handles remain](L04a-arena-tracked-deleters.md)
+6. [L04b — Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md)
+7. [L05 — What must already be gone?](L05-exception-safety.md)
+8. [Path overview](R1-foundations-path.md)
 
 ## Takeaways
 
 - Real library, real tradeoffs — principles first; the library is the lab bench.
 - Pool ≠ slab. Keep that split; later notes depend on it.
+- Pool and Arena are peer domain types with different death order.
 - Next: the allocate/deallocate promise (RAII pairing).
 
 ## Classic references

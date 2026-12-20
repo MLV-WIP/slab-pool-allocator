@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
   <title id="title">R1 — Foundations path</title>
-  <desc id="desc">Five-step ownership path from RAII pairing through exception-safe factories.</desc>
+  <desc id="desc">Ownership path from RAII pairing through Pool deleters, Arena dispose, and exception-safe factories.</desc>
   <defs>
     <style>
       .bg { fill: #E6EBF0; }
@@ -13,52 +13,60 @@
   </defs>
   <rect class="bg" width="1200" height="630"/>
   <text class="ink" x="48" y="56" font-size="28" font-weight="600">R1 · Foundations path (G1)</text>
-  <text class="muted" x="48" y="92" font-size="18">Five posts, one path — stop shipping the pairing problem to every caller</text>
+  <text class="muted" x="48" y="92" font-size="18">One path — stop shipping the pairing problem to every caller</text>
 
-  <!-- Five cards -->
-  <rect class="card" x="48" y="160" width="200" height="280" rx="12"/>
-  <circle class="accent" cx="148" cy="220" r="28"/>
-  <text class="num" x="148" y="228" text-anchor="middle" font-size="22">1</text>
-  <text class="ink" x="148" y="290" text-anchor="middle" font-size="18" font-weight="600">RAII</text>
-  <text class="muted" x="148" y="330" text-anchor="middle" font-size="14">pairing</text>
-  <text class="muted" x="148" y="360" text-anchor="middle" font-size="13">lifetime = resource</text>
+  <!-- Cards -->
+  <rect class="card" x="36" y="160" width="176" height="280" rx="12"/>
+  <circle class="accent" cx="124" cy="220" r="28"/>
+  <text class="num" x="124" y="228" text-anchor="middle" font-size="22">1</text>
+  <text class="ink" x="124" y="290" text-anchor="middle" font-size="18" font-weight="600">RAII</text>
+  <text class="muted" x="124" y="330" text-anchor="middle" font-size="14">pairing</text>
+  <text class="muted" x="124" y="360" text-anchor="middle" font-size="13">lifetime = resource</text>
 
-  <rect class="card" x="272" y="160" width="200" height="280" rx="12"/>
-  <circle class="accent" cx="372" cy="220" r="28"/>
-  <text class="num" x="372" y="228" text-anchor="middle" font-size="22">2</text>
-  <text class="ink" x="372" y="290" text-anchor="middle" font-size="18" font-weight="600">Unique</text>
-  <text class="muted" x="372" y="330" text-anchor="middle" font-size="14">one owner</text>
-  <text class="muted" x="372" y="360" text-anchor="middle" font-size="13">move transfers</text>
+  <rect class="card" x="228" y="160" width="176" height="280" rx="12"/>
+  <circle class="accent" cx="316" cy="220" r="28"/>
+  <text class="num" x="316" y="228" text-anchor="middle" font-size="22">2</text>
+  <text class="ink" x="316" y="290" text-anchor="middle" font-size="18" font-weight="600">Unique</text>
+  <text class="muted" x="316" y="330" text-anchor="middle" font-size="14">one owner</text>
+  <text class="muted" x="316" y="360" text-anchor="middle" font-size="13">move transfers</text>
 
-  <rect class="card" x="496" y="160" width="200" height="280" rx="12"/>
-  <circle class="accent" cx="596" cy="220" r="28"/>
-  <text class="num" x="596" y="228" text-anchor="middle" font-size="22">3</text>
-  <text class="ink" x="596" y="290" text-anchor="middle" font-size="18" font-weight="600">Shared</text>
-  <text class="muted" x="596" y="330" text-anchor="middle" font-size="14">opt-in tax</text>
-  <text class="muted" x="596" y="360" text-anchor="middle" font-size="13">control block</text>
+  <rect class="card" x="420" y="160" width="176" height="280" rx="12"/>
+  <circle class="accent" cx="508" cy="220" r="28"/>
+  <text class="num" x="508" y="228" text-anchor="middle" font-size="22">3</text>
+  <text class="ink" x="508" y="290" text-anchor="middle" font-size="18" font-weight="600">Shared</text>
+  <text class="muted" x="508" y="330" text-anchor="middle" font-size="14">opt-in tax</text>
+  <text class="muted" x="508" y="360" text-anchor="middle" font-size="13">control block</text>
 
-  <rect class="card" x="720" y="160" width="200" height="280" rx="12"/>
-  <circle class="accent" cx="820" cy="220" r="28"/>
-  <text class="num" x="820" y="228" text-anchor="middle" font-size="22">4</text>
-  <text class="ink" x="820" y="290" text-anchor="middle" font-size="18" font-weight="600">Deleter</text>
-  <text class="muted" x="820" y="330" text-anchor="middle" font-size="14">last rite</text>
-  <text class="muted" x="820" y="360" text-anchor="middle" font-size="13">finalize → reclaim</text>
+  <rect class="card" x="612" y="160" width="176" height="280" rx="12"/>
+  <circle class="accent" cx="700" cy="220" r="28"/>
+  <text class="num" x="700" y="228" text-anchor="middle" font-size="22">4</text>
+  <text class="ink" x="700" y="290" text-anchor="middle" font-size="18" font-weight="600">Pool</text>
+  <text class="muted" x="700" y="330" text-anchor="middle" font-size="14">last rite</text>
+  <text class="muted" x="700" y="360" text-anchor="middle" font-size="13">owners die first</text>
 
-  <rect class="card" x="944" y="160" width="200" height="280" rx="12"/>
-  <circle class="accent" cx="1044" cy="220" r="28"/>
-  <text class="num" x="1044" y="228" text-anchor="middle" font-size="22">5</text>
-  <text class="ink" x="1044" y="290" text-anchor="middle" font-size="18" font-weight="600">Throw-safe</text>
-  <text class="muted" x="1044" y="330" text-anchor="middle" font-size="14">factories</text>
-  <text class="muted" x="1044" y="360" text-anchor="middle" font-size="13">strong guarantee</text>
+  <rect class="card" x="804" y="160" width="176" height="280" rx="12"/>
+  <circle class="accent" cx="892" cy="220" r="28"/>
+  <text class="num" x="892" y="228" text-anchor="middle" font-size="18">4a</text>
+  <text class="ink" x="892" y="290" text-anchor="middle" font-size="18" font-weight="600">Arena</text>
+  <text class="muted" x="892" y="330" text-anchor="middle" font-size="14">tracked deleter</text>
+  <text class="muted" x="892" y="360" text-anchor="middle" font-size="13">dispose may lead</text>
+
+  <rect class="card" x="996" y="160" width="168" height="280" rx="12"/>
+  <circle class="accent" cx="1080" cy="220" r="28"/>
+  <text class="num" x="1080" y="228" text-anchor="middle" font-size="22">5</text>
+  <text class="ink" x="1080" y="290" text-anchor="middle" font-size="18" font-weight="600">Throw-safe</text>
+  <text class="muted" x="1080" y="330" text-anchor="middle" font-size="14">factories</text>
+  <text class="muted" x="1080" y="360" text-anchor="middle" font-size="13">strong guarantee</text>
 
   <!-- Path line -->
-  <path d="M148 480 H1044" stroke="#0A7A6C" stroke-width="3" fill="none"/>
-  <circle class="accent" cx="148" cy="480" r="8"/>
-  <circle class="accent" cx="372" cy="480" r="8"/>
-  <circle class="accent" cx="596" cy="480" r="8"/>
-  <circle class="accent" cx="820" cy="480" r="8"/>
-  <circle class="accent" cx="1044" cy="480" r="8"/>
+  <path d="M124 480 H1080" stroke="#0A7A6C" stroke-width="3" fill="none"/>
+  <circle class="accent" cx="124" cy="480" r="8"/>
+  <circle class="accent" cx="316" cy="480" r="8"/>
+  <circle class="accent" cx="508" cy="480" r="8"/>
+  <circle class="accent" cx="700" cy="480" r="8"/>
+  <circle class="accent" cx="892" cy="480" r="8"/>
+  <circle class="accent" cx="1080" cy="480" r="8"/>
 
-  <text class="ink" x="600" y="540" text-anchor="middle" font-size="18" font-weight="600">If the happy path is a raw pointer, every caller reinvents all five.</text>
+  <text class="ink" x="600" y="540" text-anchor="middle" font-size="18" font-weight="600">If the happy path is a raw pointer, every caller reinvents the path.</text>
   <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Next: G2 Composition &amp; layout · spallocator</text>
 </svg>
