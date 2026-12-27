@@ -50,8 +50,11 @@ allocation** (`allocate_shared` + `PoolAllocator`). Why one block on Pool?
 
 `make_arena_shared` keeps a **split**: object in Arena storage, heap control
 block with `ArenaDeleter` and `ArenaLifetimeToken`. After callers quiesce
-allocate, free, factories, and live-handle destruction, Arena dispose may
-retire the domain while leftover `shared_ptr`s remain; those deleters no-op.
+every Arena call that touches `engine_`: allocate, free (`deallocate` /
+`try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`,
+`live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, Arena
+dispose may retire the domain while leftover `shared_ptr`s remain; those
+deleters no-op.
 Concurrent leftover drop during phase end is undefined. That rescue needs
 the heap control block. It is Arena, not Pool. If the payload derives from
 `std::enable_shared_from_this`, destroy it while the Arena is still live.

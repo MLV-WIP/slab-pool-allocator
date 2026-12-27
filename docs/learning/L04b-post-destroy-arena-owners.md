@@ -16,7 +16,7 @@ Keep these apart:
 
 | Claim | What it means | True on Arena after dispose? |
 |-------|----------------|------------------------------|
-| **Handle destruction** | The smart pointer may still exist after a quiescent phase end, then drop later. Its deleter must not touch reclaimed storage. | Yes, after callers quiesce allocate, free, factories, and live-handle destruction, except `enable_shared_from_this` payloads, which must die while the Arena is live. Concurrent leftover drop during phase end is undefined. |
+| **Handle destruction** | The smart pointer may still exist after a quiescent phase end, then drop later. Its deleter must not touch reclaimed storage. | Yes, after callers quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, except `enable_shared_from_this` payloads, which must die while the Arena is live. Concurrent leftover drop during phase end is undefined. |
 | **Object use** | You may still read or write `*p`, call methods, or rely on `~T()`. | No. After dispose the object storage is gone. Using the object is still invalid. |
 
 “The handle may outlive dispose” means the first row. It does not mean the

@@ -28,8 +28,11 @@ on a custom domain.
    handles. Domain object scope is the Pool; allocation scope is what lives
    in it.
 4a. **Arena dispose** — tracked deleters belong to **Arena**. Quiesce
-   allocate, free, factories, and live-handle destruction, then the Arena
-   object may die while leftover handles remain; those deleters no-op.
+   every Arena call that touches `engine_`: allocate, free (`deallocate` /
+   `try_deallocate`), factories, live-handle destruction, `trim()`,
+   `stats()`, `live_allocation_count()`, `isThreadSafe()`, and
+   `lockPolicyName()`, then the Arena object may die while leftover
+   handles remain; those deleters no-op.
    `make_arena_shared` payloads derived from
    `std::enable_shared_from_this` must be destroyed while the Arena is
    still live.
