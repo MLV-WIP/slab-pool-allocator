@@ -601,11 +601,14 @@ namespace impl
         }
 
         ISlab* const slab = resolve_slab_by_index(class_index, alignment_class);
-        if (slab == nullptr) [[unlikely]]
+        if constexpr (!EnableSlabProxy)
         {
-            note_alloc_fail();
-            throw std::out_of_range(
-                "Allocation exceeds size-class ladder (no SlabProxy backend)");
+            if (slab == nullptr) [[unlikely]]
+            {
+                note_alloc_fail();
+                throw std::out_of_range(
+                    "Allocation exceeds size-class ladder (no SlabProxy backend)");
+            }
         }
 
         debug_println("Allocated {} bytes, alignment_class={}, slab={}",
@@ -721,15 +724,18 @@ namespace impl
         }
         const detail::SavedAllocHeader saved_header =
             detail::SavedAllocHeader::from(hdr);
-        if (slab == nullptr) [[unlikely]]
+        if constexpr (!EnableSlabProxy)
         {
-            // Header was invalidated on decode. Restore it so a rejected
-            // wrong-domain free (Arena has no SlabProxy) leaves the Pool slot
-            // usable, matching the deallocateItem failure path.
-            detail::restoreAllocHeaderOnFailure(item, saved_header);
-            note_free_fail();
-            throw std::invalid_argument(
-                "invalid pointer: SlabProxy class with Proxy disabled");
+            if (slab == nullptr) [[unlikely]]
+            {
+                // Header was invalidated on decode. Restore it so a rejected
+                // wrong-domain free (Arena has no SlabProxy) leaves the Pool slot
+                // usable, matching the deallocateItem failure path.
+                detail::restoreAllocHeaderOnFailure(item, saved_header);
+                note_free_fail();
+                throw std::invalid_argument(
+                    "invalid pointer: SlabProxy class with Proxy disabled");
+            }
         }
 
         debug_println(
