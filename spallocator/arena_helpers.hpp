@@ -48,7 +48,7 @@
 namespace spallocator
 {
     // =========================================================================
-    // Arena ownership — tracked deleters (dispose / reset may outlive owners)
+    // Arena ownership — tracked deleters (owners may outlive dispose / reset)
     // =========================================================================
 
     inline void arena_deallocate_noexcept(ArenaLifetimeToken& token, std::byte* p) noexcept

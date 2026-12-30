@@ -58,14 +58,15 @@ namespace spallocator
     // Public alignment, ladder, configuration, and stats types
     // ---------------------------------------------------------------------------
 
-    // Alignment contract for Pool::allocate:
+    // Alignment contract for Pool::allocate and Arena::allocate:
     // - Powers of two in [kMinAlignment, kMaxAlignment]
     // - Request aligns 4/8 map to native alignment class 16 (slot over-align is fine)
     // - Alignment classes 16 / 32 / 64 / 128 use Slab<Alignment, Lock> (runtime
     //   elem_size; one concrete type / vtable per Alignment×Lock ladder)
-    // - Beyond that alignment class's max footprint -> SlabProxy
+    // - Beyond that alignment class's max footprint -> SlabProxy on Pool
     //   (align_val_t{max(cache_line, request)}; cache_line =
-    //   mlvlib::hardware_destructive_interference_size)
+    //   mlvlib::hardware_destructive_interference_size). Arena throws
+    //   std::out_of_range above maxSizeClassUserBytes(alignment).
     // - Returned memory is exclusively owned until matching deallocate;
     //   do not free non-pool pointers or mutate the hidden header
     inline constexpr std::size_t kMinAlignment = 4;

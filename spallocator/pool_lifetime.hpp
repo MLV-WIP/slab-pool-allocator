@@ -177,7 +177,7 @@ namespace spallocator
         [[nodiscard]] Pool* get() const noexcept;
         explicit operator bool() const noexcept;
 
-        // Deleter/allocator pin (block_refs only; does not bump handle_refs).
+        // Observer / factory argument (block_refs only; does not bump handle_refs).
         [[nodiscard]] PoolLifetimeToken lifetime_token() const noexcept;
 
         [[nodiscard]] PoolControlBlock* control() const noexcept { return block_; }

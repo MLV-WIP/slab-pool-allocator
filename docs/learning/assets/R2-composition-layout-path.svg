@@ -57,6 +57,6 @@
   <circle class="accent" cx="820" cy="480" r="8"/>
   <circle class="accent" cx="1044" cy="480" r="8"/>
 
-  <text class="ink" x="600" y="540" text-anchor="middle" font-size="18" font-weight="600">Pool → Slab → Block → Slot — refuse to merge the words.</text>
-  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Next: G3 Lifetime domains · spallocator</text>
+  <text class="ink" x="600" y="540" text-anchor="middle" font-size="18" font-weight="600">Pool / Arena → Slab → Block → Slot — refuse to merge the words.</text>
+  <text class="muted" x="600" y="575" text-anchor="middle" font-size="15">Next (planned): G3 Lifetime domains · spallocator</text>
 </svg>

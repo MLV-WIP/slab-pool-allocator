@@ -22,9 +22,11 @@ the slot base. A small header sits in front of the bytes the caller uses.
               └── magic, width, footprint, routing hints
 ```
 
-Routing hints (`block_index` / `slot_index` / `generation`) ride alignment
-padding so free is **O(1) indexed decode** — read the hints, verify generation,
-index the Block and Slot. No side-table walk on the common path. The backend
+Routing hints (`block_index` / `slot_index` / `generation`) make free an
+**O(1) indexed decode** — read the hints, verify generation, index the Block
+and Slot. For alignment 16 and up they ride in alignment padding. For
+alignment 4 and 8, a compact 8-byte header bit-packs them in place of the
+stored footprint, so free can recover the size from the class. No side-table walk on the common path. The backend
 Slab never interprets the pool header: Pool owns the user-facing contract; Slab
 owns slot recycling.
 
@@ -35,7 +37,8 @@ pointers (`p + 1`).
 
 - Free recovers size and layout without a size argument from the caller.
 - Alignment padding would otherwise sit unused; packing routing hints there adds
-  no extra footprint.
+  no extra footprint. The compact 8-byte form keeps hints without widening the
+  smallest header.
 - Pool and Slab stay cleanly divided: header protocol vs cell recycling.
 
 ## History / path chosen

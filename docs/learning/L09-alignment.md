@@ -44,7 +44,7 @@ payloads can live in the same size-class engine.
 ## History / path chosen
 
 On the align-128 ladder we tried a denser packed tag encoding. **A/B and
-micro-perf** on free, plus **hot-path complexity**, favored the unlocked scheme
+micro-perf** on free, plus **hot-path complexity**, favored the unpacked scheme
 already used for the other classes (unpacked widths + one sentinel) over the
 packed variant. The packed encoding was dropped; class 128 kept the same header
 family as its peers, still without default first-Block prealloc.

@@ -22,7 +22,8 @@ on a custom domain.
 
 1. **Pairing** — without RAII, every later idea sits on sand.
 2. **Unique** — the default ownership statement; type system as documentation.
-3. **Shared** — opt-in tax when fan-out is real; control block ≠ object bytes.
+3. **Shared** — opt-in tax when fan-out is real. The control block has its own
+   lifetime, even though Pool stores it in the same allocation as the object.
 4. **Deleter** — the last rite that makes custom memory complete. On **Pool**,
    finalize and reclaim always run, and the Pool object outlives allocation
    handles. Domain object scope is the Pool; allocation scope is what lives

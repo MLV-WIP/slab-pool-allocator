@@ -495,8 +495,8 @@ of alignment padding that would otherwise sit unused.
 This library packs **routing hints** into those padding bytes: the owning
 `Block`'s durable index (`block_index`), the `Slot` index (`slot_index`), and
 the `Block`'s `generation`. On free, instead of searching an ordered map of
-Block addresses and dividing by `ElemSize`, the `Slab` indexes directly into
-`blocks_[block_index]` and verifies `generation` and
+Block addresses and dividing by `ElemSize`, the `Slab` decodes the Shard and
+local index, indexes directly into `shard.blocks_[local_idx]`, and verifies `generation` and
 `item == blk.slotAddress(slot_index)` in **O(1)**.
 
 Requests with `align ≤ 8` keep an 8-byte **compact** header that still carries
@@ -561,17 +561,18 @@ OS allocators, databases).
 
 ### Growth and reclaim
 
-When every Block for a class is full, that **Slab** allocates another **Block**.
+When every Block in the target Shard of a class is full, that **Slab**
+allocates another **Block** in that Shard (subject to the class-wide cap).
 When a Block becomes completely empty, the Slab **keeps it mapped by default**
 (monotonic growth):
 
 - Pros: alloc/free avoid mmap/munmap thrash; the next burst is warm  
 - Cons: RSS stays at the high-water mark until you ask to shrink  
 
-Reclaim is exposed on the **Pool** as `Pool::trim()`, which synchronously asks
-each size-class Slab to drop empty `Block` backing buffers — a pool-level
+Reclaim is exposed as `Pool::trim()` and `Arena::trim()`, which synchronously
+ask each size-class Slab to drop empty `Block` backing buffers — a domain-level
 policy knob over slab-level storage, with **no background cleanup thread**.
-Large (`SlabProxy`) allocations already return memory on each free.
+Large (`SlabProxy`, Pool only) allocations already return memory on each free.
 
 ### Durable Block indices, trimmed shells, and ABA generations
 
@@ -580,7 +581,7 @@ renumber surviving Blocks when `trim()` reclaims an empty Block (the classic
 "swap-with-last" vector trick would silently invalidate every `block_index`
 stored in live headers of the moved Block).
 
-Instead, each `Block` lives at a **durable index** in `Slab::blocks_`:
+Instead, each `Block` lives at a **durable index** in its Shard's `blocks_` table:
 
 - **Trim detaches the buffer, not live indices:** `reclaimEmptyBlocks` scans
   empty Blocks high-to-low, frees each large aligned backing chunk (≥8 KiB)
@@ -588,7 +589,7 @@ Instead, each `Block` lives at a **durable index** in `Slab::blocks_`:
   `blocks_` (plus best-effort `shrink_to_fit` after large spikes) — never during
   ordinary `deallocate`. Any interior trimmed shell below a still-live
   higher-index Block stays as a tiny empty shell (`buffer_ == nullptr`,
-  ~24–80 B) for O(1) reuse on the next growth. Surviving live Blocks never move
+  ~32–88 B) for O(1) reuse on the next growth. Surviving live Blocks never move
   indices.
 - **Why a generation counter is still needed (ABA):** when a trimmed shell at
   index `k` is later refilled with a brand-new backing buffer, a stale or forged
@@ -637,7 +638,7 @@ Notice the security / safety principle on *both* paths: **hints are verified,
 never blindly trusted.** On the indexed path, `Slab` checks shard/block bounds,
 live state, generation match, and exact address (`item == blk.slotAddress(slot_index)`) in
 O(1) — zero tree traversal and zero integer division. On the unhinted fallback,
-`findBlockForSlot` checks interval containment and exact slot alignment. In both
+`findBlockForSlotInShardLocked` checks interval containment and exact slot alignment. In both
 cases, interior frees (`p + 1`) and hints from an earlier Block generation
 fail loudly instead of flipping a neighboring object’s freemap bit. These are
 best-effort misuse checks on size-class Slots. If a freed Slot has already
@@ -766,7 +767,7 @@ resource lifetime.
 | Helper | Role |
 |--------|------|
 | `make_pool_unique` / `make_pool_shared` | Exclusive / shared ownership on a **Pool**. Unique uses `PoolDeleter` (`~T` + freemap free). Shared uses `allocate_shared`: object and control block share one Pool block; a `weak_ptr` keeps that block until the last weak drops |
-| `make_arena_unique` / `make_arena_shared` | Same factories on an **Arena**; `ArenaDeleter` holds `ArenaLifetimeToken` (alive + epoch) |
+| `make_arena_unique` / `make_arena_shared` | Exclusive / shared ownership on an **Arena**. Both use `ArenaDeleter`, which holds `ArenaLifetimeToken` (alive + epoch). Shared is split-block: the object lives in the Arena and the control block on the ordinary heap |
 | `PoolAllocator<T>` / `ArenaAllocator<T>` | Lets STL containers draw from a Pool or an Arena (preferred type-based path). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`; only `make_arena_unique` / `make_arena_shared` results get the leftover rescue |
 | `PoolMemoryResource` / `ArenaMemoryResource` | `std::pmr::memory_resource` adapters (`pool_pmr.hpp` / `arena_pmr.hpp`). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`, as with `ArenaAllocator` |
 | `PoolHandle` | Optional heap Pool pin; `create()` auto-retires when handles and live allocs are both zero |
@@ -820,7 +821,7 @@ only on Arena — the product place where dispose while `make_arena_unique<Type>
 quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` before phase
 end. Destroying leftover handles after that quiescent phase end is rescued;
 concurrent leftover drop during phase end is undefined. Using the objects
-after dispose is not. `make_arena_shared` payloads derived from
+after dispose is invalid. `make_arena_shared` payloads derived from
 `std::enable_shared_from_this` must be destroyed while the Arena is still
 live: skip-`~T` leaves the internal `weak_ptr` alive, so leftover handles of
 those types can leak the heap control block. See also
@@ -956,7 +957,7 @@ profile **slabs** for size-class recycling behavior.
 
 | Demo / test | Concepts |
 |-------------|----------|
-| `demo_spalloc_shared_ptr` | Pool as domain + shared ownership + STL allocator |
+| `demo_spalloc_shared_ptr` | Pool as domain + shared ownership + `shared_ptr`s held in a container |
 | `demo_pool_pmr` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
 | mlvlib `demo_lifetime_observer` | Single-strand vs cross-thread liveness |
 | `make test` | Slab growth/trim, pool routing/alignment, threads, locks |

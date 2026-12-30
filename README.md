@@ -135,7 +135,7 @@ On-demand harness in `bench/` (not built by default `make`, not a CI gate):
 
 | Program | Source | What it compares |
 |---------|--------|------------------|
-| `bench_allocators` | `bench/bench_allocators.cpp` | `::operator new`, `Pool`, `pool_pmr`, `std::pmr` pool resources, bare `Slab<16,16>` |
+| `bench_allocators` | `bench/bench_allocators.cpp` | `::operator new`, `Pool`, `pool_pmr`, `std::pmr` pool resources, bare `Slab<16>` |
 
 Reports ns/op and **ratio vs `::new`**. Prefer `BUILD_TYPE=release` (`make bench` forces coverage off). Filter with `--scenario=` / `--backend=` for focused runs; `--pool-stats` for optional `PoolStats` dumps. For `perf` stacks use `make profile` (`BUILD_TYPE=profile`: `-O3` + frame pointers + `-g`). See [docs/IMPLEMENTATION.md — Performance](docs/IMPLEMENTATION.md#performance).
 
@@ -151,14 +151,14 @@ Sources live in `demos/`. After `make`:
 | `demo_token_vs_handle` | `demos/demo_token_vs_handle.cpp` | `PoolLifetimeToken` vs `PoolHandle::create()` |
 | `demo_orderly_vs_arena` | `demos/demo_orderly_vs_arena.cpp` | Orderly **Pool** vs **Arena** dispose/reset (production peer sketch) |
 | `demo_exception_array` | `demos/demo_exception_array.cpp` | Array factory strong guarantee (throw mid-construct) |
-| `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | Longer shared + `PoolAllocator` / `vector` walkthrough |
+| `demo_spalloc_shared_ptr` | `demos/demo_spalloc_shared_ptr.cpp` | Longer shared-ownership walkthrough, including `shared_ptr`s held in a `vector` |
 | `demo_pool_pmr` | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
 | `demo_tidy_surface` | `demos/demo_tidy_surface.cpp` | gtest-free API surface (clang-tidy TU + coverage companion) |
 
 `LifetimeObserver` demos and tests live in [mlvlib](https://github.com/MLV-WIP/mlvlib).
 
 ```bash
-# Build everything, then run both demos (Makefile `demo` target)
+# Build everything, then run all demos (Makefile `demo` target)
 make demo
 
 # Or run a binary directly (default build type = addrsan)
@@ -246,7 +246,7 @@ flowchart TB
   Pool --> Engine
   Arena --> Engine
   Engine --> Slab
-  Pool --> Proxy
+  Engine -->|Pool only| Proxy
   Slab --> Block
   Block --> Slot
   Slot --> User
@@ -258,18 +258,20 @@ Locked vocabulary: [terminology-glossary.md](docs/terminology-glossary.md).
 
 | Component | File | Description |
 |-----------|------|-------------|
-| **Pool** | `spallocator/pool.hpp` | Orderly allocation domain: route by footprint/alignment, header protocol, `trim`; owners die before `~Pool` |
+| **Pool** | `spallocator/pool.hpp` | Orderly allocation domain; owners die before `~Pool` |
 | **Pool lifetime** | `spallocator/pool_lifetime.hpp` | `PoolHandle`, `PoolLifetimeToken`, `PoolControlBlock` (also via `pool.hpp`) |
 | **Arena** | `spallocator/arena.hpp` | Phase / dispose domain: size-class only, `dispose` / `reset`, tracked deleters |
 | **Arena lifetime** | `spallocator/arena_lifetime.hpp` | `ArenaLifetimeToken`, `ArenaControlBlock` (also via `arena.hpp`) |
+| **DomainEngine** | `spallocator/impl/domain_engine.hpp` | Shared engine behind Pool and Arena: ladders, routing by footprint/alignment, header protocol, `trim`, stats |
 | **Slab** | `spallocator/impl/slab.hpp` | Fixed-size slot recycler for one size class (bitmaps, growth, reclaim) |
 | **SlabProxy** | `spallocator/impl/slab_proxy.hpp` | Pool large / overflow path via system `new[]` / `delete[]` (Arena does not install Proxy) |
-| **Smart Pointers** | `spallocator/spallocator.hpp` | `make_pool_unique` / `make_pool_shared` and `make_arena_unique` / `make_arena_shared` |
-| **PoolAllocator** | `spallocator/spallocator.hpp` | Standard C++ allocator for STL containers on a Pool |
-| **ArenaAllocator** | `spallocator/spallocator.hpp` | Standard C++ allocator for STL containers on an Arena |
+| **Smart Pointers** | `spallocator/pool_helpers.hpp`, `spallocator/arena_helpers.hpp` | `make_pool_unique` / `make_pool_shared` and `make_arena_unique` / `make_arena_shared` |
+| **PoolAllocator** | `spallocator/pool_helpers.hpp` | Standard C++ allocator for STL containers on a Pool |
+| **ArenaAllocator** | `spallocator/arena_helpers.hpp` | Standard C++ allocator for STL containers on an Arena |
 | **PoolMemoryResource** | `spallocator/pool_pmr.hpp` | Optional Pool `std::pmr::memory_resource` adapter (additive header) |
 | **ArenaMemoryResource** | `spallocator/arena_pmr.hpp` | Optional Arena `std::pmr::memory_resource` adapter (additive header) |
 | **PoolHandle** | `spallocator/pool_lifetime.hpp` | Heap Pool handle; `create()` retires when idle |
+| **Version** | `spallocator/version.hpp` | Library version macros and constants (`kVersionString`) |
 | **Helper** | `spallocator/impl/helper.hpp` | Domain size caps; re-exports general helpers from mlvlib (impl/) |
 | **Lock policy** | `spallocator/impl/slab_mutex.hpp` | Compile-time default slab lock selection (`SPALLOCATOR_LOCK_*` → `DefaultSlabLock`) |
 | **Lock primitives** | `mlvlib/spinlock.hpp`, `null_lock.hpp`, `lock_traits.hpp` (submodule) | `mlvlib::SpinLock`, `mlvlib::NullLock`, `BasicLockable` concepts & `lock_traits` |
@@ -322,7 +324,7 @@ header. Details in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#memory-layout
 |-----|------|
 | **[docs/API.md](docs/API.md)** | Public API reference: contracts, thread-safety, short usage snippets (including helpers) |
 | **[docs/CONCEPTS.md](docs/CONCEPTS.md)** | Conceptual / learning-oriented guide (pools, slabs, lifetime patterns, teaching path) |
-| **[docs/learning/](docs/learning/)** | Short ownership path (L01–L05, including L04a and L04b) with diagrams — complements CONCEPTS |
+| **[docs/learning/](docs/learning/)** | Short lessons on ownership and layout (L00–L10, including L04a and L04b) with diagrams — complements CONCEPTS |
 | **[docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)** | Architecture, design trade-offs, and production readiness |
 | **[docs/terminology-glossary.md](docs/terminology-glossary.md)** | Locked Pool / Slab / Block / Slot vocabulary |
 | **[docs/allocator-comparison-matrix.md](docs/allocator-comparison-matrix.md)** | Research note: libc / drop-in heaps / bump arenas vs this Pool/Slab domain |
@@ -332,7 +334,7 @@ Source headers also carry design comments.
 
 ## Testing
 
-The suite in `test/tester.cpp` covers slab growth/trim, size-class routing, header validation (including interior frees), thread safety, compile-time lock policies (`SpinLock`, `std::mutex`, `NullLock`), smart-pointer exception safety, `PoolAllocator` / STL integration, and `PoolMemoryResource` / `std::pmr`. SpinLock, NullLock, lock_traits, and LifetimeObserver tests live in mlvlib.
+The suite in `test/tester.cpp` covers slab growth/trim, size-class routing, header validation (including interior frees), thread safety, compile-time lock policies (`SpinLock`, `std::mutex`, `NullLock`), smart-pointer exception safety, Arena `dispose` / `reset` and leftover handles, `PoolAllocator` / `ArenaAllocator` STL integration, and `PoolMemoryResource` / `ArenaMemoryResource` / `std::pmr`. SpinLock, NullLock, lock_traits, and LifetimeObserver tests live in mlvlib.
 
 Multi-threaded **torture** cases (`BlockTest.MultiThreadTorture*`, `SlabTest.MultiThreadTorture*` — size-class only, no `SlabProxy` — and `PoolTest.MultiThreadTorture*`) sit alongside the focused `PoolTest.MultiThreadRandomizedChurnWithConcurrentTrimStorm` regression. Suite-wide MT worker count (tortures, `MultiThreadTest`, TrimStorm churn, lock-policy threaded churn, heap-retirement drain) is configurable like bench:
 

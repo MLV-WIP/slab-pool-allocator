@@ -684,8 +684,8 @@ widths):
 - Tail-calls `deallocateUnhinted(item)` (split out with `SPALLOCATOR_NOINLINE`
   so the hinted `deallocateItem()` fast path stays compact with minimal prologue
   spills while unhinted free still receives full `-O3` optimization).
-- `deallocateUnhinted(item)` scans active Shards (`0..active_shards - 1`),
-  calling `tryDeallocateUnhintedInShardLocked(shard, item)` under each
+- `deallocateUnhinted(item)` scans the Shards starting at the calling thread's
+  Shard and wrapping around, skipping Shards with no live Blocks and calling `tryDeallocateUnhintedInShardLocked(shard, item)` under each
   `shard.lock`:
   - **Sub-path A1 — Single live Block (`shard.blocks_.size() == 1 && shard.blocks_[0].isLive()`, O(1)):**
     range-checks `shard.blocks_[0].containsAddress(item)` directly without
@@ -999,7 +999,7 @@ the caller explicitly invokes `Pool::trim()`.
   straggler was later freed), `trim()` relocates that empty buffer to index `0`
   with a freshly bumped `generation_` (zero OS heap calls) and pops all
   remaining shells. Interior trimmed shells below a still-live higher-index
-  Block stay at ~24–80 B for O(1) refill until the tail becomes empty and
+  Block stay at ~32–88 B for O(1) refill until the tail becomes empty and
   `trim()` runs again. Because `next_block_generation_` is monotonic per Shard,
   re-appending or relocating an index still rejects stale routing hints.
 - **No cleanup thread is spawned.** Both backing-buffer reclamation (outside
@@ -1375,8 +1375,9 @@ Key design points:
   sharding (`K = 1`), `NullLock` adds zero bytes in `NDEBUG` builds, and
   `std::scoped_lock<NullLock>` compiles away completely.
 - **Debug precondition checks:** internal helpers that require the shard lock
-  (`publishBlockBufferLocked`, `tryAllocateInShardLocked`,
-  `allocateSlotFromBlockLocked`, `findAvailableBlockLocked`) call
+  (`publishBlockBufferLocked`, `reclaimShardLocked`,
+  `resetRetainCapacityShardLocked`, `tryDeallocateUnhintedInShardLocked`,
+  `findBlockForSlotInShardLocked`, `findBlockForSlotInShardConstLocked`) call
   `mlvlib::assert_lock_held(shard.lock)`, which verifies current-thread
   ownership in `!NDEBUG` builds for introspectable locks (`SpinLock`,
   `NullLock`) and compiles to a no-op for `std::mutex` and in `NDEBUG`.
@@ -1425,8 +1426,8 @@ needed).
 ## SpinLock (design summary)
 
 `SpinLock` is provided by **mlvlib** (`mlvlib::SpinLock` in
-`mlvlib/spinlock.hpp`) and used for **short** critical sections in `Pool` and
-`Slab`. It is intentionally not nested under `spallocator::` so it can be
+`mlvlib/spinlock.hpp`) and used for **short** critical sections under each
+`Slab` Shard's lock (and the `SlabProxy` live-set lock). It is intentionally not nested under `spallocator::` so it can be
 reused outside the allocator. It models `BasicLockable` (`lock` / `unlock` /
 `try_lock`) so `std::scoped_lock` / `std::unique_lock` work. Non-copyable,
 non-movable. Full line-by-line analysis:
@@ -1434,7 +1435,7 @@ non-movable. Full line-by-line analysis:
 
 ### Why not always `std::mutex`?
 
-Pool/slab critical sections are tiny (route a pointer; flip freemap bits). A
+Per-Shard critical sections are tiny (index a Block; flip freemap bits). A
 spinlock that busy-waits briefly often beats sleeping a thread on uncontended or
 lightly contended paths. Under prolonged contention the implementation **stops**
 burning CPU and blocks via `std::atomic<std::uint32_t>::wait`. Embeds that prefer OS blocking
@@ -1548,7 +1549,7 @@ Waste has three buckets:
 
 1. Header bytes (`max(8, alignment)`)  
 2. Internal slack inside the chosen class Slot  
-3. Retained empty `Block` backing buffers until `trim` (RSS), plus ~24–80 B per
+3. Retained empty `Block` backing buffers until `trim` (RSS), plus ~32–88 B per
    trimmed `Block` shell in `blocks_` (reused O(1) on next growth)  
 
 ### Hot/cold codegen & `SPALLOCATOR_*INLINE` macros
@@ -1683,7 +1684,9 @@ Compares `::operator new`, `spallocator::Pool`, `spallocator::PoolMemoryResource
 `std::pmr::unsynchronized_pool_resource`,
 `std::pmr::synchronized_pool_resource` (multi-thread), and bare `Slab<16>`
 (16B churn). Prints **ns/op** and **ratio vs `::new`** for warmed LIFO churn,
-randomized multi-size mix (uniform user sizes in `[16, 1024]`), alloc-then-free-all,
+randomized multi-size mix (by default `--size-mix=class`: equal weight per
+reachable size class in 32–1024 at the exact-fit user size; `--size-mix=uniform`
+gives uniform user sizes in `[16, 1024]`), alloc-then-free-all,
 and optional multi-thread multi-size churn (`--threads=N`). Size picks use
 per-thread `std::minstd_rand` seeded from a fixed key plus worker index
 (repeatable). Pass `--pool-stats` to dump `PoolStats` / slab retained bytes
@@ -1748,9 +1751,9 @@ Practices for measuring and evolving the current front-header alloc/free path:
 | Habit | Practice |
 |-------|----------|
 | Fair ratios | `make bench` / `make profile` only — both force `ENABLE_COVERAGE=no`. Prefer `BUILD_TYPE=release` for ns/op. |
-| Split alloc vs free | Profile `lifo` (paired) and `bulk` (alloc-then-free-all) separately; compare `--backend=slab16` vs `pool` to isolate header write/validate from freemap. Use `make profile` with one scenario + one backend. |
+| Split alloc vs free | Profile `lifo` (paired) and `bulk` (alloc-then-free-all) separately; compare `--backend=slab16` vs `pool` to compare header write/validate with freemap work. Caveat: `slab16` calls `deallocateItem` without hints, so its free takes the unhinted lookup while `pool` uses the O(1) hinted path. Use `make profile` with one scenario + one backend. |
 | Locality | `--scenario=chase` (opt-in) for payload working-set cliffs; not a substitute for LIFO latency. |
-| Lock scope | Free holds **no** pool-wide lock across slab work — only the per-`Slab` `SpinLock` inside `deallocateItem`. Keep it that way unless a profile forces a different design. |
+| Lock scope | Free holds **no** pool-wide lock across slab work — only the per-Shard lock (`SpinLock` by default) inside `deallocateItem`. Keep it that way unless a profile forces a different design. |
 | Fail closed | Validate header geometry (size / magic / footprint / base alignment) **before** freemap flips; peek only the fixed bytes behind the user pointer. |
 | Integrity tax | Headers today use magic + sizes (no CRC). Add optional CRC / `-march=native` only if a build gate and profiles show the cost is worth it. |
 
@@ -1824,7 +1827,7 @@ Solid for concurrent service use of Pool, Arena, slabs, smart-pointer helpers,
 | Pool destroy while clients hold pointers | **Addressed** — orderly death (owners first); leftover owners are misuse and undefined behavior. Dispose-with-owners is Arena. Heap auto-retire via `PoolHandle::create()` |
 | Alloc bit scan | Next-fit + CTZ (`SlotFreemap` + `DynBitset::find_next_set`, production); freelist deferred |
 | Free routing / address index | **O(1)** indexed routing via header hints (`align ≥ 16` and compact-8 `slabs16` `align 4/8`); **O(1)** single-Block / **O(log m)** lazy-sorted flat `address_index_` binary search for direct unhinted `Slab` frees and fallback 8B headers |
-| Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~24–80 B for O(1) refill until the tail empties |
+| Trimmed Block shells | `trim()` frees ≥8 KiB backing buffers outside all shard locks and synchronously pops trailing trimmed `Block` shells (with 4× hysteresis `shrink_to_fit`, never during `deallocateItem`); interior trimmed shells below a live higher-index Block stay at ~32–88 B for O(1) refill until the tail empties |
 | Fixed size-class ladders | Deliberate; exact-pack buffers within classes; non-ladder shaping is backlog R2 |
 | Lock type | **Done** — compile-time selectable (`mlvlib::SpinLock` default, `std::mutex`, or zero-overhead `mlvlib::NullLock` for single-thread domains) via `--with-lock-policy=` / `LOCK_POLICY=` or `Pool(std::in_place_type<Lock>)` |
 | `ISlab` virtuals | Kept as the registry façade; each ladder is one `Slab<Alignment, Lock>` type (shared vtable). Non-virtual hot-path calls abandoned. |
@@ -1876,7 +1879,7 @@ Roy / C++ Memory Management alignment pass on `PR-CMM-alignment`:
 | Baseline ratio benches | **Shipped** — `make bench` (`bench/bench_allocators.cpp`); re-check after toolchain upgrades |
 | C99 wrapper | Opaque pool handle API for C callers |
 | Pluggable lock primitive | **Done** — `Slab<Alignment, Lock = DefaultSlabLock>` + `mlvlib::lock_traits` / `NullLock` + `Pool(std::in_place_type<Lock>)` + `--with-lock-policy=spinlock\|mutex\|null` |
-| Fail-closed allocate policy | Optional: refuse OS / `new` spill when over caps or domain exhausted (timing-critical / bounded domains); loud `bad_alloc` instead of silent fallback |
+| Fail-closed allocate policy | Optional opt-in for `Pool`: refuse `SlabProxy` spill for oversized requests (timing-critical / bounded domains), throwing instead of falling back. `Arena` already refuses oversized requests with `std::out_of_range`, and both domains throw at the per-class Block cap |
 | C++26 language contracts | **Deferred** — wait for toolchain contract syntax under default `-std=c++26` |
 | Destroying delete (typed) | **Non-goal** for generic `Pool` / `PoolDeleter`; future type-local path only |
 
@@ -1886,11 +1889,12 @@ Roy / C++ Memory Management alignment pass on `PR-CMM-alignment`:
 
 | Artifact | Proves |
 |----------|--------|
-| `test/tester.cpp` | Slab growth/trim/`DynBitset` scaling, Pool / Arena routing/alignment/header validation, multi-thread domain use, smart-pointer exception safety, PoolHandle / Arena token lifetime, SpinLock contention, LifetimeObserver (including concurrent `isAlive`), Pool death-order and Arena dispose-with-owners |
-| `test/mt_torture_helpers.hpp` + `*Torture*` / TrimStorm gtests | Block / Slab (size-class only) / Pool / Arena MT stress under release/addrsan/threadsan; suite MT workers via `configuredTestThreads()` (`--threads=N` or `SPALLOCATOR_TEST_THREADS`, default `hardware_concurrency() * 8 / 10`); `SPALLOCATOR_TORTURE_ROUNDS` / `SPALLOCATOR_TORTURE_STAGGER_US` for local soak; TrimStorm stays the focused concurrent-trim canary |
+| `test/tester.cpp` | Slab growth/trim/`DynBitset` scaling, Pool / Arena routing/alignment/header validation, multi-thread domain use, smart-pointer exception safety, PoolHandle / Arena token lifetime, lock-policy parity, Pool death-order and Arena dispose-with-owners. SpinLock and LifetimeObserver tests live in mlvlib |
+| `test/mt_torture_helpers.hpp` + `*Torture*` / TrimStorm gtests | Block / Slab (size-class only) / Pool MT stress under release/addrsan/threadsan; suite MT workers via `configuredTestThreads()` (`--threads=N` or `SPALLOCATOR_TEST_THREADS`, default `hardware_concurrency() * 8 / 10`); `SPALLOCATOR_TORTURE_ROUNDS` / `SPALLOCATOR_TORTURE_STAGGER_US` for local soak; TrimStorm stays the focused concurrent-trim canary |
 | `PoolApiBoundaryTest.*` | Black-box public Pool / `selectClassIndex` / `PoolAllocator` contracts (alignment, reject paths, cross-pool free, trim vs live, large path, MT churn) — no header/freemap inspection |
 | `ArenaTest.*` | Dispose / reset leftover unique and shared handles, retain-capacity, lock-policy parity, oversize reject |
-| `demos/demo_spalloc_shared_ptr.cpp` | Pool as domain + `make_pool_shared` + `PoolAllocator` with STL containers |
+| `ArenaApiBoundaryTest.*` | Public-API Arena MT stress: churn, concurrent trim, multi-Arena isolation, per-thread `NullLock` Arenas, concurrent reset epochs with tracked deleters |
+| `demos/demo_spalloc_shared_ptr.cpp` | Pool as domain + `make_pool_shared` + `shared_ptr`s held in an STL container |
 | `demos/demo_pool_pmr.cpp` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, in-demo tracing decorator |
 | `demos/demo_orderly_vs_arena.cpp` | Orderly Pool vs Arena dispose/reset (production peer sketch) |
 | mlvlib `demos/demo_lifetime_observer.cpp` | Single-strand vs mutex-guarded cross-thread observer patterns |

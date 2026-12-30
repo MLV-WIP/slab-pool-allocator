@@ -31,12 +31,12 @@ metaphor for three jobs, onboarding will invent a fourth.
 ## How spallocator composes them
 
 ```text
-Pool → Slab → Block → Slot
+Pool / Arena → Slab → Block → Slot
 ```
 
 | Layer | Role |
 |-------|------|
-| **Pool** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header, own the eager set of Slabs, `trim` / accounting |
+| **Pool / Arena** | Public facades: lock-free routing by footprint + alignment, write/validate the allocation header, own the eager set of Slabs, `trim` / accounting |
 | **Slab** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
 | **Block** | Mapped chunk + freemap + generation |
 | **Slot** | Fixed cell; user pointer = slot base + header |

@@ -47,8 +47,10 @@
 
 namespace spallocator
 {
-    // Misuse / use-after-domain on the Pool ownership path. debug_println is
-    // a no-op unless VDEBUG; the stderr line is the abort message in all builds.
+    // Detected misuse on the Pool ownership path: a null Pool* or a free that
+    // a live Pool rejected. Use after ~Pool is undefined and not reliably
+    // caught here. debug_println is a no-op unless VDEBUG; the stderr line is the
+    // abort message in all builds.
     [[noreturn]] inline void pool_abort_misuse(char const* why) noexcept
     {
         debug_println("spallocator Pool misuse: {}", why);
@@ -322,7 +324,7 @@ namespace spallocator
     // PoolAllocator - C++ Standard Allocator using Pool
     // =========================================================================
 
-    // C++17-compliant allocator for STL containers (and optional allocate_shared).
+    // C++17-compliant allocator for STL containers (also used by make_pool_shared).
     // Design decisions (see also IMPLEMENTATION.md — Smart pointers):
     // 1. Holds a non-owning Pool*; the Pool must outlive allocator use
     // 2. Stateful — unequal when Pool pointers differ
@@ -396,8 +398,8 @@ namespace spallocator
             return reinterpret_cast<T*>(mem);
         }
 
-        // Must not throw ([allocator.requirements]); bad pointers or a missing
-        // Pool abort. Pool must outlive deallocate.
+        // Must not throw ([allocator.requirements]); a null Pool* or a free
+        // rejected by a live Pool aborts. Pool must outlive deallocate.
         void deallocate(T* p, std::size_t n) noexcept
         {
             (void)n;  // Size not needed for pool deallocation
@@ -432,8 +434,8 @@ namespace spallocator
     // make_pool_shared — allocate_shared + PoolAllocator (one Pool block)
     // =========================================================================
 
-    // Object and shared_ptr control block share one Pool allocation, matching
-    // the pre-cd67ee2 Pool path. Pool must outlive owners. Last shared_ptr
+    // Object and shared_ptr control block share one Pool allocation.
+    // Pool must outlive owners. Last shared_ptr
     // runs ~T(); the block returns to the Pool when the last weak_ptr drops.
     // Arena stays split-block so leftover shared_ptrs can survive dispose.
     template<typename T, typename... Args>

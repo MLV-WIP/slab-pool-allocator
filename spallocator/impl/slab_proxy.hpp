@@ -196,7 +196,7 @@ namespace spallocator
     inline void SlabProxy<Lock>::resetRetainCapacity()
     {
         typename lock_traits::guard_type guard(live_lock_);
-        // Outstanding Proxy pointers are abandoned (Arena dispose/reset contract).
+        // Outstanding Proxy pointers are abandoned. Arena never installs a Proxy.
         // Size-class Slabs retain mapped Blocks; Proxy has no warm chunk list.
         live_allocs_ = 0;
     }

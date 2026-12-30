@@ -29,7 +29,7 @@
   <text class="num" x="88" y="186" text-anchor="middle" font-size="16">1</text>
   <text class="ink" x="118" y="186" font-size="18" font-weight="600">Ownership ends</text>
   <rect class="step" x="80" y="230" width="270" height="80" rx="10"/>
-  <text class="ink mono" x="215" y="278" text-anchor="middle" font-size="16">unique / shared_ptr</text>
+  <text class="ink mono" x="215" y="278" text-anchor="middle" font-size="16">unique_pool_ptr</text>
   <text class="muted" x="215" y="360" text-anchor="middle" font-size="15">destructor → deleter()</text>
   <path d="M215 390 V480" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
   <text class="muted" x="215" y="510" text-anchor="middle" font-size="14">runs the policy</text>

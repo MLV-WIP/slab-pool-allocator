@@ -126,7 +126,7 @@ namespace
         {
             auto s = make_pool_shared<Widget>(pool, 11);
             require(s && s.use_count() == 1, "shared Widget");
-            // Intentional copy: exercise shared_ptr refcount via pool deleters.
+            // Intentional copy: exercise shared_ptr refcount.
             auto copy = s; // NOLINT(performance-unnecessary-copy-initialization)
             require(s.use_count() == 2, "shared use_count");
             require(copy->value == 11, "shared value");
@@ -213,8 +213,8 @@ namespace
             require(saw_oversize, "pmr oversize bytes → bad_alloc");
         }
         {
-            // Pool must outlive the resource. After ~Pool, a token-built
-            // resource has no Pool: allocate throws. Do not deallocate
+            // Pool must outlive the resource. A resource constructed after
+            // ~Pool from its token has no Pool: allocate throws. Do not deallocate
             // leftover storage (that is misuse; dispose no-op is Arena).
             PoolLifetimeToken token;
             {

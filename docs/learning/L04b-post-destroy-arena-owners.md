@@ -98,7 +98,7 @@ payloads. Teaching section:
 ## Takeaways
 
 - Handle destruction after a quiescent dispose is rescued. Concurrent
-  leftover drop during phase end is undefined. Using the object is not.
+  leftover drop during phase end is undefined. Using the object after dispose is invalid.
 - `enable_shared_from_this` payloads must die while the Arena is live.
   Leftover handles of those types can leak the heap control block.
 - The yes-test is leftover typed owners after the domain is gone, plus a

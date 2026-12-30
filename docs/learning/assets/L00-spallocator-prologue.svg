@@ -45,9 +45,9 @@
 
   <text class="muted" x="660" y="265" font-size="15">Ownership (RAII → factories)</text>
   <text class="muted" x="660" y="295" font-size="15">Composition &amp; layout</text>
-  <text class="muted" x="660" y="325" font-size="15">Lifetime domains</text>
-  <text class="muted" x="660" y="355" font-size="15">Locks &amp; measure-gated design</text>
-  <text class="muted" x="660" y="385" font-size="15">CI · perf habits · judgment</text>
+  <text class="muted" x="660" y="325" font-size="15">Lifetime domains (planned)</text>
+  <text class="muted" x="660" y="355" font-size="15">Locks &amp; measure-gated design (planned)</text>
+  <text class="muted" x="660" y="385" font-size="15">CI · perf habits · judgment (planned)</text>
 
   <text class="accent" x="885" y="450" text-anchor="middle" font-size="15" font-weight="600">Principles travel — the library is the lab</text>
 

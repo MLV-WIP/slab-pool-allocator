@@ -101,17 +101,21 @@ Details and sketches: [Lifetime models](#lifetime-models). Concepts:
 
 | Header | Primary contents |
 |--------|------------------|
-| `spallocator/pool.hpp` | `Pool`, ladders (includes `pool_lifetime.hpp`) |
+| `spallocator/pool.hpp` | `Pool` (includes `pool_lifetime.hpp`, `pool_helpers.hpp`, and `impl/domain_engine.hpp`) |
+| `spallocator/pool_helpers.hpp` | `make_pool_*`, `PoolAllocator`, `PoolDeleter` |
 | `spallocator/pool_lifetime.hpp` | `PoolHandle`, `PoolLifetimeToken`, `PoolControlBlock` |
-| `spallocator/arena.hpp` | `Arena`, `dispose` / `reset` (includes `arena_lifetime.hpp`) |
+| `spallocator/arena.hpp` | `Arena`, `dispose` / `reset` (includes `arena_lifetime.hpp`, `arena_helpers.hpp`, and `impl/domain_engine.hpp`) |
+| `spallocator/arena_helpers.hpp` | `make_arena_*`, `ArenaAllocator`, `ArenaDeleter` |
 | `spallocator/arena_lifetime.hpp` | `ArenaLifetimeToken`, `ArenaControlBlock` |
+| `spallocator/impl/domain_engine.hpp` | `DomainEngine`, ladders, alignment constants, `PoolStats`, `selectClassIndex` |
 | `spallocator/impl/islab.hpp` | `ISlab` |
 | `spallocator/impl/slab_mutex.hpp` | Compile-time default slab lock policy (`SPALLOCATOR_LOCK_*` → `DefaultSlabLock`) |
 | `spallocator/impl/slab.hpp` | `Slab` (runtime `elem_size`) |
 | `spallocator/impl/block.hpp` | `Block`, `SlotFreemap`, `selectBlockSize` / `selectBlockSizeRuntime` |
 | `spallocator/impl/dyn_bitset.hpp` | `DynBitset` |
 | `spallocator/impl/slab_proxy.hpp` | `SlabProxy` |
-| `spallocator/spallocator.hpp` | `make_pool_*` / `make_arena_*`, `PoolAllocator` / `ArenaAllocator`, deleters |
+| `spallocator/spallocator.hpp` | Umbrella header for `pool.hpp`, `arena.hpp`, and `version.hpp` |
+| `spallocator/version.hpp` | Library version macros and constants (`kVersionString`) |
 | `spallocator/pool_pmr.hpp` | `PoolMemoryResource` (`std::pmr::memory_resource`; additive — not pulled by `spallocator.hpp`) |
 | `spallocator/arena_pmr.hpp` | `ArenaMemoryResource` (additive; Arena dispose/reset no-op deallocate) |
 | `spallocator/impl/helper.hpp` | Pool size caps; re-exports mlvlib helpers into `spallocator` |
@@ -123,7 +127,7 @@ Details and sketches: [Lifetime models](#lifetime-models). Concepts:
 ```
   Pool (orderly)  ── DomainEngine (+ SlabProxy) ──► Slab / SlabProxy → Block → Slot
   Arena (dispose) ── DomainEngine (size-class only; no Proxy) ──► Slab → Block → Slot
-  make_pool_* / PoolAllocator / pool_pmr ──► PoolLifetimeToken / PoolHandle
+  make_pool_* / PoolAllocator / pool_pmr ──► Pool* (may be built from a PoolLifetimeToken / PoolHandle)
   make_arena_* / ArenaAllocator / arena_pmr ──► ArenaLifetimeToken / ArenaDeleter
   mlvlib locks / helpers (DefaultSlabLock = SpinLock|mutex|NullLock)
 ```
@@ -189,7 +193,7 @@ writes a small hidden header, and returns a pointer to the user payload.
   the same pointer twice, or write into the hidden bytes *before* the user
   pointer.
 - The pool is non-copyable and non-movable (it owns slab registries and locks).
-- Prefer **orderly** teardown on a **Pool**: destroy allocations
+- Always use **orderly** teardown on a **Pool**: destroy allocations
   (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers, and any
   `weak_ptr` from `make_pool_shared`) first, then the Pool object (normal
   `~T()` + return slots). For phase dispose while `make_arena_unique<Type>` /
@@ -207,6 +211,7 @@ Why pools exist as a concept: [CONCEPTS.md — Pool](CONCEPTS.md#what-is-a-pool-
 |------|---------|
 | `kMinAlignment` | Smallest allowed alignment (`4`) |
 | `kMaxAlignment` | Largest allowed alignment (`128`) |
+| `kDefaultAlignment` | Default alignment for `allocate` (`__STDCPP_DEFAULT_NEW_ALIGNMENT__`, typically `16`) |
 | `kSlabNativeAlignment` | Native alignment class for request align 4/8/16 (`16`) |
 | `kLadder16` / `kLadder32` / `kLadder64` / `kLadder128` | Slot sizes available on each alignment class |
 | `kLadder*Count` | Number of entries in each ladder (128 has **15** rungs; others 16) |
@@ -257,7 +262,7 @@ PoolControlBlock* control() const noexcept;  // diagnostics
 | **Effects** | Constructs an empty pool with a heap `PoolControlBlock` (`heap_owned_ == false`); all alignment-class Slabs installed with `DefaultSlabLock` (or the requested `Lock` via `std::in_place_type<Lock>`); first **Blocks** follow preallocate knobs (default: alignment class ≤16 and ElemSize ≤256). |
 | **Default lock macro** | Set `SPALLOCATOR_LOCK_POLICY` to one of the constants `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL`, for example `-DSPALLOCATOR_LOCK_POLICY=SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Any other value is a compile-time error (`slab_mutex.hpp`). |
 | **`isThreadSafe()` / `lockPolicyName()`** | Report whether this `Pool`’s slabs use a thread-safe lock (`mlvlib::lock_traits<Lock>::is_thread_safe`) and its policy name (`"spinlock"`, `"std::mutex"`, `"null"`, or `"custom"`). |
-| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`. Leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse and undefined behavior: the stored `Pool*` is dangling, so a later free is not a guaranteed abort. A release build may still print `spallocator Pool misuse` and abort if that dangling pointer reaches deallocate; a sanitizer may terminate first. A factory or allocator constructed from an already-dead token stores a null `Pool*`; that null path is a defined abort on deallocate. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
+| **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`. Leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse and undefined behavior: the stored `Pool*` is dangling, so a later free is not a guaranteed abort. A release build may still print `spallocator Pool misuse` and abort if that dangling pointer reaches deallocate; a sanitizer may terminate first. A deleter or allocator constructed from an already-dead token stores a null `Pool*`; that null path is a defined abort on deallocate. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
 | **Thread safety** | Construct/destroy from one thread; do not use the pool concurrently with its destructor. Runtime allocate/free concurrency is supported iff `isThreadSafe()` is `true` (pools built with `mlvlib::NullLock` require single-threaded or externally serialized access). |
 | **Copy / move** | Deleted. |
 
@@ -361,7 +366,7 @@ results remain uses **`Arena`**. Callers must quiesce every Arena call that touc
 `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and
 `lockPolicyName()`, before `dispose`, `reset`, or `~Arena`. Destroying leftover Arena handles after that quiescent phase end
 is rescued; concurrent leftover drop during phase end is undefined. Using
-the objects after dispose is not. `make_arena_shared` payloads derived from
+the objects after dispose is invalid. `make_arena_shared` payloads derived from
 `std::enable_shared_from_this` are the exception: destroy them while the
 Arena is still live.
 
@@ -375,7 +380,7 @@ mental model as “`unique_ptr` before the allocator goes away.”
 void handle_request() {
     spallocator::Pool pool;
 
-    auto widget = spallocator::make_pool_unique<Widget>(pool, /* args */);
+    auto widget = spallocator::make_pool_unique<Widget>(pool /* , args */);
     auto buf = spallocator::make_pool_shared<std::byte[]>(pool, 4096);
 
     spallocator::PoolAllocator<int> alloc(pool);
@@ -490,7 +495,7 @@ a pointer to that payload (past the hidden header).
 | | |
 |--|--|
 | **Returns** | Pointer to `size` usable bytes, aligned to `alignment`. Exclusive ownership until free. |
-| **Throws** | `std::out_of_range` if `size > kMaxAllocationBytes`; `std::invalid_argument` if `alignment` is out of range or not a power of two; may also throw from the underlying system allocator (`std::bad_alloc` / `new`). |
+| **Throws** | `std::out_of_range` if `size > kMaxAllocationBytes` or the size class has reached its `kMaxClassBytes` cap; `std::invalid_argument` if `alignment` is out of range or not a power of two; may also throw from the underlying system allocator (`std::bad_alloc` / `new`). |
 | **Thread safety** | Safe for concurrent callers on the same `Pool` when `pool.isThreadSafe()` is `true`; single-threaded / externally serialized when constructed with `mlvlib::NullLock`. |
 
 ```cpp
@@ -505,20 +510,19 @@ void deallocate(std::byte* item);
 bool try_deallocate(std::byte* item) noexcept;
 ```
 
-Return a pointer previously obtained from this pool (or from a factory that
-allocated through it). Both validate the hidden header (magic, header size,
+Return a pointer previously obtained from this pool's `allocate`. Both validate the hidden header (magic, header size,
 footprint) before releasing the slot.
 
 | Parameter | Description |
 |-----------|-------------|
-| `item` | User pointer from `allocate` / factory, or `nullptr`. |
+| `item` | User pointer from `allocate`, or `nullptr`. |
 
 | | `deallocate` | `try_deallocate` |
 |--|--------------|------------------|
-| **`nullptr`** | Treated as success (no-op) via `try_deallocate` path | Returns `true` |
+| **`nullptr`** | Treated as success (no-op) | Returns `true` |
 | **Success** | Slot returned to the slab (or `delete[]` on large path) | Returns `true` |
 | **Detected failure** | Throws `std::invalid_argument` (invalid / corrupt header, double-free of a Slot that is still free, or slab-layer rejection) | Returns `false` (does not throw) |
-| **Thread safety** | Safe | Safe |
+| **Thread safety** | Safe for concurrent callers when `pool.isThreadSafe()` is `true` | Same as `deallocate` |
 
 These checks are best-effort misuse detection on size-class Slots. They do
 not make an invalid free safe. Once a freed Slot has been reused, freeing the
@@ -558,7 +562,7 @@ Blocks mapped. (Under the hood each Slab’s `reclaimEmptyBlocks` counts/deletes
 |--|--|
 | **Returns** | Number of **Blocks** deleted across size classes. |
 | **Throws** | Does not throw under normal operation. |
-| **Thread safety** | Safe. |
+| **Thread safety** | Safe for concurrent callers when `pool.isThreadSafe()` is `true`. |
 | **Note** | Does not affect in-flight allocations. `SlabProxy` large allocations are already returned on each free. |
 
 ```cpp
@@ -576,7 +580,7 @@ std::size_t getAllocatedMemory();
 | | |
 |--|--|
 | **Returns** | Sum of bytes in **retained size-class Blocks** currently held by the pool (not a live “bytes in use by clients” counter, and not counting transient `SlabProxy` allocations). |
-| **Thread safety** | Safe. |
+| **Thread safety** | Safe for concurrent callers when `pool.isThreadSafe()` is `true`. |
 | **Use** | Approximate RSS contribution of pooled Slabs; pair with `trim` when investigating retention. |
 
 ### `stats` / `PoolStats`
@@ -603,7 +607,7 @@ PoolStats stats();
 | **`live_hwm`** | Best-effort peak live count. By default (`SPALLOCATOR_POOL_COUNTERS=0`) it is the highest live count observed at `stats()` calls. With `SPALLOCATOR_POOL_COUNTERS=1` it is also updated by a relaxed max on each successful allocate. After `Arena::reset`, allocations abandoned by that reset are not treated as still live for later peaks. Cumulative `alloc_ok` / `free_ok` are unchanged by reset. |
 | **`retained_hwm`** | Advanced when `stats()` or `trim()` observes a higher retained total (not on every allocate). |
 | **`alloc_ok` / `free_ok` / `*_fail`** | Hot-path tallies; **off by default** (`SPALLOCATOR_POOL_COUNTERS=0`) so allocate/free avoid extra atomic RMWs. Enable with `-DSPALLOCATOR_POOL_COUNTERS=1` or `./configure --enable-pool-counters`. When disabled, these fields read as 0. `kPoolCountersEnabled` reports the build setting. |
-| **Thread safety** | Safe; enabled counters use relaxed atomics. |
+| **Thread safety** | Safe for concurrent callers when `pool.isThreadSafe()` is `true`; enabled counters use relaxed atomics. |
 
 ```cpp
 auto s = pool.stats();
@@ -706,9 +710,12 @@ public:
                                 std::uint16_t block_generation = 0,
                                 std::size_t alignment = 0) = 0;
     virtual std::size_t reclaimEmptyBlocks(std::size_t keep_min = 1);
+    virtual void resetRetainCapacity();
     virtual std::size_t getAllocatedMemory() const;
+    virtual std::uint64_t liveAllocationCount() const = 0;
     virtual bool isThreadSafe() const noexcept = 0;
     virtual std::string_view lockPolicyName() const noexcept = 0;
+    virtual void bindLifetimeHook(const SlabLifetimeHook& hook) noexcept = 0;
     virtual ~ISlab() = default;
 };
 ```
@@ -718,8 +725,11 @@ public:
 | `allocateItem(size, alignment=0)` | Allocate an **Item**. Returns `AllocateItemResult` (`ptr`, optional routing hints for `Slab`). `ptr` is a **slot base** for `Slab` — *not* the Pool user pointer. `alignment` is the caller request; size-class `Slab` ignores it, `SlabProxy` uses `max(cache_line, alignment)`. |
 | `deallocateItem(..., alignment=0)` | Free an **Item** (a **slot base** for `Slab`). With header routing hints, uses an exact indexed free; otherwise searches by address. `alignment` recovers Proxy `delete[]` pairing from the header. |
 | `reclaimEmptyBlocks(keep_min)` | Drop fully empty **Blocks**; keep at least `keep_min` (default 1). |
+| `resetRetainCapacity()` | Abandon all live Items and keep **Blocks** mapped with new generations (used by `Arena::reset`; default no-op). |
 | `getAllocatedMemory()` | Bytes retained by this backend’s **Blocks** (default `0`). |
+| `liveAllocationCount()` | Number of live Items in this backend. |
 | `isThreadSafe()` / `lockPolicyName()` | Report lock thread-safety and name via `mlvlib::lock_traits<Lock>`. |
+| `bindLifetimeHook(hook)` | Attach the `DomainEngine` hook for the active-slab mask and heap-Pool retirement. |
 
 Copy/move of `ISlab` are deleted.
 
@@ -766,7 +776,7 @@ the same align from the Pool header and `delete[]`s that pointer. No freemap,
 no retention across frees. Returns a **slot base** equivalent (allocation
 base); the Pool still attaches its usual allocation header and returns the
 **user pointer**. Uses `Lock` (with `MLVLIB_NO_UNIQUE_ADDRESS`) to guard only
-its per-proxy live counter and `0 <-> 1` pool lifetime-mask transitions (never
+its per-proxy live counter and the one-time latch of its lifetime-mask bit (never
 held across `new[]`/`delete[]`). `isThreadSafe()` and `lockPolicyName()` report
 `mlvlib::lock_traits<Lock>::is_thread_safe` and `mlvlib::lock_traits<Lock>::name`.
 
@@ -780,7 +790,7 @@ metadata. Not part of the stable application-facing API; listed so readers of
 
 ## Smart pointers
 
-**Header:** `spallocator/spallocator.hpp`
+**Headers:** `spallocator/pool_helpers.hpp` and `spallocator/arena_helpers.hpp` (both via `spallocator/spallocator.hpp`)
 
 RAII wrappers so callers rarely manage raw `std::byte*` from `Pool` or `Arena`.
 
@@ -947,7 +957,7 @@ Typed Arena factories raise `alignof(T)` of 1 or 2 to `kMinAlignment`.
 
 ## PoolAllocator
 
-**Header:** `spallocator/spallocator.hpp`
+**Header:** `spallocator/pool_helpers.hpp` (also via `spallocator/spallocator.hpp`)
 
 Standard-library-style allocator that obtains storage from a pool domain.
 Enables `std::vector` and other allocator-aware facilities. The Pool must
@@ -1140,7 +1150,7 @@ against the submodule root.
 | `PoolHandle::create` / handle drop | may `delete` heap pool when idle | Destroy/create from one thread |
 | `make_pool_unique` construction | throw; slot returned | Pool-safe |
 | `Arena::allocate` | throws (disposed / oversize / caps) | Concurrent allocate/free supported during the phase when `arena.isThreadSafe()` is `true`; must be quiet at `dispose` / `reset` / `~Arena` |
-| `Arena::dispose` / `reset` / `~Arena` | leftover handles no-op after quiescent phase end | Callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`. Single-threaded phase mutation is not enough. Concurrent leftover handle drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live |
+| `Arena::dispose` / `reset` / `~Arena` | leftover handles no-op after quiescent phase end | Callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`. Running phase end on one thread is not sufficient. Concurrent leftover handle drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live |
 | `ArenaDeleter` | no-op if `!alive` or epoch-stale; otherwise `~T` + free | Arena may die while leftover handles remain, after phase-end quiescence. Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block |
 | `ArenaAllocator::deallocate` / `ArenaMemoryResource::deallocate` | no-op if disposed / epoch-stale | Same as Arena. Destroy containers before `dispose` / `reset` / `~Arena`; only the adapter `deallocate` no-ops, and the leftover rescue covers only `make_arena_unique` / `make_arena_shared` results |
 | `LifetimeObserver::isAlive` | — | Race-free liveness bit |

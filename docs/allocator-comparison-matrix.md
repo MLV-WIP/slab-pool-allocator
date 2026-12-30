@@ -78,7 +78,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | **Header / metadata placement** | in-band chunks | out-of-band meta + group hdr | zone + region meta | extent/run meta | span meta | page/segment meta | large ranges, low meta | address-mask headers | superblock headers | **Y** — front header at slot base (Block/Slot/class hints + magic); freemap out-of-band |
 | **Lifetime / domain teardown** | N (process heap) | N | N (zones ≠ phase domain) | P (arenas; not typed lifetime) | P | P (`mi_heap` destroy) | P | P | N | **Y** — Pool orderly; Arena `dispose`/`reset`+epoch |
 | **Smart ptrs outlive domain dispose (no-op deleter)** | **N** | **N** | **N** | **N** (destroy invalidates) | **N** | **N** (`mi_heap_destroy` invalidates) | **N** | **N** | **N** | **Y** on **Arena** after a quiescent phase end (`ArenaDeleter` + token/epoch; [§2.3](#smart-pointers-outlive-domain-dispose)); Pool is owners-first |
-| **Typed factories / PMR** | N | N | N | N | N | N | N | N | N | **Y** — `make_pool_*` / `make_arena_*`, `PoolAllocator`, `PoolMemoryResource` |
+| **Typed factories / PMR** | N | N | N | N | N | N | N | N | N | **Y** — `make_pool_*` / `make_arena_*`, `PoolAllocator` / `ArenaAllocator`, `PoolMemoryResource` / `ArenaMemoryResource` |
 
 ### 2.2 Bump / arena / region family (vs spallocator Pool / Arena)
 
@@ -115,7 +115,7 @@ with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
 | System | Outlive dispose safely? | Notes |
 |--------|:-----------------------:|-------|
 | **spallocator `Arena`** | **Y** (after a quiescent phase end) | Live token + epoch; dispose-with-owners is a first-class Arena contract |
-| **spallocator `Pool`** | **N** (owners first, then `~Pool`) | Destroy-Pool-with-live-owners is unsupported misuse |
+| **spallocator `Pool`** | **N** (owners first, then `~Pool`) | Destroy-Pool-with-live-owners is undefined behavior |
 | C++ PMR monotonic / pool resources | **N** | Resource must outlive containers |
 | Folly `Arena` + `allocate_unique` | **N** | `deallocate` no-op while alive; `~T` still runs |
 | Abseil `LowLevelAlloc::Arena` | **N** | `DeleteArena` refuses while blocks remain |

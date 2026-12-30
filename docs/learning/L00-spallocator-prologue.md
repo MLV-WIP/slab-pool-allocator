@@ -43,9 +43,9 @@ in one pool or many.
 
 ## How this learning path uses it
 
-Concrete APIs (`make_pool_unique`, `make_arena_unique`, deleters, lock policy,
-and later CI / measure habits) are the lab bench for questions every serious
-C++ codebase asks:
+Concrete APIs (`make_pool_unique`, `make_arena_unique`, deleters, and, in
+planned later lessons, lock policy and CI / measure habits) are the lab bench
+for questions every serious C++ codebase asks:
 
 - Who owns this?
 - What remains if construction throws?

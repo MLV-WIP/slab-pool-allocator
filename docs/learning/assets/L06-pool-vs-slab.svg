@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
   <title id="title">L06 — Pool ≠ Slab</title>
-  <desc id="desc">Two panels: Pool as lifetime and routing domain versus Slab as fixed-size slot recycling; hierarchy Pool → Slab → Block → Slot.</desc>
+  <desc id="desc">Two panels: Pool as lifetime and routing domain versus Slab as fixed-size slot recycling; hierarchy Pool / Arena → Slab → Block → Slot.</desc>
   <defs>
     <style>
       .bg { fill: #E6EBF0; }
@@ -61,6 +61,6 @@
   <text class="muted" x="882" y="450" text-anchor="middle" font-size="14">slot base in · slot base out</text>
 
   <!-- Hierarchy strip -->
-  <text class="ink mono" x="600" y="560" text-anchor="middle" font-size="18" font-weight="600">Pool → Slab → Block → Slot</text>
+  <text class="ink mono" x="600" y="560" text-anchor="middle" font-size="18" font-weight="600">Pool / Arena → Slab → Block → Slot</text>
   <text class="muted" x="600" y="592" text-anchor="middle" font-size="15">Either idea can exist alone historically — this library composes both</text>
 </svg>

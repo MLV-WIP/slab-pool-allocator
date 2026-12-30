@@ -27,7 +27,7 @@ so debates stop collapsing levels.
    waits until a profile says scan dominates.
 
 ```text
-Pool → Slab → Block → Slot
+Pool / Arena → Slab → Block → Slot
 ```
 
 Ownership foundations (L01–L05, including L04a and L04b) sit on top of this stack. Composition mistakes
