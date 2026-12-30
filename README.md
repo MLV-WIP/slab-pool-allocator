@@ -65,7 +65,7 @@ Design and API detail live under [`docs/`](docs/), not in this README.
 
 ### Build and Test
 
-The Makefile works with defaults (`BUILD_TYPE=addrsan`) or with `./configure` for a persisted `config.mk`.
+Without a `config.mk`, the Makefile defaults to `BUILD_TYPE=addrsan`. `./configure` writes a persisted `config.mk` and defaults to `release`.
 
 ```bash
 # Required once after clone (and after CI checkout without submodules:recursive)
@@ -105,16 +105,20 @@ Binaries land under `obj/<build_type>/` for the default `spinlock` policy (or `o
 ./obj/tester
 ```
 
-**Build types** (override without re-running configure). `addrsan` / `memsan` /
-`threadsan` always pass the matching `-fsanitize=…` flags (driven by
-`BUILD_TYPE`, not by whether `./configure` left `ENABLE_TSAN=yes`):
+**Build types** (override without re-running configure). `memsan` and
+`threadsan` always pass the matching `-fsanitize=…` flags, whatever
+`./configure` left in `ENABLE_MSAN` / `ENABLE_TSAN`. `addrsan` follows
+`ENABLE_ASAN`, `ENABLE_LSAN`, and `ENABLE_UBSAN`, which a default
+`./configure` sets to `no`. To get ASan with such a `config.mk`, run
+`./configure --build-type=addrsan` or
+`make BUILD_TYPE=addrsan ENABLE_ASAN=yes ENABLE_LSAN=yes ENABLE_UBSAN=yes`:
 
 ```bash
 make BUILD_TYPE=debug       # unoptimized debug
 make BUILD_TYPE=release     # optimized (-O3 -DNDEBUG); coverage off by default
 make BUILD_TYPE=coverage    # debug flags + gcov into obj/coverage (isolated)
 make BUILD_TYPE=profile     # like release + -g -fno-omit-frame-pointer (for perf)
-make BUILD_TYPE=addrsan     # AddressSanitizer + LSan + UBSan (default)
+make BUILD_TYPE=addrsan     # AddressSanitizer + LSan + UBSan (default without config.mk)
 make BUILD_TYPE=memsan      # MemorySanitizer (Clang; needs host MSan runtime — not in CI)
 make BUILD_TYPE=threadsan   # ThreadSanitizer (UBSan opt-in: ENABLE_UBSAN=yes)
 make LOCK_POLICY=null BUILD_TYPE=release   # single-threaded NullLock build
@@ -282,9 +286,11 @@ Alignment class 64: 64 … 16384
 Alignment class 128: 128 … 24576 (15 rungs; cold)
 ```
 
-Beyond an alignment-class max → `SlabProxy` (`new[]` with
+On **Pool**, requests beyond an alignment-class max → `SlabProxy` (`new[]` with
 `align_val_t{max(cache_line, request)}`, where cache-line size is
-`mlvlib::hardware_destructive_interference_size`).
+`mlvlib::hardware_destructive_interference_size`). **Arena** has no `SlabProxy`:
+`allocate` above `maxSizeClassUserBytes(alignment)` throws `std::out_of_range`,
+and `ArenaAllocator` / `ArenaMemoryResource` throw `std::bad_alloc`.
 
 Intermediate sizes (48, 96, 192, 384, 768) reduce internal fragmentation. Slabs are selected by **total footprint** (requested size + allocation header), not the user size alone — see [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
@@ -293,7 +299,7 @@ Intermediate sizes (48, 96, 192, 384, 768) reduce internal fragmentation. Slabs 
 | Operation | Complexity | Notes |
 |-----------|------------|-------|
 | Allocation | O(1) amortized | Two-level bitmap optimization |
-| Deallocation | O(log n) | Address map lookup (n = Blocks in that Slab) |
+| Deallocation | O(1) | Header-indexed free; O(log m) per Shard only on the unhinted fallback (m = Blocks in that Shard) |
 | SpinLock lock/unlock | O(1) | No contention case |
 
 **Space Overhead**: Header width is `header_size = max(8, alignment)`. With the
@@ -322,7 +328,7 @@ header. Details in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md#memory-layout
 | **[docs/allocator-comparison-matrix.md](docs/allocator-comparison-matrix.md)** | Research note: libc / drop-in heaps / bump arenas vs this Pool/Slab domain |
 | **[SpinLock Analysis](mlvlib/docs/deepdive/SpinLock_Analysis.md)** | SpinLock correctness and performance deep dive (linked from IMPLEMENTATION) |
 
-The repo-root [`IMPLEMENTATION.md`](IMPLEMENTATION.md) redirects here. Source headers also carry design comments.
+Source headers also carry design comments.
 
 ## Testing
 

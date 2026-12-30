@@ -350,7 +350,8 @@ flowchart TB
 | **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
 | **`SlabProxy`** | Pool-only overflow backend (`new[]`/`delete[]`); **not** installed on Arena (delete cannot be guaranteed across dispose/reset) |
 
-Destroying a `Pool` or disposing an `Arena` drops that whole allocation set.
+Disposing an `Arena` reclaims that whole allocation set. Destroying a `Pool`
+releases its retained Blocks once its owners are gone.
 Arena never routes oversized footprints to Proxy — those requests throw.
 Several `Pool` / `Arena` instances isolate namespaces (for example per shard).
 Speeding up alloc/free of 64-byte objects is primarily a **slab** concern;
@@ -637,8 +638,12 @@ never blindly trusted.** On the indexed path, `Slab` checks shard/block bounds,
 live state, generation match, and exact address (`item == blk.slotAddress(slot_index)`) in
 O(1) — zero tree traversal and zero integer division. On the unhinted fallback,
 `findBlockForSlot` checks interval containment and exact slot alignment. In both
-cases, interior frees (`p + 1`) and stale pointers fail loudly instead of
-flipping a neighboring object’s freemap bit.
+cases, interior frees (`p + 1`) and hints from an earlier Block generation
+fail loudly instead of flipping a neighboring object’s freemap bit. These are
+best-effort misuse checks on size-class Slots. If a freed Slot has already
+been reused, a stale free of the old pointer releases the new owner’s Slot.
+A pointer from outside the library can fault when its header is read, and
+`SlabProxy` verifies no hints.
 
 **Teaching angle:** combining a **fast verified hint** (hot path) with a
 **general interval structure** (cold fallback) is a recurring systems design
@@ -646,8 +651,8 @@ trade-off: get O(1) speed in the common case without losing full validation or
 forcing every caller (such as 8-byte-aligned allocations) to pay a bigger
 header.
 
-**Takeaway:** hints accelerate free; verification keeps them from becoming a
-forgery attack surface.
+**Takeaway:** hints accelerate free, and verification catches many misuses
+early. Callers must still free only live pointers from the same domain.
 
 ---
 
@@ -663,8 +668,8 @@ central bottleneck when many threads allocate different sizes.
 This library avoids a Pool lock altogether:
 
 1. **Pool routing — lock-free:** every size-class `Slab` across alignment
-   classes 16, 32, 64, and 128 is installed eagerly in `Pool()` and never replaced
-   (cold classes simply start with zero mapped Blocks). `Pool::resolveSlab` only
+   classes 16, 32, 64, and 128 is installed eagerly when the `DomainEngine` is built and never replaced
+   (cold classes simply start with zero mapped Blocks). `DomainEngine::resolve_slab_by_index` only
    reads immutable pointers — **zero Pool lock** on allocate or free.
 2. **Per-Shard locks — fine-grained:** each `Slab` owns compile-time selectable
    `Lock`s (`mlvlib::SpinLock` by default, `std::mutex`, or zero-overhead
@@ -706,10 +711,10 @@ This project’s `SpinLock` escalates:
 1. **Test-and-test-and-set (TTAS)** — read until the lock *looks* free, then try
    to acquire. Blind test-and-set makes every waiter write the cache line;
    TTAS lets waiters mostly read (shared state) until a chance appears.  
-2. **Escalating backoff** — sleep a little longer after repeated failure so
-   threads do not stampede when the lock opens.  
-3. **Block** — `atomic_flag::wait` after enough failures, so prolonged contention
-   does not burn a core forever.  
+2. **Escalating backoff** — double the number of CPU pauses between attempts,
+   then yield once, so threads do not stampede when the lock opens.  
+3. **Block** — mark the three-state lock word (`std::atomic<std::uint32_t>`)
+   contended and `wait` on it, so prolonged contention does not burn a core.  
 
 **RAII:** prefer `std::scoped_lock` / `std::unique_lock` over bare `lock()` /
 `unlock()` so an exception cannot leave the lock held.
@@ -774,7 +779,7 @@ stack arrays and `delete[]`, so dependents tear down safely.
 | Type | Contract |
 |------|----------|
 | **Pool** (long-lived) | **Orderly:** destroy smart pointers / containers first, then the Pool. A `make_pool_shared` `weak_ptr` still holds the combined block until it drops. |
-| **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then bulk reclaim. Outstanding `ArenaDeleter`s **no-op** after that phase end (`!alive` or stale epoch → skip `~T` and free). Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block. |
+| **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then bulk reclaim. `reset` bumps the epoch, clears the freemaps, assigns new Block generations, and keeps the Blocks mapped for the next phase. Outstanding `ArenaDeleter`s **no-op** after that phase end (`!alive` or stale epoch → skip `~T` and free). Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block. |
 
 Details: [API.md — Lifetime models](API.md#lifetime-models),
 [terminology-glossary.md](terminology-glossary.md). `PoolDeleter` always runs
@@ -795,7 +800,7 @@ It helps to name two distinct steps that `delete` usually bundles together:
 | Term | Meaning | In this library |
 |------|---------|-----------------|
 | **Finalization** | Run `~T()` (release non-memory resources, break invariants) | Orderly path: deleter finalizes while the Pool/Arena is alive |
-| **Reclamation** | Return or drop the underlying storage | Orderly: return the slot to a freemap. Dispose: `~Arena` / `dispose` drops engine slabs in bulk |
+| **Reclamation** | Return or drop the underlying storage | Orderly: return the slot to a freemap. Dispose: `~Arena` / `dispose` drops engine slabs in bulk. Reset: `Arena::reset` frees every Slot in bulk and keeps the Blocks mapped |
 
 **Orderly teardown** does both, in the usual C++ order: finalize then reclaim,
 per object, under smart-pointer / container lifetime.
@@ -839,7 +844,7 @@ Details: [IMPLEMENTATION.md — Smart pointers](IMPLEMENTATION.md#smart-pointers
 
 When constructing an array of `N` elements, if element *k* throws:
 
-1. Destroy elements `k-1 … 0`  
+1. Destroy the elements already built (`make_pool_unique` and the Arena factories go in reverse, `k-1 … 0`; `make_pool_shared` leaves the order to `std::allocate_shared`)  
 2. Return the block to the pool  
 3. Propagate the exception  
 
@@ -876,7 +881,7 @@ An intrusive **liveness** helper (inspired by `shared_ptr` / `weak_ptr`):
 
 | Piece | Role |
 |-------|------|
-| **Owner** reference | Held by the live object (or copies that share ownership semantics) |
+| **Owner** reference | Held by the live object. An owner copy gets its own control block and tracks only the new object |
 | **`getObserver()`** | Hands out a **weak** view that does *not* keep the object alive |
 | **`isAlive()`** | Asks: “is there still an owner ref?” via atomic counts |
 
@@ -914,8 +919,9 @@ This is the same rule as any shared mutable object — not a gap in `isAlive()`.
 
 ### Teaching pitfalls
 
-1. **Capturing an owner copy in the callback** — that keeps the object alive
-   accidentally; use `getObserver()`.  
+1. **Capturing a copy in the callback** — an owner copy tracks only that
+   copy’s lifetime, and the public copy constructor makes an observer. Neither
+   keeps the original alive. Use `getObserver()` to be explicit.  
 2. **Treating `isAlive()` as a pin** — it answers liveness; it does not extend
    lifetime.  
 3. **Skipping the check** — any deferred callback can UAF.  
@@ -934,7 +940,7 @@ API contracts and snippets: [mlvlib API — LifetimeObserver](../mlvlib/docs/API
 A typical service-shaped use of the library:
 
 ```text
-Pool                         ← your disposable / isolatable allocation domain
+Pool                         ← your long-lived, isolatable allocation domain
   ├── routes to Slab<…>      ← fixed-size slot recycling per class
   ├── routes to SlabProxy    ← oversized system allocations
   └── make_pool_* / PoolAllocator  ← typed RAII on top of the pool

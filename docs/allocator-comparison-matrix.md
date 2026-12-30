@@ -65,15 +65,15 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | Feature | glibc | musl | Apple libmalloc | jemalloc | tcmalloc (gperftools / abseil) | mimalloc | snmalloc | rpmalloc | Hoard | **spallocator** |
 |---------|:-----:|:----:|:---------------:|:--------:|:------------------------------:|:--------:|:--------:|:--------:|:-----:|:---------------:|
 | **Thread / CPU caches** | Y (tcache) | P (less cache-heavy) | Y (nano + per-CPU magazines) | Y (tcache) | Y (thread → per-CPU / rseq on modern) | Y (thread heaps) | Y (per-allocator; remote via messages) | Y (per-thread heaps) | Y (per-processor heaps) | N (no TLS magazine); **P** via per-Slab **shards** + `try_lock` hop |
-| **Size classes / bins** | Y (bins + tcache classes; not pure pow2) | Y (classed groups) | Y (nano slots; tiny/small/medium/large) | Y (fine logarithmic) | Y (configured classes) | Y (~dozens of classes) | Y (small + large classes) | Y (small→large page types ≤ ~2 MiB) | Y (pow-of-b classes) | **Y** — alignment-stratified ladders (`Slab` by `elem_size` × align); large → `SlabProxy` |
+| **Size classes / bins** | Y (bins + tcache classes; not pure pow2) | Y (classed groups) | Y (nano slots; tiny/small/medium/large) | Y (fine logarithmic) | Y (configured classes) | Y (~dozens of classes) | Y (small + large classes) | Y (small→large page types ≤ ~2 MiB) | Y (pow-of-b classes) | **Y** — alignment-stratified ladders (`Slab` by `elem_size` × align); large → `SlabProxy` on Pool, throws on Arena |
 | **Segregated free lists** | Y | Y (bitmasks in groups) | Y | Y (runs) | Y (spans / transfer caches) | Y (**sharded** per-page lists) | Y | Y | Y (per-superblock LIFO) | **Y** — per-Block `SlotFreemap` (+ Slab–Block availability); not classic pointer freelist |
 | **Custom / multiple heaps** | P (`mallopt`/arenas opaque) | N | Y (malloc zones) | Y (arenas, extent hooks) | Y (modern: heaps / NUMA-aware) | Y (`mi_heap_t`) | Y (allocator instances) | Y (heaps) | P (global + per-CPU) | **Y** — each `Pool` is an isolation/lifetime domain; many Pools OK |
 | **NUMA awareness** | N/P | N | P (platform) | Y (arena binding) | Y (modern) | Y (detect / env limit) | P | P | N (paper era) | N |
-| **Page return / trim** | P (top-chunk / mmap threshold; sticky RSS) | P | P (depot recirculation; zone-specific) | **Y** (dirty/muzzy decay) | Y | Y (purge / abandon reclaim) | Y | Y (unmap large; span reuse) | N historically (reuse, little OS return) | **Y/P** — empty **Block** buffer reclaim / trim shells; domain `~Pool` bulk; not jemalloc decay |
+| **Page return / trim** | P (top-chunk / mmap threshold; sticky RSS) | P | P (depot recirculation; zone-specific) | **Y** (dirty/muzzy decay) | Y | Y (purge / abandon reclaim) | Y | Y (unmap large; span reuse) | N historically (reuse, little OS return) | **Y/P** — empty **Block** buffer reclaim / trim shells; Arena `dispose` bulk reclaim; `~Pool` releases retained Blocks; not jemalloc decay |
 | **Stats / introspection** | P (`malloc_info`, tunables) | P | Y (zone introspection / tools) | **Y** (`mallctl`) | Y | Y (env + API; rich in debug) | P/Y | P | P | P — allocated/retained style queries; `make bench`; not `mallctl`-class |
 | **Security hardening** | P (checks; tcache historically weaker) | **Y** (mallocng design goal) | P (cookies / checksums in magazines) | P | P | **Y** (`MI_SECURE` / guarded modes) | P (design reduces some races) | P | N | P — header magic / footprint / generation checks; not a hardened heap product |
 | **Cross-thread free path** | arena locks / tcache quirks | atomics + locks | magazine / depot | tcache flush + arena | transfer / central | atomic `thread_free` lists | **message batching** (design flagship) | deferred to owner heap | return to owning superblock | **P** — shared Pool under Slab lock/shards; no message-passing remote free |
-| **Over-alignment** | Y (`aligned_alloc` / `posix_memalign`) | Y | Y | Y | Y | Y | Y | Y | Y | **Y** — align class ladders (incl. over-align paths); Proxy for oversized |
+| **Over-alignment** | Y (`aligned_alloc` / `posix_memalign`) | Y | Y | Y | Y | Y | Y | Y | Y | **Y** — align class ladders (incl. over-align paths); Proxy for oversized on Pool; Arena throws |
 | **LD_PRELOAD / replace malloc** | built-in | built-in | system | Y | Y | Y | Y | Y | Y | **N** — library API (`Pool` / factories / PMR); not libc interpose |
 | **Header / metadata placement** | in-band chunks | out-of-band meta + group hdr | zone + region meta | extent/run meta | span meta | page/segment meta | large ranges, low meta | address-mask headers | superblock headers | **Y** — front header at slot base (Block/Slot/class hints + magic); freemap out-of-band |
 | **Lifetime / domain teardown** | N (process heap) | N | N (zones ≠ phase domain) | P (arenas; not typed lifetime) | P | P (`mi_heap` destroy) | P | P | N | **Y** — Pool orderly; Arena `dispose`/`reset`+epoch |
@@ -85,7 +85,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | Feature | LLVM `BumpPtrAllocator` | Zig `ArenaAllocator` | `std::pmr::monotonic_buffer_resource` | folly `Arena` / `SysArena` | Unreal `FMemStack` | Game frame / linear arenas (typical) | Monotonic bump/region (generic) | **spallocator** |
 |---------|:-----------------------:|:--------------------:|:-------------------------------------:|:--------------------------:|:------------------:|:------------------------------------:|:-------------------------------:|:---------------:|
 | **Individual free** | N | N (except maybe last) | N | N | N (mark/pop bulk) | N | N | **Y** (same-size slot recycle on Pool/Arena) |
-| **Bulk reclaim** | Y (destroy / reset slabs) | Y (`deinit` / `reset`) | Y (release upstream) | Y (`clear` / dtor) | Y (`FMemMark` / Flush) | Y (per-frame reset) | Y (reset cursor / slabs) | **Y** — Arena `dispose`/`reset`; Pool `~Pool` |
+| **Bulk reclaim** | Y (destroy / reset slabs) | Y (`deinit` / `reset`) | Y (release upstream) | Y (`clear` / dtor) | Y (`FMemMark` / Flush) | Y (per-frame reset) | Y (reset cursor / slabs) | **Y** — Arena `dispose`/`reset` (Pool is owners-first) |
 | **Traversal-order pack** | Y (within slab) | Y (within buffer) | Y (within buffer) | Y | Y | Y | Y | **N** (classed Blocks; mixed sizes jump) |
 | **Typed / sized recycle** | N | N | N | N | N | N | N | **Y** |
 | **Thread safety** | usually ST / external sync | usually ST | unsync by default | typically ST | engine rules | often **per-thread arenas** | usually ST or TLS | **Y/P** — `SpinLock` / `mutex` / `NullLock`; shards |
@@ -186,7 +186,7 @@ glibc’s top-chunk / mmap-threshold behavior is the cautionary tale for “free
 | **Fine logarithmic classes** | jemalloc-style | **N** — coarser ladders | Lower internal fragmentation; more class metadata / external risk |
 | **Coarse / alignment-stratified ladders** | some slab caches | **Y** — align class × `elem_size` rungs | Simpler routing; align is part of class identity |
 | **Nano quantized small slots** | Apple nanozone | **P** — same *idea* (fixed small slots); different engine | Tiny-object fast path close to a dedicated small Slab |
-| **Over-align in-ladder vs huge path** | most GP → large/huge | **Y/P** — over-align ladders when in range; else `SlabProxy` | Keep density for `alignas(N)` clients; Proxy for oversized footprints |
+| **Over-align in-ladder vs huge path** | most GP → large/huge | **Y/P** — over-align ladders when in range; else `SlabProxy` on Pool or a throw on Arena | Keep density for `alignas(N)` clients; Pool Proxy for oversized footprints |
 | **Header width tied to alignment** | uncommon in libc | **Y** — `header_size = max(8, alignment)` (incl. align-128 path) | Free recovers alignment class from header |
 
 **Measured contrast:** header-encoding choices for align-128 were A/B’d on Linux and macOS; unpacked encoding + sentinel kept after compare. Heavy hot-path de-virtualization of the slab backend regressed on Apple clang — the library kept a runtime-`elem_size` `Slab` shape that measured cleanly. Technique lessons: encoding cost, and virtual-call / abstraction cost on a given toolchain.
@@ -218,7 +218,7 @@ glibc’s top-chunk / mmap-threshold behavior is the cautionary tale for “free
 | **rpmalloc** | Fixed span alignment → free finds page by masking; owner-deferred remote free |
 | **Hoard** | Bounded blowup via emptiness threshold; fullness groups; LIFO for locality |
 | **Bump/arena** | Align + add; **zero free metadata**; reclaim = reset pointer / free slabs |
-| **spallocator** | Typed size-class **domain** (not libc replace); O(1) header → Block/Slot freemap; compile-time lock policy; per-Slab shards; `~Pool` / lifetime tokens; `SlabProxy` overflow |
+| **spallocator** | Typed size-class **domain** (not libc replace); O(1) header → Block/Slot freemap; compile-time lock policy; per-Slab shards; owners-first `~Pool`; Arena `dispose`/`reset` with lifetime tokens; Pool-only `SlabProxy` overflow |
 
 Playbook overlap: spallocator applies size-class segregation + cheap free ownership + short CS when sizes and lifetime are *known*; it does **not** chase process-wide tcache/rseq or LD_PRELOAD.
 
@@ -238,7 +238,7 @@ Playbook overlap: spallocator applies size-class segregation + cheap free owners
 | **Security-sensitive heap** | musl mallocng; mimalloc secure; hardened_malloc | **P** — header checks only | Fast unchecked tcache-only paths |
 | **macOS-native behavior / tooling** | Apple libmalloc zones | **P** — runs on macOS as a library; not the system zone | Assuming glibc semantics |
 | **Teaching scalable malloc** | Hoard + mimalloc/snmalloc READMEs | **N** for libc-replace; **Y** for domains / slabs / freemap | — |
-| **Explicit over-align size-class ladders** | uncommon as first-class product surface | **Y** — align-stratified Slabs + Proxy | Silent fallback to system `new` only |
+| **Explicit over-align size-class ladders** | uncommon as first-class product surface | **Y** — align-stratified Slabs + Pool-only Proxy | Silent fallback to system `new` only |
 
 **Elevator contrast**
 
@@ -262,8 +262,8 @@ Concrete open-source / shipping references (not only textbook linear allocators)
 | **folly `Arena` / `SysArena`** | `folly/memory/Arena.h` | Block list bump; `deallocate` no-op; `clear` / `merge` | Same bump vs pool split | Industrial C++ arena |
 | **Abseil `LowLevelAlloc` arenas** | `absl/base/internal/low_level_alloc.*` | Skiplist free; signal-safe — **not** a bump | Neither bump nor slab domain | Name collision only |
 | **Unreal `FMemStack` / `FMemMark`** | `Runtime/Core/.../MemStack.h` | Linear stack; mark/pop bulk free | Mark/pop ≈ scoped domain; no Slot freemap | Game-engine scoped bump |
-| **Frame / linear allocators** | Engines (e.g. Hive-style `LinearAllocator`, custom frame arenas) | Per-frame reset; often **per-thread** | One `Pool` per phase/thread is the analogous *domain* choice | “one arena per solve/thread” |
-| **spallocator Pool/Slab (+ `~Pool`)** | this library | Size-class domain; individual free; bulk domain reclaim | **This row** | Lifetime + recycle; not visit-order pack |
+| **Frame / linear allocators** | Engines (e.g. Hive-style `LinearAllocator`, custom frame arenas) | Per-frame reset; often **per-thread** | One `Arena` per phase/thread is the analogous *domain* choice | “one arena per solve/thread” |
+| **spallocator Pool / Arena** | this library | Size-class domain; individual free; bulk reclaim on Arena (`dispose`/`reset`) | **This row** | Lifetime + recycle; not visit-order pack |
 | **Monotonic bump/region (peer idea)** | literature + above | Cursor + no individual free | Complements Pool when layout matters; dedicated bump **deferred** in this repo | Keep as separate tool |
 
 **Separation of concerns:** size-class recycle + freemap answers density and individual free inside a domain; monotonic bump answers layout and bulk reset. Implementations usually keep them as **separate tools** — see LLVM (bump vs other allocators), Zig (arena vs GPA), PMR (monotonic vs pool resources), and [CONCEPTS — Choosing a memory strategy](CONCEPTS.md#choosing-a-memory-strategy).
@@ -283,7 +283,7 @@ Concrete open-source / shipping references (not only textbook linear allocators)
 | Embeddable, clear secure/debug builds | mimalloc | embeddable **domain**, not hardened malloc |
 | Game-style independent heaps, masking free | rpmalloc | independent **Pools**; index free, not mask |
 | Academic scalable-malloc vocabulary | Hoard | different syllabus (domains/slabs) |
-| Same-size typed pool + domain teardown | **spallocator Pool/Slab** | **yes — primary** |
+| Same-size typed pool + domain teardown | **spallocator Pool** (long-lived) / **Arena** (phase teardown) | **yes — primary** |
 | Contiguous mixed-size scratch / IR / frame | bump/arena (LLVM / Zig / PMR / folly / engine) | no (use a bump/region; dedicated peer deferred here) |
 | MT contention on a size-class engine you own | caches **or** shards + short-CS locks (measure) | this library uses shards + lock policy |
 | Solver / DAG locality | size-class for uniform nodes + lifetime; bump when visit-order pack matters | Pool for domain lifetime; bump for layout |

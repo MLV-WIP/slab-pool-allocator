@@ -49,7 +49,7 @@ namespace spallocator
         std::numeric_limits<std::uint32_t>::max();
 
 
-    // Optional PoolControlBlock hook bound once during Pool construction.
+    // Optional DomainEngine hook bound once during engine construction.
     // Each slab owns a unique bit in non_empty_mask, latched once on its first
     // allocation (zero per-op Pool-global atomics in steady state). When a
     // heap-owned Pool's Block or SlabProxy drains to 0 live items while

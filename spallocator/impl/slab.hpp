@@ -436,7 +436,7 @@ namespace spallocator
 
         static std::uint16_t nextBlockGenerationLocked(Shard& shard) noexcept;
 
-        // Latch this Slab's bit in PoolControlBlock::non_empty_slabs_ once on
+        // Latch this Slab's bit in DomainEngine::non_empty_slabs_ once on
         // the very first allocation into this Slab (never runs again in steady state).
         SPALLOCATOR_COLD_NOINLINE void publishSlabActive() noexcept;
 
@@ -507,7 +507,7 @@ namespace spallocator
         // growth or reclaimEmptyBlocks; never touched in steady-state alloc/free).
         std::atomic<std::size_t> total_live_blocks_{0};
 
-        // Non-owning hook into PoolControlBlock's sticky active-slab mask.
+        // Non-owning hook into DomainEngine's sticky active-slab mask.
         SlabLifetimeHook lifetime_{};
         std::atomic<bool> slab_published_{false};
     };

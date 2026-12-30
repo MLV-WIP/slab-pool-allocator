@@ -105,8 +105,8 @@
 
   <text class="accent" x="925" y="360" text-anchor="middle" font-size="15" font-weight="600">spallocator encodes this once</text>
   <text class="muted" x="925" y="395" text-anchor="middle" font-size="13">array overloads of</text>
-  <text class="ink mono" x="925" y="420" text-anchor="middle" font-size="13">make_pool_unique /</text>
-  <text class="ink mono" x="925" y="442" text-anchor="middle" font-size="13">make_pool_shared</text>
+  <text class="ink mono" x="925" y="420" text-anchor="middle" font-size="13">make_pool_unique / make_arena_*</text>
+  <text class="muted" x="925" y="446" text-anchor="middle" font-size="12">make_pool_shared: same guarantee, stdlib picks the order</text>
   <text class="muted" x="925" y="480" text-anchor="middle" font-size="12">tests lock the rollback path</text>
 
   <text class="muted" x="48" y="595" font-size="13">Exception safety = contract about what remains · not “we don’t throw”</text>

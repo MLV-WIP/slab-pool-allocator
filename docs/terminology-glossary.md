@@ -34,7 +34,7 @@ Pool / Arena   (first-class public APIs — production peers)
                           └── Slot  (one allocatable cell of the slab’s elem_size)
 ```
 
-Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling).  
+Plus, on **Pool** only: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling). **Arena** throws `std::out_of_range` above `maxSizeClassUserBytes` (`std::bad_alloc` from its adapters).  
 **Domain** is optional prose for “a Pool or an Arena” — not a public type and not above Pool/Arena.
 
 ### Glossary
@@ -50,7 +50,7 @@ Plus: **SlabProxy** for oversized / beyond-ladder allocations (no slot recycling
 | **Block** | One contiguous mapped allocation owned by a Shard, divided into a fixed number of Slots. Type: `Block<Alignment>` (runtime `elem_size` / slot count; freemap capacity sized for worst-case slots at that alignment). Growth adds Blocks; `trim` / reclaim detaches empty Blocks. | Short, clear in APIs (`getBlockCount`, `reclaimEmptyBlocks`); stack reads Pool\|Arena → Slab → Shard → Block → Slot. |
 | **Slot** | One allocatable cell inside a Block (exact base required on free). Size is the owning Slab’s runtime `elem_size`. Pool places a hidden header at the slot base and returns `base + header_size` to the user. | Single unambiguous name for the cell unit. |
 | **Item** | Backend allocation returned by `ISlab::allocateItem` / freed by `deallocateItem`. For `Slab`, the Item **is** the **slot base**; for `SlabProxy`, a standalone `new[]` base. Not the Pool **user pointer**. | Keeps the `ISlab` Item API clear; use Slot/slot base in slab-layer prose and user pointer at Pool. |
-| **SlabProxy** | Backend for large / overflow footprints: each allocate is a standalone system `new[]` (no Block/Slot freemap). Implements `ISlab`. | Clear overflow backend name. |
+| **SlabProxy** | Pool-only backend for large / overflow footprints (Arena throws `std::out_of_range` instead): each allocate is a standalone system `new[]` (no Block/Slot freemap). Implements `ISlab`. | Clear overflow backend name. |
 | **Footprint** | `user_size + header_size` used for class selection — not bare user size. | Avoids off-by-header misestimates. |
 | **Alignment class / ladder / size class** | Alignment class (16/32/64/128) and its discrete `ElemSize` rungs (128 has 15 rungs). | Prefer “alignment class” over retired “axis”. |
 | **Header** | Pool-owned metadata bytes at the slot base (magic, tag/header width, footprint or compact-8/standard routing hints). | Slab backends never interpret it. |
@@ -80,12 +80,12 @@ Disambiguation rule when both appear in one paragraph:
 
 | Term | Location | Convention |
 |------|----------|------------|
-| **registry index / class index** | `Pool` (`slabs16[i]`, `selectClassIndex`) | Never say “registry slot” (collides with allocatable **Slot**). |
+| **registry index / class index** | `impl::DomainEngine` (`slabs16[i]`, `selectClassIndex`) | Never say “registry slot” (collides with allocatable **Slot**). |
 | **arena teardown / dispose** | `Arena` (not Pool) | Quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then bulk reclaim via `dispose` / `~Arena` / `reset`+epoch. Outstanding `make_arena_unique<Type>` / `make_arena_shared<Type>` results no-op after that quiescent phase end. Concurrent leftover drop during phase end is undefined. `make_arena_shared` payloads derived from `std::enable_shared_from_this` must be destroyed while the Arena is still live. Pool death order is `make_pool_unique<Type>` / `make_pool_shared<Type>` results (and leftover `weak_ptr`s) first, then the Pool object. Never call `Pool` itself an “arena.” |
 | **BumpArena** | Deferred peer | Monotonic cursor / region (solver need B); **not** this slab-backed `Arena`. |
 | **`ISlab`** | `spallocator/impl/islab.hpp` | Narrow virtual backend interface (`Slab` / `SlabProxy`). |
-| **`Slab`** | `spallocator/impl/slab.hpp` | Runtime-`elem_size` size-class engine (`Slab<Alignment, Lock>`); all three Pool ladders. |
+| **`Slab`** | `spallocator/impl/slab.hpp` | Runtime-`elem_size` size-class engine (`Slab<Alignment, Lock>`); all four ladders (16 / 32 / 64 / 128) on Pool and Arena. |
 | **`retained_mapped_bytes`** | `PoolStats` | Mapped **Block** bytes across size-class Slabs (not live client use; not `SlabProxy`). |
 | **`Block` APIs & members** | `spallocator/impl/block.hpp`, `spallocator/impl/slab.hpp` | `Block<Alignment>`, `publishBlockBufferLocked`, `getBlockCount`, `getBlockCapacity`, `reclaimEmptyBlocks`, `findBlockForSlot`, `blocks_`, `block_available_map_`, `trimmed_blocks_`, `address_index_`, `total_live_blocks_`. |
 | **Block sizing knobs** | `spallocator/impl/block.hpp` / `configure` | `SPALLOCATOR_SLAB_TARGET_BYTES` / `kSlabTargetBytes`, `SPALLOCATOR_SLAB_TARGET_MULTIPLIER` / `kSlabTargetMultiplier` size individual **Blocks**. |
-| **`mlvlib` control block** | `mlvlib/lifetime_observer.hpp` | Say `LifetimeObserver` control block when contrasting with `PoolControlBlock`. |
+| **`mlvlib` control block** | `mlvlib/lifetimeobserver.hpp` | Say `LifetimeObserver` control block when contrasting with `PoolControlBlock`. |

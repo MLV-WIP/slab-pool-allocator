@@ -27,8 +27,10 @@ or leak slots the pool thinks are live.
 
 Array overloads of `make_pool_unique` / `make_pool_shared` (and the Arena
 twins) encode that protocol once so callers don’t reinvent it. If construction
-of element *k* throws, the factory reverse-destroys `k-1 … 0`, reclaims the
-slots, and rethrows.
+of element *k* throws, the factory destroys the elements already built,
+reclaims the slots, and rethrows. `make_pool_unique` and the Arena factories
+destroy in reverse order (`k-1 … 0`). `make_pool_shared` delegates to
+`std::allocate_shared`, so the standard library chooses the order.
 
 The caller observes either a fully built smart pointer or no allocation left
 behind. Tests lock the rollback path — the three steps are the teaching payload,

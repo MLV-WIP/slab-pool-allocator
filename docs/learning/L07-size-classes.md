@@ -37,9 +37,11 @@ mis-estimate waste.
 ## How spallocator applies
 
 Ladders are a *policy*, not a law of nature. Alignment classes **16 / 32 / 64**
-each ship **16 rungs**; class **128** ships **15** (stops at 24576). Over-max
-goes through `SlabProxy` (`new[]` / `delete[]`). Intermediate classes (48, 96,
-192, …) cut pure power-of-two waste while keeping the table manageable.
+each ship **16 rungs**; class **128** ships **15** (stops at 24576). On Pool,
+over-max goes through `SlabProxy` (`new[]` / `delete[]`). Arena has no
+`SlabProxy`: `allocate` above `maxSizeClassUserBytes` throws
+`std::out_of_range`, and its adapters throw `std::bad_alloc`. Intermediate
+classes (48, 96, 192, …) cut pure power-of-two waste while keeping the table manageable.
 
 ## History / path chosen
 

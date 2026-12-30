@@ -255,7 +255,7 @@ PoolControlBlock* control() const noexcept;  // diagnostics
 | | |
 |--|--|
 | **Effects** | Constructs an empty pool with a heap `PoolControlBlock` (`heap_owned_ == false`); all alignment-class Slabs installed with `DefaultSlabLock` (or the requested `Lock` via `std::in_place_type<Lock>`); first **Blocks** follow preallocate knobs (default: alignment class ≤16 and ElemSize ≤256). |
-| **Default lock macro** | Define at most one of `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Defining more than one is a compile-time error (`slab_mutex.hpp`). |
+| **Default lock macro** | Set `SPALLOCATOR_LOCK_POLICY` to one of the constants `SPALLOCATOR_LOCK_SPINLOCK` (default), `SPALLOCATOR_LOCK_STD_MUTEX`, or `SPALLOCATOR_LOCK_NULL`, for example `-DSPALLOCATOR_LOCK_POLICY=SPALLOCATOR_LOCK_NULL` (or pass `./configure --with-lock-policy=spinlock\|mutex\|null` / `make LOCK_POLICY=...`). Any other value is a compile-time error (`slab_mutex.hpp`). |
 | **`isThreadSafe()` / `lockPolicyName()`** | Report whether this `Pool`’s slabs use a thread-safe lock (`mlvlib::lock_traits<Lock>::is_thread_safe`) and its policy name (`"spinlock"`, `"std::mutex"`, `"null"`, or `"custom"`). |
 | **`~Pool`** | Marks the control block dead, then destroys slabs. Destroy allocations (`make_pool_unique<Type>`, `make_pool_shared<Type>`, containers) **before** the Pool object, including any `weak_ptr` from `make_pool_shared` that still holds the combined block. Outstanding `PoolLifetimeToken`s may observe `!alive`. Leftover deleters / `PoolAllocator` / Pool PMR after `~Pool` are misuse and undefined behavior: the stored `Pool*` is dangling, so a later free is not a guaranteed abort. A release build may still print `spallocator Pool misuse` and abort if that dangling pointer reaches deallocate; a sanitizer may terminate first. A factory or allocator constructed from an already-dead token stores a null `Pool*`; that null path is a defined abort on deallocate. Dispose while `make_arena_unique<Type>` / `make_arena_shared<Type>` results remain is **Arena**. |
 | **Thread safety** | Construct/destroy from one thread; do not use the pool concurrently with its destructor. Runtime allocate/free concurrency is supported iff `isThreadSafe()` is `true` (pools built with `mlvlib::NullLock` require single-threaded or externally serialized access). |
@@ -396,7 +396,7 @@ destructors — file handles, locks, nested owning pointers, etc.
 Quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then destroy
 or `dispose` the Arena object while some `make_arena_unique<Type>` /
 `make_arena_shared<Type>` results may still exist. That marks the control block dead
-(or bumps **epoch** on `reset`) and frees slab storage. When those smart
+and frees slab storage. (`reset` instead bumps **epoch** and keeps the Blocks mapped for the next phase.) When those smart
 pointers later run `ArenaDeleter` after that quiescent phase end, they see
 `!alive` / stale epoch and **no-op**: no `~T()`, no `try_deallocate`.
 Concurrent leftover handle drop during phase end is undefined. Intentional
@@ -517,8 +517,14 @@ footprint) before releasing the slot.
 |--|--------------|------------------|
 | **`nullptr`** | Treated as success (no-op) via `try_deallocate` path | Returns `true` |
 | **Success** | Slot returned to the slab (or `delete[]` on large path) | Returns `true` |
-| **Failure** | Throws `std::invalid_argument` (invalid / corrupt header, double-free, non-pool pointer, or slab-layer rejection) | Returns `false` (does not throw) |
+| **Detected failure** | Throws `std::invalid_argument` (invalid / corrupt header, double-free of a Slot that is still free, or slab-layer rejection) | Returns `false` (does not throw) |
 | **Thread safety** | Safe | Safe |
+
+These checks are best-effort misuse detection on size-class Slots. They do
+not make an invalid free safe. Once a freed Slot has been reused, freeing the
+stale pointer releases the new owner's Slot. The header is read before any
+check, so a pointer that did not come from this library can fault.
+`SlabProxy` allocations carry no hints to verify.
 
 Prefer `try_deallocate` from `noexcept` contexts (`PoolDeleter`,
 `PoolAllocator::deallocate`). Prefer throwing `deallocate` when the caller can
@@ -594,7 +600,7 @@ PoolStats stats();
 |--|--|
 | **Returns** | Best-effort snapshot of counters and high-water marks (HWMs). Not a single transactional freeze under concurrency. |
 | **`live_*` vs `retained_*`** | Live = outstanding client allocations. Retained = bytes in size-class **Blocks** still mapped (may stay high after free until `trim`). |
-| **`live_hwm`** | Best-effort peak live count: cheap relaxed max on each successful allocate, and refreshed in `stats()`. After `Arena::reset`, allocations abandoned by that reset are not treated as still live for later peaks. Cumulative `alloc_ok` / `free_ok` are unchanged by reset. |
+| **`live_hwm`** | Best-effort peak live count. By default (`SPALLOCATOR_POOL_COUNTERS=0`) it is the highest live count observed at `stats()` calls. With `SPALLOCATOR_POOL_COUNTERS=1` it is also updated by a relaxed max on each successful allocate. After `Arena::reset`, allocations abandoned by that reset are not treated as still live for later peaks. Cumulative `alloc_ok` / `free_ok` are unchanged by reset. |
 | **`retained_hwm`** | Advanced when `stats()` or `trim()` observes a higher retained total (not on every allocate). |
 | **`alloc_ok` / `free_ok` / `*_fail`** | Hot-path tallies; **off by default** (`SPALLOCATOR_POOL_COUNTERS=0`) so allocate/free avoid extra atomic RMWs. Enable with `-DSPALLOCATOR_POOL_COUNTERS=1` or `./configure --enable-pool-counters`. When disabled, these fields read as 0. `kPoolCountersEnabled` reports the build setting. |
 | **Thread safety** | Safe; enabled counters use relaxed atomics. |
@@ -643,10 +649,16 @@ allocate during the phase, then `dispose` / `reset` / `~Arena`.
 
 | Member | Contract |
 |--------|----------|
-| **`dispose` / `~Arena`** | Marks the control block dead and drops slabs. Callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` first. Outstanding `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; their `ArenaDeleter`s no-op (`!alive` → skip `~T` and free). Concurrent leftover handle drop during phase end is undefined. Destroy `make_arena_shared` payloads derived from `std::enable_shared_from_this` while the Arena is live; leftover handles of those types can leak the heap control block. Using the objects after dispose is invalid. Dispose is one-shot. |
-| **`reset`** | Quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` first. Bumps **epoch** and retain-capacity reclaim. Prior tokens become stale and no-op after that quiescent phase end; the Arena stays alive for new allocations. Concurrent leftover drop during reset is undefined. Destroy `enable_shared_from_this` payloads before reset. |
-| **`allocate` / `deallocate`** | Same header protocol as Pool while the Arena is live. Concurrent allocate/free is supported during the phase when `arena.isThreadSafe()` is `true`. Those operations, and every other Arena call that touches `engine_`, must be quiet at `dispose` / `reset` / `~Arena`. After dispose, `allocate` throws; `deallocate` is not the leftover-handle path (handles use `ArenaDeleter`). |
-| **`lifetime_token()`** | `ArenaLifetimeToken` (alive + epoch). Factories snapshot that token into `ArenaDeleter`. |
+| **`dispose` / `~Arena`** | Marks the control block dead and drops slabs. Callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` first. Outstanding `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; their `ArenaDeleter`s no-op (`!alive` → skip `~T` and free). Concurrent leftover handle drop during phase end is undefined. Destroy `make_arena_shared` payloads derived from `std::enable_shared_from_this` while the Arena is live; leftover handles of those types can leak the heap control block. Using the objects after dispose is invalid. Dispose is one-shot; calling `dispose` again does nothing. |
+| **`reset`** | Quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` first. Bumps **epoch** and retain-capacity reclaim. Prior tokens become stale and no-op after that quiescent phase end; the Arena stays alive for new allocations. Concurrent leftover drop during reset is undefined. Destroy `enable_shared_from_this` payloads before reset. After dispose, `reset` throws `std::logic_error`. |
+| **`allocate` / `deallocate`** | Same header protocol as Pool while the Arena is live. Concurrent allocate/free is supported during the phase when `arena.isThreadSafe()` is `true`. Those operations, and every other Arena call that touches `engine_`, must be quiet at `dispose` / `reset` / `~Arena`. After dispose, `allocate` and `deallocate` throw `std::logic_error` and `try_deallocate` returns `false`. Leftover handles go through `ArenaDeleter`. |
+| **`trim(keep_min = 1)`** | Same as [`Pool::trim`](#trim): reclaims empty Blocks and returns the count. After dispose, throws `std::logic_error`. |
+| **`stats()`** | Returns an `ArenaStats`, an alias of [`PoolStats`](#stats--poolstats). After dispose, throws `std::logic_error`. |
+| **`live_allocation_count()`** | Number of live allocations. Returns `0` after dispose. |
+| **`isThreadSafe()` / `lockPolicyName()`** | Report the lock policy's thread safety and name. After dispose, return `false` and an empty string. |
+| **`is_alive()`** | `true` until `dispose`. |
+| **`control()`** | `ArenaControlBlock*` for diagnostics. |
+| **`lifetime_token()`** | `ArenaLifetimeToken` (alive + epoch). Factories snapshot that token into `ArenaDeleter`. On the token, `alive()` / `operator bool` are true only while the Arena is live and the epoch matches, `get()` returns the `Arena*` in that case and `nullptr` otherwise, `epoch()` is the captured epoch, and `control()` is the control block. |
 | **Lock policy** | Same compile-time `DefaultSlabLock` / `std::in_place_type<Lock>` choices as Pool. |
 
 `make_arena_shared` stays **split-block**: object in Arena storage, heap
@@ -787,14 +799,14 @@ struct PoolDeleter {
 template<typename T>
 struct PoolDeleter<T[]> {
     Pool* pool = nullptr;
-    const std::size_t size;                 // element count
+    std::size_t size = 0;                   // element count
     void operator()(T* p) const noexcept;   // reverse-order dtors, then free
 };
 ```
 
 | Piece | Description |
 |-------|-------------|
-| `pool` | Non-owning `Pool*` (from `Pool&` / `PoolHandle` / token ctors). Pool must outlive the deleter. |
+| `pool` | Non-owning `Pool*` (from `Pool*` / `Pool&` / `PoolHandle` / token ctors). Pool must outlive the deleter. |
 | `size` (array) | Number of elements to destroy; stored in the deleter when the array was created. Array unique handles default-construct, move-assign, and swap like scalar handles. |
 | `operator()` | If `p` is null: no-op. Else: destructor(s), then `try_deallocate`. While the Pool is live, a bad pointer or a null `Pool*` **`std::abort()`**. Free after `~Pool` uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort. Dispose-with-owners is Arena. |
 
@@ -806,13 +818,13 @@ destroyed).
 ```cpp
 template<typename T, typename... Args>
     requires (!std::is_array_v<T>)
-unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, Args&&... args);
-// also: Pool&, PoolHandle const&
+unique_pool_ptr<T> make_pool_unique(Pool* pool, Args&&... args);
+// also: Pool&, PoolHandle const&, PoolLifetimeToken const&
 
 template<typename T>  // T = U[]
     requires std::is_unbounded_array_v<T>
-unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t size);
-// also: Pool&, PoolHandle const&
+unique_pool_ptr<T> make_pool_unique(Pool* pool, std::size_t size);
+// also: Pool&, PoolHandle const&, PoolLifetimeToken const&
 
 // Bounded array forms are deleted — use std::array or U[].
 ```
@@ -821,26 +833,26 @@ unique_pool_ptr<T> make_pool_unique(PoolLifetimeToken const& token, std::size_t 
 
 | Parameter | Description |
 |-----------|-------------|
-| `token` / `pool` / `handle` | Live domain used for `allocate` / free. |
+| `pool` / `handle` / `token` | Live domain used for `allocate` / free. |
 | `args...` | Forwarded to `T`’s constructor via placement new. |
 
 | | |
 |--|--|
 | **Returns** | `unique_pool_ptr<T>` owning the constructed object. |
 | **Alignment** | Uses `alignof(T)`, raised to `kMinAlignment` (`4`) when the type asks for 1 or 2. `static_assert` that it is `≤ kMaxAlignment` (`128`). Raw `Pool::allocate` / `Arena::allocate` still require a power of two in `[4, 128]`. |
-| **Exceptions** | If construction throws, the raw block is returned to the pool, then the exception propagates (**strong guarantee**). Allocation failures throw as from `Pool::allocate`. |
+| **Exceptions** | `std::logic_error` if `pool` is null or the token / handle is dead or empty. If construction throws, the raw block is returned to the pool, then the exception propagates (**strong guarantee**). Allocation failures throw as from `Pool::allocate`. |
 
 **Unbounded array `T = U[]`**
 
 | Parameter | Description |
 |-----------|-------------|
-| `token` / `pool` / `handle` | Live domain for the block. |
+| `pool` / `handle` / `token` | Live domain for the block. |
 | `size` | Number of default-constructed `U` elements. |
 
 | | |
 |--|--|
 | **Returns** | `unique_pool_ptr<U[]>` with deleter holding `size`. |
-| **Exceptions** | `std::bad_array_new_length` if `sizeof(U) * size` would overflow. If the *k*-th element constructor throws, elements `[0, k)` are destroyed in reverse order, the block is freed, then the exception propagates. |
+| **Exceptions** | `std::logic_error` if `pool` is null or the token / handle is dead or empty. `std::bad_array_new_length` if `sizeof(U) * size` would overflow. If the *k*-th element constructor throws, elements `[0, k)` are destroyed in reverse order, the block is freed, then the exception propagates. |
 
 ```cpp
 auto u = spallocator::make_pool_unique<Widget>(pool, arg1, arg2);
@@ -854,19 +866,19 @@ auto u2 = spallocator::make_pool_unique<Widget>(h, arg1);
 ```cpp
 template<typename T, typename... Args>
     requires (!std::is_array_v<T>)
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, Args&&... args);
-// also: Pool&, PoolHandle const&
+std::shared_ptr<T> make_pool_shared(Pool* pool, Args&&... args);
+// also: Pool&, PoolHandle const&, PoolLifetimeToken const&
 
 template<typename T>
     requires std::is_unbounded_array_v<T>
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size);
-// also: Pool&, PoolHandle const&
+std::shared_ptr<T> make_pool_shared(Pool* pool, std::size_t size);
+// also: Pool&, PoolHandle const&, PoolLifetimeToken const&
 
 template<typename T>
     requires std::is_unbounded_array_v<T>
-std::shared_ptr<T> make_pool_shared(PoolLifetimeToken const& token, std::size_t size,
+std::shared_ptr<T> make_pool_shared(Pool* pool, std::size_t size,
                                     const std::remove_extent_t<T>& init_value);
-// also: Pool&, PoolHandle const&
+// also: Pool&, PoolHandle const&, PoolLifetimeToken const&
 ```
 
 Builds a `std::shared_ptr` with `std::allocate_shared` and `PoolAllocator`, so
@@ -885,6 +897,8 @@ control block because skip-`~T` leaves the internal `weak_ptr` alive.
 | Single object | domain, ctor `args...` | `allocate_shared<T>(PoolAllocator<T>{…}, args...)` |
 | Array | domain, `size` | `size` default-initialized elements; length in the control block. `alignof(U)` of 1 or 2 is raised to `kMinAlignment`. |
 | Array + value | domain, `size`, `init_value` | `size` elements copy-initialized from `init_value` |
+
+**Exceptions:** `std::logic_error` if `pool` is null or the token / handle is dead or empty. The array overloads throw `std::bad_array_new_length` if `sizeof(U) * size` would overflow and `std::out_of_range` if that byte count exceeds `kMaxAllocationBytes`. Other allocation and construction failures propagate from `std::allocate_shared` / `PoolAllocator`.
 
 Bounded array overloads are deleted. Do **not** leave outstanding
 `make_pool_shared<Type>` results or `weak_ptr`s from them across `~Pool`;
@@ -948,6 +962,7 @@ public:
     using value_type = T;
     // POCCA / POCMA / POCS = false_type; is_always_equal = false_type
 
+    explicit PoolAllocator(Pool* pool) noexcept;
     explicit PoolAllocator(PoolLifetimeToken const& token) noexcept;
     explicit PoolAllocator(Pool& pool) noexcept;
     explicit PoolAllocator(PoolHandle const& handle) noexcept;
@@ -957,15 +972,17 @@ public:
 
     [[nodiscard]] T* allocate(std::size_t n);
     void deallocate(T* p, std::size_t n) noexcept;
+    [[nodiscard]] Pool* pool() const noexcept;
 };
 ```
 
 | Member / parameter | Description |
 |--------------------|-------------|
-| Constructor | Takes `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (snapshots `Pool*`). |
+| Constructor | Takes `Pool*`, `PoolLifetimeToken`, `Pool&`, or `PoolHandle` (snapshots `Pool*`). |
 | Rebind ctor | Shares the same `Pool*` when containers rebind to node types. |
 | `allocate(n)` | Space for `n` × `T` at `alignof(T)`, raised to `kMinAlignment` (`4`) when `alignof(T)` is 1 or 2. Throws `bad_array_new_length` on overflow; **`bad_alloc`** if the Pool pointer is null; otherwise same as `Pool::allocate`. |
 | `deallocate(p, n)` | Returns storage for `p`. `n` ignored. `noexcept`. While the Pool is live, a bad pointer or a null `Pool*` **aborts**. Use after `~Pool` is undefined behavior. |
+| `pool()` | Returns the stored `Pool*`, or `nullptr` if built from a null, dead, or empty source. |
 | Equality | True iff both allocators share the same `Pool*`. |
 
 Propagation traits are false because the domain is external and must not

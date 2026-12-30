@@ -25,7 +25,7 @@
 
   <rect class="domain" x="80" y="175" width="480" height="120" rx="14"/>
   <text class="ink" x="320" y="220" text-anchor="middle" font-size="20" font-weight="600">Pool = lifetime / ownership domain</text>
-  <text class="muted" x="320" y="252" text-anchor="middle" font-size="15">isolate · dispose · route</text>
+  <text class="muted" x="320" y="252" text-anchor="middle" font-size="15">isolate · route · retain</text>
 
   <rect class="slab" x="120" y="320" width="120" height="70" rx="10"/>
   <text class="ink" x="180" y="360" text-anchor="middle" font-size="14">Slab</text>

@@ -56,9 +56,10 @@ A custom pool makes the trap look harmless because the “heap” is your own
 object — same pairing problem, different API:
 
 ```cpp
-void* raw = pool.allocate(sizeof(T), alignof(T));
+std::byte* raw = pool.allocate(sizeof(T), std::max(alignof(T), kMinAlignment));
 T* p = new (raw) T(args...);
 // ... early return / throw / borrow ...
+p->~T();
 pool.deallocate(raw);   // maybe never runs
 ```
 
