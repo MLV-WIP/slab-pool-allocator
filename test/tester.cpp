@@ -726,8 +726,10 @@ TEST(PoolTest, StatsCountsAllocAndFreeFailures)
     EXPECT_THROW(pool.allocate(16, 12), std::invalid_argument); // not power of two
     EXPECT_THROW(pool.allocate(kMaxAllocationBytes + 1), std::out_of_range);
 
-    std::byte junk{};
-    EXPECT_FALSE(pool.try_deallocate(&junk));
+    // Room for the largest header in front of the pointer; zero bytes are not a
+    // valid header tag, so decode rejects it without reading out of bounds.
+    alignas(kMaxAlignment) std::byte junk[2 * kMaxAlignment]{};
+    EXPECT_FALSE(pool.try_deallocate(junk + kMaxAlignment));
 
     PoolStats s = pool.stats();
     EXPECT_EQ(s.alloc_ok, 0u);
@@ -2515,6 +2517,8 @@ TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
 {
     // Release leftover unique drop prints "Pool misuse" and aborts.
     // ASan may terminate first with stack-use-after-scope on the dangling Pool*.
+    // TSan reports heap-use-after-free on the freed slot header, then the
+    // destroyed Pool faults.
     EXPECT_DEATH(
         {
             unique_pool_ptr<int> ptr;
@@ -2524,7 +2528,7 @@ TEST(PoolDeathTest, LeftoverUniquePtrAfterPoolDeathAborts)
             } // ~Pool while the unique handle remains
             ptr.reset();
         },
-        "Pool misuse|stack-use-after-scope");
+        "Pool misuse|stack-use-after-scope|heap-use-after-free");
 }
 
 
