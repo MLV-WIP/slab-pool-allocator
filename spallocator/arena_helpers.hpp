@@ -275,6 +275,12 @@ namespace spallocator
         requires std::is_bounded_array_v<T>
     void make_arena_unique(Arena& arena, Args&&... args) = delete;
 
+    // Split-block: object in the Arena, heap control block + ArenaDeleter.
+    // Payloads derived from std::enable_shared_from_this are excluded from
+    // the leftover rescue and must be destroyed while the Arena is live,
+    // before dispose / reset / ~Arena. Skipping ~T leaves their internal
+    // weak_ptr alive, which can leak the heap control block. This applies to
+    // every make_arena_shared overload.
     template<typename T, typename... Args>
         requires (!std::is_array_v<T>)
     std::shared_ptr<T> make_arena_shared(ArenaLifetimeToken token, Args&&... args)
@@ -414,9 +420,13 @@ namespace spallocator
 
     // Same shape as PoolAllocator; holds ArenaLifetimeToken (alive + epoch).
     // allocate throws bad_alloc if !alive; deallocate no-ops if disposed/reset.
-    // Prefer order: destroy containers before dispose/reset when ~T matters.
-    // Note: allocate_shared with ArenaAllocator can put the control block in the
-    // Arena — prefer make_arena_shared (heap CB + ArenaDeleter).
+    // Destroy every container using ArenaAllocator before dispose / reset /
+    // ~Arena. Only deallocate no-ops afterward; a container destructor can
+    // still touch reclaimed storage, even for trivially destructible T. The
+    // leftover rescue covers only make_arena_unique / make_arena_shared.
+    // Likewise drop every shared_ptr and weak_ptr from allocate_shared with
+    // ArenaAllocator before phase end: the control block can live in the
+    // Arena. Use make_arena_shared (heap CB + ArenaDeleter) for the rescue.
     template<typename T>
     class ArenaAllocator
     {

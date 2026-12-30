@@ -90,7 +90,7 @@ These rows are about where the **Pool or Arena object** lives, not where
 | | **Stack / scope** | **Heap** |
 |--|-------------------|----------|
 | **Pool** | `Pool pool;` — the enclosing C++ scope or member destroys the Pool object after its allocations are gone | `PoolHandle::create()` — heap Pool object with no stack/scope home; retires when handles and live allocations are both zero. `std::unique_ptr<Pool>` / `new Pool` is heap storage for the Pool object; the caller still destroys that Pool |
-| **Arena** | `Arena arena;` — scope end runs `~Arena` (or you call `dispose` / `reset`). Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object; destroying those handles is rescued. `enable_shared_from_this` payloads must die while the Arena is live | `std::unique_ptr<Arena>`, heap member, or `new Arena` — the caller still disposes or destroys the Arena object |
+| **Arena** | `Arena arena;` — scope end runs `~Arena` (or you call `dispose` / `reset`). Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after the Arena object; destroying those handles is rescued after a quiescent phase end (quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` first; see [Lifetime models](#lifetime-models)). `enable_shared_from_this` payloads must die while the Arena is live | `std::unique_ptr<Arena>`, heap member, or `new Arena` — the caller still disposes or destroys the Arena object |
 
 Details and sketches: [Lifetime models](#lifetime-models). Concepts:
 [CONCEPTS.md — Pool vs Arena use cases](CONCEPTS.md#pool-vs-arena-use-cases).
@@ -908,7 +908,12 @@ using unique_arena_ptr = std::unique_ptr<T, ArenaDeleter<T>>;
 `ArenaDeleter` holds an `ArenaLifetimeToken` (alive + epoch). While the token
 matches, the deleter runs `~T()` and frees. After `dispose` / `~Arena` or a
 `reset` that stales the epoch, the deleter skips `~T()` and free. Leftover
-handles may be destroyed after dispose; using `*p` after dispose is invalid.
+handles may be destroyed after a quiescent phase end; using `*p` after
+dispose is invalid. Before `dispose`, `reset`, or `~Arena`, quiesce every
+Arena call that touches `engine_`: allocate, free (`deallocate` /
+`try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`,
+`live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`.
+Concurrent leftover drop during phase end is undefined.
 `make_arena_shared` payloads derived from `std::enable_shared_from_this`
 are excluded from that leftover-handle rescue: destroy them while the Arena
 is still live. Array unique handles default-construct, move-assign, and swap
@@ -1030,9 +1035,18 @@ Pulled by `spallocator/arena.hpp` / `spallocator.hpp` (via `arena_helpers.hpp`).
 Same STL allocator shape as `PoolAllocator`, but holds an `ArenaLifetimeToken`
 (alive + epoch). `allocate` throws `bad_alloc` if disposed/epoch-stale, and
 maps Arena ladder-max / oversize failures to `bad_alloc`. `alignof(T)` of 1
-or 2 is raised to `kMinAlignment`. `deallocate` no-ops when `!alive`. Prefer
-destroying containers before `dispose` / `reset` when element destructors
-matter. Equality: same control block **and** epoch.
+or 2 is raised to `kMinAlignment`. `deallocate` no-ops when `!alive`.
+Equality: same control block **and** epoch.
+
+**Destroy every container that uses `ArenaAllocator` before `dispose`,
+`reset`, or `~Arena`.** Only the adapter's `deallocate` no-ops afterward. A
+container destructor can still walk nodes or destroy elements in reclaimed
+storage, even for trivially destructible elements (for example
+`std::list<int>` or `std::map<int, int>`). The leftover-handle rescue covers
+only `make_arena_unique` and `make_arena_shared` results. The same rule
+applies to `std::allocate_shared` with an `ArenaAllocator`: drop every
+`shared_ptr` and `weak_ptr` before phase end, because the control block can
+live in the Arena.
 
 ```cpp
 spallocator::Arena arena;
@@ -1048,10 +1062,17 @@ v.push_back(42);
 **Header:** `spallocator/arena_pmr.hpp` (include explicitly; not part of
 `spallocator.hpp`).
 
-`std::pmr::memory_resource` backed by an Arena. Same dispose/reset contract as
-`ArenaDeleter`: allocate → `bad_alloc` if `!alive`; deallocate → no-op if dead.
+`std::pmr::memory_resource` backed by an Arena. After dispose or reset,
+`allocate` throws `bad_alloc` and `deallocate` no-ops.
 Oversize / ladder-max failures map to `bad_alloc`. `is_equal` requires the same
 control block **and** epoch.
+
+**Destroy every container that uses `ArenaMemoryResource` before `dispose`,
+`reset`, or `~Arena`.** Only the adapter's `deallocate` no-ops afterward. A
+container destructor can still touch reclaimed storage, even for trivially
+destructible elements (for example `std::pmr::list<int>`). The
+leftover-handle rescue covers only `make_arena_unique` and
+`make_arena_shared` results.
 
 ```cpp
 #include "spallocator/arena_pmr.hpp"
@@ -1104,7 +1125,7 @@ against the submodule root.
 | `Arena::allocate` | throws (disposed / oversize / caps) | Concurrent allocate/free supported during the phase when `arena.isThreadSafe()` is `true`; must be quiet at `dispose` / `reset` / `~Arena` |
 | `Arena::dispose` / `reset` / `~Arena` | leftover handles no-op after quiescent phase end | Callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`. Single-threaded phase mutation is not enough. Concurrent leftover handle drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live |
 | `ArenaDeleter` | no-op if `!alive` or epoch-stale; otherwise `~T` + free | Arena may die while leftover handles remain, after phase-end quiescence. Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block |
-| `ArenaAllocator::deallocate` / `ArenaMemoryResource::deallocate` | no-op if disposed / epoch-stale | Same as Arena |
+| `ArenaAllocator::deallocate` / `ArenaMemoryResource::deallocate` | no-op if disposed / epoch-stale | Same as Arena. Destroy containers before `dispose` / `reset` / `~Arena`; only the adapter `deallocate` no-ops, and the leftover rescue covers only `make_arena_unique` / `make_arena_shared` results |
 | `LifetimeObserver::isAlive` | — | Race-free liveness bit |
 | `PoolLifetimeToken::get` / `PoolHandle::get` / `ArenaLifetimeToken::get` | — | Pointer load is race-free against death; using the returned pointer still needs shared sync with destroy |
 | `PoolControlBlock::non_empty_slabs` / `live_allocation_count` | — | Chase `DomainEngine`; callers must not race `~Pool` / heap retire |

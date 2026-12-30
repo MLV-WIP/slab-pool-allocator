@@ -52,6 +52,13 @@ namespace spallocator
     //
     // Size-class ladder only — no SlabProxy (`DomainEngine<false>`). Oversized
     // allocate throws (see maxSizeClassUserBytes). Pool keeps Proxy for overflow.
+    //
+    // Quiescence: before dispose, reset, or ~Arena, callers must quiesce every
+    // Arena call that touches engine_: allocate, deallocate / try_deallocate,
+    // factories, live-handle destruction, trim(), stats(),
+    // live_allocation_count(), isThreadSafe(), and lockPolicyName(). Leftover
+    // handles may be destroyed after that quiescent phase end. Dropping one
+    // concurrently with phase end is undefined.
     class Arena
     {
     public:
@@ -73,10 +80,12 @@ namespace spallocator
         bool try_deallocate(std::byte* item) noexcept;
 
         // Mark dead + drop DomainEngine storage. Outstanding ArenaDeleters no-op.
+        // Requires quiescence first (see the class comment).
         void dispose();
 
         // Bump epoch + retain-capacity reclaim (warm Blocks/freemaps; bump gens).
         // Prior tokens become stale and no-op; Arena stays alive for new allocs.
+        // Requires quiescence first (see the class comment).
         void reset();
 
         std::size_t trim(std::size_t keep_min = 1);

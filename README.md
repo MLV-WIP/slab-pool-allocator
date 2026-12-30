@@ -198,6 +198,8 @@ Short concept tour:
 ```cpp
 #include "spallocator/spallocator.hpp"
 
+#include <vector>
+
 int main() {
     spallocator::Pool pool;  // Thread-safe by default
 
@@ -215,7 +217,7 @@ int main() {
     auto copy = shared;  // Both point to same object
 
     // STL containers with pool allocator
-    std::vector<int, spallocator::PoolAllocator<int>> vec(pool);
+    std::vector<int, spallocator::PoolAllocator<int>> vec{spallocator::PoolAllocator<int>(pool)};
     vec.push_back(42);
 
     return 0;

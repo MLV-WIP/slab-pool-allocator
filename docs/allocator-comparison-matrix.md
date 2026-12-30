@@ -77,7 +77,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | **LD_PRELOAD / replace malloc** | built-in | built-in | system | Y | Y | Y | Y | Y | Y | **N** — library API (`Pool` / factories / PMR); not libc interpose |
 | **Header / metadata placement** | in-band chunks | out-of-band meta + group hdr | zone + region meta | extent/run meta | span meta | page/segment meta | large ranges, low meta | address-mask headers | superblock headers | **Y** — front header at slot base (Block/Slot/class hints + magic); freemap out-of-band |
 | **Lifetime / domain teardown** | N (process heap) | N | N (zones ≠ phase domain) | P (arenas; not typed lifetime) | P | P (`mi_heap` destroy) | P | P | N | **Y** — Pool orderly; Arena `dispose`/`reset`+epoch |
-| **Smart ptrs outlive domain dispose (no-op deleter)** | **N** | **N** | **N** | **N** (destroy invalidates) | **N** | **N** (`mi_heap_destroy` invalidates) | **N** | **N** | **N** | **Y** on **Arena** (`ArenaDeleter` + token/epoch; [§2.3](#smart-pointers-outlive-domain-dispose)); Pool is owners-first |
+| **Smart ptrs outlive domain dispose (no-op deleter)** | **N** | **N** | **N** | **N** (destroy invalidates) | **N** | **N** (`mi_heap_destroy` invalidates) | **N** | **N** | **N** | **Y** on **Arena** after a quiescent phase end (`ArenaDeleter` + token/epoch; [§2.3](#smart-pointers-outlive-domain-dispose)); Pool is owners-first |
 | **Typed factories / PMR** | N | N | N | N | N | N | N | N | N | **Y** — `make_pool_*` / `make_arena_*`, `PoolAllocator`, `PoolMemoryResource` |
 
 ### 2.2 Bump / arena / region family (vs spallocator Pool / Arena)
@@ -90,7 +90,7 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 | **Typed / sized recycle** | N | N | N | N | N | N | N | **Y** |
 | **Thread safety** | usually ST / external sync | usually ST | unsync by default | typically ST | engine rules | often **per-thread arenas** | usually ST or TLS | **Y/P** — `SpinLock` / `mutex` / `NullLock`; shards |
 | **Domain lifetime (phase teardown)** | Y | Y | Y | Y | Y | Y | Y | **Y** |
-| **Smart ptrs outlive dispose** | **N** | **N** | **N** | **N** (`~T` still runs → UAF if domain gone) | **N** | **N** | **N** | **Y** on **Arena** (token/epoch no-op); protobuf UniquePtr = **P** cousin |
+| **Smart ptrs outlive dispose** | **N** | **N** | **N** | **N** (`~T` still runs → UAF if domain gone) | **N** | **N** | **N** | **Y** on **Arena** after a quiescent phase end (token/epoch no-op); protobuf UniquePtr = **P** cousin |
 | **Layout locality (visit-order pack)** | Y | Y | Y | Y | Y | Y | Y | **weak** for heterogeneous nodes |
 | **General `malloc` replacement** | N | N | N | N | N | N | N | **N** |
 
@@ -103,7 +103,9 @@ Legend: **Y** = first-class / documented; **P** = partial / tunable / mode-depen
 **Post-destroy typed owners:** Almost no mainstream arena/region/pool exposes
 `unique_ptr`/`shared_ptr` that may outlive dispose with a **live-checked** no-op
 deleter. spallocator does on **`Arena`** (`ArenaLifetimeToken` + `ArenaDeleter`; skip `~T`
-and free when `!alive` or epoch-stale). `make_arena_shared` payloads derived
+and free when `!alive` or epoch-stale). Before `dispose`, `reset`, or
+`~Arena`, callers must quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`. Destroying leftover handles is rescued after that quiescent phase end;
+dropping one concurrently with phase end is undefined. `make_arena_shared` payloads derived
 from `std::enable_shared_from_this` must still be destroyed while the Arena
 is live. Do **not** confuse with jemalloc /
 mimalloc “arena/heap destroy,” which **invalidate** outstanding pointers, or
@@ -112,7 +114,7 @@ with Folly/PMR/LLVM bump where the domain must outlive owners (Folly
 
 | System | Outlive dispose safely? | Notes |
 |--------|:-----------------------:|-------|
-| **spallocator `Arena`** | **Y** | Live token + epoch; dispose-with-owners is a first-class Arena contract |
+| **spallocator `Arena`** | **Y** (after a quiescent phase end) | Live token + epoch; dispose-with-owners is a first-class Arena contract |
 | **spallocator `Pool`** | **N** (owners first, then `~Pool`) | Destroy-Pool-with-live-owners is unsupported misuse |
 | C++ PMR monotonic / pool resources | **N** | Resource must outlive containers |
 | Folly `Arena` + `allocate_unique` | **N** | `deallocate` no-op while alive; `~T` still runs |

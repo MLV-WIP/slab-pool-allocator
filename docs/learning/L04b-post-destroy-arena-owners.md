@@ -74,7 +74,7 @@ first-class product feature. Side-by-side detail is in
 | LLVM bump / Zig `ArenaAllocator` / Rust bumpalo | **N** | Domain or lifetime rules keep owners from outliving reset/destroy |
 | jemalloc / mimalloc heap destroy | **N** | Bulk discard; outstanding pointers are invalid afterward |
 | protobuf `Arena::UniquePtr` | **P** cousin | Construction-time arena flag; the arena owns messages. Objects must not be *used* after arena death. Not a live token |
-| spallocator **Arena** | **Y** | Live token + epoch; skip `~T()` and free when the domain is already gone |
+| spallocator **Arena** | **Y** (after a quiescent phase end) | Live token + epoch; skip `~T()` and free when the domain is already gone |
 | spallocator **Pool** | **N** | Owners first, then `~Pool` |
 
 ## Sharp edge

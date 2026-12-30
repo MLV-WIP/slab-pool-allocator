@@ -277,7 +277,7 @@ namespace spallocator
 
         // Atomic load is race-free against mark_dead. The returned Arena* is
         // not safe to use unless the caller separately synchronizes with
-        // dispose / ~Arena.
+        // dispose / reset / ~Arena.
         return block_->arena();
     }
 

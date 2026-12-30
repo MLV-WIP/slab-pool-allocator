@@ -26,8 +26,12 @@ Keep these lifetimes separate:
   `make_arena_unique<Type>`, `make_arena_shared<Type>`, and Arena containers.
 
 Stack/scope versus heap is about the **Arena object**. Death order is about
-**allocations** versus that Arena object. Leftover allocation handles after
-dispose are part of the Arena contract.
+**allocations** versus that Arena object. Leftover `make_arena_unique<Type>`
+and `make_arena_shared<Type>` handles after dispose are part of the Arena
+contract. Containers are excluded: destroy every container that uses
+`ArenaAllocator` or `ArenaMemoryResource` before `dispose` / `reset` /
+`~Arena`. Only the adapter’s `deallocate` no-ops afterward, and a container
+destructor can still touch reclaimed storage, even for `std::list<int>`.
 
 ## Tracked deleters watch alive and epoch
 
@@ -69,10 +73,14 @@ finalization — there is no destruction order. Do not park durable resources
 objects you might abandon on dispose.
 
 Allocate after dispose throws (`std::logic_error` from `Arena::allocate`;
-`bad_alloc` on ArenaAllocator / Arena PMR). Deallocate after dispose no-ops.
-That is Arena’s contract. Pool’s dead-domain path throws on allocate. A
-deallocate against a null `Pool*` aborts. Leftover deallocate after `~Pool`
-uses a dangling `Pool*` and is undefined behavior, not a guaranteed abort.
+`bad_alloc` on ArenaAllocator / Arena PMR). After dispose, `ArenaDeleter`
+and the `deallocate` of ArenaAllocator / Arena PMR no-op. Raw
+`Arena::deallocate` throws `std::logic_error`, and `Arena::try_deallocate`
+returns `false`. That is Arena’s contract. On Pool, a factory given a dead
+token or handle throws, and so does `allocate` on an adapter constructed
+from one. A deallocate against a null `Pool*` aborts. Any leftover use of a
+deleter or adapter built before `~Pool`, allocate or deallocate, uses a
+dangling `Pool*` and is undefined behavior, not a guaranteed abort.
 
 ## Takeaways
 

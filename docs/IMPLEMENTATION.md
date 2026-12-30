@@ -1028,7 +1028,7 @@ slab internals; they enforce RAII and exception safety on top.
 | `ArenaLifetimeToken` | Alive bit + epoch on `ArenaControlBlock`; `ArenaDeleter` no-ops when dead or stale |
 | `ArenaDeleter` | Live token → `~T` and free; after quiescent `dispose` / `reset` / `~Arena` → skip `~T` and free. Concurrent leftover drop during phase end is undefined |
 | `make_arena_unique` / `make_arena_shared` | Placement `new` into the Arena; shared stays split-block (heap CB + `ArenaDeleter`). `enable_shared_from_this` payloads must be destroyed while the Arena is live |
-| `ArenaAllocator` / `ArenaMemoryResource` | Token-backed STL / PMR adapters; deallocate no-ops when disposed or epoch-stale |
+| `ArenaAllocator` / `ArenaMemoryResource` | Token-backed STL / PMR adapters; deallocate no-ops when disposed or epoch-stale. Containers must be destroyed before `dispose` / `reset` / `~Arena`, because their destructors can still touch reclaimed storage; the leftover rescue covers only `make_arena_unique` / `make_arena_shared` results |
 
 ### `PoolAllocator` design decisions
 

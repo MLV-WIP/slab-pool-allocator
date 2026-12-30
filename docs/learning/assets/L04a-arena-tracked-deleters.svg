@@ -70,5 +70,5 @@
   <rect class="step" x="850" y="450" width="260" height="50" rx="10" stroke="#A67C1A"/>
   <text class="warn" x="980" y="482" text-anchor="middle" font-size="15" font-weight="600">!alive / stale → no-op</text>
 
-  <text class="muted" x="48" y="590" font-size="15">Domain object scope is the Arena — allocation scope is make_arena_unique / containers</text>
+  <text class="muted" x="48" y="590" font-size="15">Domain object scope is the Arena — leftover rescue covers make_arena_unique / make_arena_shared; destroy containers first</text>
 </svg>

@@ -50,8 +50,13 @@ namespace spallocator
     // Prefer ArenaAllocator<T> when the container type can bake the allocator in.
     //
     // Holds ArenaLifetimeToken (block_refs + epoch). allocate throws bad_alloc if
-    // !alive (disposed / epoch-stale); deallocate no-ops if dead — same contract
-    // as ArenaDeleter. Arena is size-class only: oversize maps to bad_alloc.
+    // !alive (disposed / epoch-stale); deallocate no-ops if dead. Arena is
+    // size-class only: oversize maps to bad_alloc.
+    //
+    // Destroy every container using this resource before dispose / reset /
+    // ~Arena. Only deallocate no-ops afterward; a container destructor can
+    // still touch reclaimed storage, even for trivially destructible T. The
+    // leftover rescue covers only make_arena_unique / make_arena_shared.
     class ArenaMemoryResource : public std::pmr::memory_resource
     {
     public:

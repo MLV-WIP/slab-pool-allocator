@@ -762,8 +762,8 @@ resource lifetime.
 |--------|------|
 | `make_pool_unique` / `make_pool_shared` | Exclusive / shared ownership on a **Pool**. Unique uses `PoolDeleter` (`~T` + freemap free). Shared uses `allocate_shared`: object and control block share one Pool block; a `weak_ptr` keeps that block until the last weak drops |
 | `make_arena_unique` / `make_arena_shared` | Same factories on an **Arena**; `ArenaDeleter` holds `ArenaLifetimeToken` (alive + epoch) |
-| `PoolAllocator<T>` / `ArenaAllocator<T>` | Lets STL containers draw from a Pool or an Arena (preferred type-based path) |
-| `PoolMemoryResource` / `ArenaMemoryResource` | `std::pmr::memory_resource` adapters (`pool_pmr.hpp` / `arena_pmr.hpp`) |
+| `PoolAllocator<T>` / `ArenaAllocator<T>` | Lets STL containers draw from a Pool or an Arena (preferred type-based path). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`; only `make_arena_unique` / `make_arena_shared` results get the leftover rescue |
+| `PoolMemoryResource` / `ArenaMemoryResource` | `std::pmr::memory_resource` adapters (`pool_pmr.hpp` / `arena_pmr.hpp`). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`, as with `ArenaAllocator` |
 | `PoolHandle` | Optional heap Pool pin; `create()` auto-retires when handles and live allocs are both zero |
 
 Arrays destroy elements in **reverse** construction order — the same rule as
