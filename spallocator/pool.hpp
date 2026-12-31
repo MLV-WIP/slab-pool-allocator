@@ -60,12 +60,6 @@ namespace spallocator
 
         ~Pool();
 
-        // Non-copyable and non-movable.
-        Pool(const Pool&) = delete;
-        Pool& operator=(const Pool&) = delete;
-        Pool(Pool&&) = delete;
-        Pool& operator=(Pool&&) = delete;
-
     public: // allocation & reclamation
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
@@ -105,6 +99,12 @@ namespace spallocator
         // Observer / factory token (block_refs only).
         PoolLifetimeToken lifetime_token();
         [[nodiscard]] PoolControlBlock* control() const noexcept { return control_; }
+
+    private: // non-copyable / non-movable
+        Pool(const Pool&) = delete;
+        Pool& operator=(const Pool&) = delete;
+        Pool(Pool&&) = delete;
+        Pool& operator=(Pool&&) = delete;
 
     private: // internal helpers
         // Forwards to the engine; retires a heap Pool when the engine reports pinned.

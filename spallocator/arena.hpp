@@ -71,12 +71,6 @@ namespace spallocator
 
         ~Arena();
 
-        // Non-copyable and non-movable.
-        Arena(const Arena&) = delete;
-        Arena& operator=(const Arena&) = delete;
-        Arena(Arena&&) = delete;
-        Arena& operator=(Arena&&) = delete;
-
     public: // allocation & reclamation
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
@@ -123,6 +117,12 @@ namespace spallocator
 
         [[nodiscard]] ArenaControlBlock* control() const noexcept { return control_; }
         [[nodiscard]] bool is_alive() const noexcept;
+
+    private: // non-copyable / non-movable
+        Arena(const Arena&) = delete;
+        Arena& operator=(const Arena&) = delete;
+        Arena(Arena&&) = delete;
+        Arena& operator=(Arena&&) = delete;
 
     private: // internal helpers
         void require_live_engine() const;

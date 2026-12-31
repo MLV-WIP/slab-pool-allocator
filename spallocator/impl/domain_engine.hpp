@@ -428,12 +428,6 @@ namespace impl
 
         ~DomainEngine() = default;
 
-        // Non-copyable and non-movable.
-        DomainEngine(const DomainEngine&) = delete;
-        DomainEngine& operator=(const DomainEngine&) = delete;
-        DomainEngine(DomainEngine&&) = delete;
-        DomainEngine& operator=(DomainEngine&&) = delete;
-
         // Arena::reset: abandon live items; keep warm size-class Blocks.
         void reset_retain_capacity();
 
@@ -484,6 +478,12 @@ namespace impl
         // can surface the specific reason (generation mismatch, already free, …).
         // true => caller (Pool) must release_handle_ref on its control block.
         bool deallocate_live(std::byte* item);
+
+    private: // non-copyable / non-movable
+        DomainEngine(const DomainEngine&) = delete;
+        DomainEngine& operator=(const DomainEngine&) = delete;
+        DomainEngine(DomainEngine&&) = delete;
+        DomainEngine& operator=(DomainEngine&&) = delete;
 
     private: // slab install and lookup
         template<mlvlib::BasicLockable Lock>
