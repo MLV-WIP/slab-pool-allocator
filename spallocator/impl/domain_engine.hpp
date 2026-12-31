@@ -73,8 +73,8 @@ namespace spallocator
     inline constexpr std::size_t kSlabNativeAlignment = 16;
     inline constexpr std::size_t kMaxAlignment = 128;
 
-    // Default request alignment for Pool::allocate — matches ::operator new
-    // (C++17 __STDCPP_DEFAULT_NEW_ALIGNMENT__).
+    // Default request alignment for Pool::allocate and Arena::allocate —
+    // matches ::operator new (C++17 __STDCPP_DEFAULT_NEW_ALIGNMENT__).
     inline constexpr std::size_t kDefaultAlignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
     static_assert(kDefaultAlignment >= kMinAlignment &&
                       kDefaultAlignment <= kMaxAlignment,
@@ -106,9 +106,10 @@ namespace spallocator
     static_assert(kLadder16Count <= 16,
                   "Compact 8-byte header encodes slabs16 class_index in 4 bits");
 
-    // Pool cold-start: which size-class engines map a first data block in
-    // Pool(). Engines for every alignment class are always constructed (immutable
-    // for the pool lifetime -> lock-free resolve). Override via -D / ./configure.
+    // Domain cold-start: which size-class engines map a first data block when
+    // the engine is constructed. Engines for every alignment class are always
+    // constructed (immutable for the engine lifetime -> lock-free resolve).
+    // Override via -D / ./configure.
 #ifndef SPALLOCATOR_PREALLOCATE_MAX_ELEM_SIZE
 #  define SPALLOCATOR_PREALLOCATE_MAX_ELEM_SIZE 256u
 #endif
@@ -413,9 +414,12 @@ namespace impl
     template<bool EnableSlabProxy = true>
     class DomainEngine
     {
-    public:
+    public: // construction & destruction
         DomainEngine();
 
+        // Single-binary lock-policy selection (e.g. DomainEngine(std::in_place_type<std::mutex>)).
+        // Leaves DomainEngine parameterized only by EnableSlabProxy while
+        // instantiating every Slab with Lock.
         template<mlvlib::BasicLockable Lock>
         explicit DomainEngine(
             std::in_place_type_t<Lock> tag,
@@ -424,6 +428,7 @@ namespace impl
 
         ~DomainEngine() = default;
 
+        // Non-copyable and non-movable.
         DomainEngine(const DomainEngine&) = delete;
         DomainEngine& operator=(const DomainEngine&) = delete;
         DomainEngine(DomainEngine&&) = delete;
@@ -437,16 +442,36 @@ namespace impl
             return EnableSlabProxy;
         }
 
+    public: // allocation & reclamation
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
+
+        // Throws std::invalid_argument (or from the slab layer) on bad pointers.
         void deallocate(std::byte* item);
+
+        // Non-throwing free for noexcept clients. Returns false if the pointer
+        // is not a live allocation of this domain.
         bool try_deallocate(std::byte* item) noexcept;
+
+        // Release fully empty size-class slab buffers back to the OS.
+        // Default growth is monotonic (free reuses slots but does not shrink);
+        // call trim() at quiet points when peak RSS should be returned.
+        // keep_min is per size class (clamped to >= 1). Returns slabs deleted.
         std::size_t trim(std::size_t keep_min = 1);
 
+    public: // observability & concurrency metadata
+        // Best-effort counters + high-water marks; see PoolStats.
         PoolStats stats();
+
+        // Outstanding user allocations (successful allocate minus successful free).
         [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
+
+        // Sum of size-class slab buffer bytes currently retained (not SlabProxy).
         std::size_t getAllocatedMemory();
+
+        // Concurrency contract of this domain's size-class Slabs.
         [[nodiscard]] bool isThreadSafe() const noexcept;
+
         [[nodiscard]] std::string_view lockPolicyName() const noexcept;
 
         [[nodiscard]] std::uint64_t non_empty_slabs() const noexcept
@@ -454,10 +479,13 @@ namespace impl
             return non_empty_slabs_.load(std::memory_order_acquire);
         }
 
+        // Non-null free path shared by deallocate() / try_deallocate(). Throws
+        // slab-layer std::invalid_argument on fail-closed rejects so deallocate()
+        // can surface the specific reason (generation mismatch, already free, …).
         // true => caller (Pool) must release_handle_ref on its control block.
         bool deallocate_live(std::byte* item);
 
-    private:
+    private: // slab install and lookup
         template<mlvlib::BasicLockable Lock>
         void init_slabs();
 
@@ -477,10 +505,21 @@ namespace impl
         void observe_live_hwm(std::uint64_t live) noexcept;
         void observe_retained_hwm(std::uint64_t retained_bytes) noexcept;
 
+    private: // data members
+        // Live-allocation tracking lives in each Slab / SlabProxy under its own lock.
+        // This sticky 64-bit mask is latched once per slab on its first allocation,
+        // so steady-state allocate/free takes no domain-global atomic and no 0<->1 fence.
         std::atomic<std::uint64_t> non_empty_slabs_{0};
         std::atomic<std::uint64_t>* handle_refs_{nullptr};
         const bool* heap_owned_{nullptr};
 
+        // Eager, immutable registries: every ladder rung is installed in
+        // the DomainEngine constructor and never replaced. Resolve is lock-free;
+        // per-shard locks still protect freemaps / data-block growth.
+        // Whether a class maps a first data block at birth is controlled by
+        // kPreallocateMaxElemSize / kPreallocateMaxAlignment.
+        // Each ladder is Slab<Alignment, Lock> (runtime elem_size per rung).
+        // large_slab is installed only when EnableSlabProxy is true.
         std::array<std::unique_ptr<ISlab>, kLadder16Count> slabs16{};
         std::array<std::unique_ptr<ISlab>, kLadder32Count> slabs32{};
         std::array<std::unique_ptr<ISlab>, kLadder64Count> slabs64{};
@@ -501,6 +540,10 @@ namespace impl
     using PoolDomainEngine = DomainEngine<true>;
     using ArenaDomainEngine = DomainEngine<false>;
 
+
+    // ---------------------------------------------------------------------------
+    // DomainEngine — Construction & destruction
+    // ---------------------------------------------------------------------------
 
     template<bool EnableSlabProxy>
     inline DomainEngine<EnableSlabProxy>::DomainEngine()
@@ -563,6 +606,10 @@ namespace impl
             .bit = bit,
         };
     }
+
+    // ---------------------------------------------------------------------------
+    // DomainEngine — Allocation & reclamation
+    // ---------------------------------------------------------------------------
 
     template<bool EnableSlabProxy>
     inline std::byte* DomainEngine<EnableSlabProxy>::allocate(std::size_t item_size,
@@ -875,6 +922,10 @@ namespace impl
         return slabs16[0] ? slabs16[0]->lockPolicyName() : std::string_view{};
     }
 
+
+    // ---------------------------------------------------------------------------
+    // DomainEngine — Internal helpers
+    // ---------------------------------------------------------------------------
 
     template<bool EnableSlabProxy>
     template<mlvlib::BasicLockable Lock>

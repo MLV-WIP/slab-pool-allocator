@@ -50,36 +50,64 @@ namespace spallocator
 
     class Pool
     {
-    public:
+    public: // construction & destruction
         Pool();
 
+        // Single-binary lock-policy selection (e.g. Pool(std::in_place_type<std::mutex>)).
+        // Leaves Pool non-templated while instantiating every Slab with Lock.
         template<mlvlib::BasicLockable Lock>
         explicit Pool(std::in_place_type_t<Lock> tag);
 
         ~Pool();
 
+        // Non-copyable and non-movable.
         Pool(const Pool&) = delete;
         Pool& operator=(const Pool&) = delete;
         Pool(Pool&&) = delete;
         Pool& operator=(Pool&&) = delete;
 
+    public: // allocation & reclamation
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
+
+        // Throws std::invalid_argument (or from the slab layer) on bad pointers.
         void deallocate(std::byte* item);
+
+        // Non-throwing free for noexcept clients (PoolAllocator, PoolDeleter).
+        // Returns false if the pointer is not a live allocation of this domain.
         bool try_deallocate(std::byte* item) noexcept;
+
+        // Release fully empty size-class slab buffers back to the OS.
+        // Default growth is monotonic (free reuses slots but does not shrink);
+        // call trim() at quiet points when peak RSS should be returned.
+        // keep_min is per size class (clamped to >= 1). Returns slabs deleted.
         std::size_t trim(std::size_t keep_min = 1);
 
+    public: // observability & concurrency metadata
+        // Best-effort counters + high-water marks; see PoolStats.
         PoolStats stats();
+
+        // Outstanding user allocations (successful allocate minus successful free).
         [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
+
+        // Sum of size-class slab buffer bytes currently retained (not SlabProxy).
         std::size_t getAllocatedMemory();
+
+        // Concurrency contract of this domain's size-class Slabs.
         [[nodiscard]] bool isThreadSafe() const noexcept;
+
         [[nodiscard]] std::string_view lockPolicyName() const noexcept;
 
+    public: // lifetime handles & tokens
+        // Handle sharing this pool's control block (bumps handle_refs + block_refs).
         PoolHandle handle();
+
+        // Observer / factory token (block_refs only).
         PoolLifetimeToken lifetime_token();
         [[nodiscard]] PoolControlBlock* control() const noexcept { return control_; }
 
-    private:
+    private: // internal helpers
+        // Forwards to the engine; retires a heap Pool when the engine reports pinned.
         void deallocate_live(std::byte* item);
 
         // Owns the Pool's control-block pin only while the constructor is
@@ -109,11 +137,16 @@ namespace spallocator
             ControlCtorGuard& operator=(const ControlCtorGuard&) = delete;
         };
 
+    private: // data members
         PoolControlBlock* control_{nullptr};
         ControlCtorGuard control_ctor_guard_{nullptr};
         impl::PoolDomainEngine engine_;
     };
 
+
+    // ---------------------------------------------------------------------------
+    // Pool — Construction & destruction
+    // ---------------------------------------------------------------------------
 
     inline Pool::Pool()
         : Pool(std::in_place_type<DefaultSlabLock>)
@@ -134,7 +167,8 @@ namespace spallocator
 
     inline Pool::~Pool()
     {
-        // Publish dead before ~engine_ tears down slabs.
+        // Publish dead before ~engine_ tears down slabs so later handle and
+        // token observers see !alive.
         if (control_)
         {
             control_->mark_dead();
@@ -142,6 +176,10 @@ namespace spallocator
             control_ = nullptr;
         }
     }
+
+    // ---------------------------------------------------------------------------
+    // Pool — Allocation & reclamation
+    // ---------------------------------------------------------------------------
 
     inline std::byte* Pool::allocate(std::size_t size, std::size_t alignment)
     {
@@ -187,7 +225,9 @@ namespace spallocator
 
     inline void Pool::deallocate_live(std::byte* item)
     {
-        // Cache control_ before engine free: heap Pool may retire mid-call.
+        // Cache control_ before the engine free: once deallocateItem unlocks,
+        // another thread may retire and delete this heap Pool. Do not touch
+        // Pool members after engine_.deallocate_live returns.
         PoolControlBlock* const ctrl = control_;
         if (engine_.deallocate_live(item)) [[unlikely]]
         {
@@ -199,6 +239,10 @@ namespace spallocator
     {
         return engine_.trim(keep_min);
     }
+
+    // ---------------------------------------------------------------------------
+    // Pool — Observability & concurrency metadata
+    // ---------------------------------------------------------------------------
 
     inline PoolStats Pool::stats()
     {
@@ -224,6 +268,10 @@ namespace spallocator
     {
         return engine_.lockPolicyName();
     }
+
+    // ---------------------------------------------------------------------------
+    // Pool — Lifetime handles & tokens
+    // ---------------------------------------------------------------------------
 
     inline PoolHandle Pool::handle()
     {

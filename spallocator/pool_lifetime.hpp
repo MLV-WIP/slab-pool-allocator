@@ -106,7 +106,7 @@ namespace spallocator
         PoolControlBlock(PoolControlBlock&&) = delete;
         PoolControlBlock& operator=(PoolControlBlock&&) = delete;
 
-    private: // data members
+    private: // data members (packed into a single 64-byte cache line)
         std::atomic<std::uint64_t> block_refs_{0};
         std::atomic<std::uint64_t> handle_refs_{0};
         std::atomic<std::uint64_t> retire_epoch_{0};

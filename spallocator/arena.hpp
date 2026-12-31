@@ -61,22 +61,32 @@ namespace spallocator
     // concurrently with phase end is undefined.
     class Arena
     {
-    public:
+    public: // construction & destruction
         Arena();
 
+        // Single-binary lock-policy selection (e.g. Arena(std::in_place_type<std::mutex>)).
+        // Leaves Arena non-templated while instantiating every Slab with Lock.
         template<mlvlib::BasicLockable Lock>
         explicit Arena(std::in_place_type_t<Lock> tag);
 
         ~Arena();
 
+        // Non-copyable and non-movable.
         Arena(const Arena&) = delete;
         Arena& operator=(const Arena&) = delete;
         Arena(Arena&&) = delete;
         Arena& operator=(Arena&&) = delete;
 
+    public: // allocation & reclamation
         std::byte* allocate(std::size_t size,
                             std::size_t alignment = kDefaultAlignment);
+
+        // Throws std::invalid_argument (or from the slab layer) on bad pointers.
         void deallocate(std::byte* item);
+
+        // Non-throwing free for noexcept clients (ArenaAllocator, ArenaDeleter).
+        // Returns false if the pointer is not a live allocation of this domain,
+        // or if the Arena is already disposed.
         bool try_deallocate(std::byte* item) noexcept;
 
         // Mark dead + drop DomainEngine storage. Outstanding ArenaDeleters no-op.
@@ -88,18 +98,33 @@ namespace spallocator
         // Requires quiescence first (see the class comment).
         void reset();
 
+        // Release fully empty size-class slab buffers back to the OS.
+        // Default growth is monotonic (free reuses slots but does not shrink);
+        // call trim() only while the Arena is live, and quiesce it with the
+        // other engine calls before dispose, reset, or ~Arena.
+        // keep_min is per size class (clamped to >= 1). Returns slabs deleted.
         std::size_t trim(std::size_t keep_min = 1);
 
+    public: // observability & concurrency metadata
+        // Best-effort counters + high-water marks; see ArenaStats.
         ArenaStats stats();
+
+        // Outstanding user allocations (successful allocate minus successful free).
         [[nodiscard]] std::uint64_t live_allocation_count() const noexcept;
+
+        // Concurrency contract of this domain's size-class Slabs.
         [[nodiscard]] bool isThreadSafe() const noexcept;
+
         [[nodiscard]] std::string_view lockPolicyName() const noexcept;
 
+    public: // lifetime handles & tokens
+        // Factory token (block_refs + epoch).
         ArenaLifetimeToken lifetime_token();
+
         [[nodiscard]] ArenaControlBlock* control() const noexcept { return control_; }
         [[nodiscard]] bool is_alive() const noexcept;
 
-    private:
+    private: // internal helpers
         void require_live_engine() const;
 
         // Engine construction can throw after the control block exists.
@@ -107,6 +132,7 @@ namespace spallocator
         // here before propagating.
         void release_control_after_failed_construct() noexcept;
 
+    private: // data members
         ArenaControlBlock* control_{nullptr};
         std::unique_ptr<impl::ArenaDomainEngine> engine_;
     };
