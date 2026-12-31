@@ -1,4 +1,4 @@
-// PoolLifetimeToken (deleter pin) vs PoolHandle::create() (heap domain).
+// PoolLifetimeToken (observer / factory argument) vs PoolHandle::create() (heap domain).
 #include "spallocator/impl/helper.hpp"
 #include "spallocator/spallocator.hpp"
 

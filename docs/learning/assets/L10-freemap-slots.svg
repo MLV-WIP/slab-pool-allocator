@@ -72,7 +72,7 @@
     <rect class="used" x="364" y="144" width="44" height="36" rx="4"/>
   </g>
   <text class="muted" x="328" y="450" text-anchor="middle" font-size="13">teal = free bit · slate = in use</text>
-  <text class="ink" x="328" y="486" text-anchor="middle" font-size="14">Slab owns Blocks across shards · DynBitset coarse filter</text>
+  <text class="ink" x="328" y="486" text-anchor="middle" font-size="14">Slab owns Blocks across shards · DynBitset fallback filter</text>
 
   <!-- Free path -->
   <rect class="panel" x="640" y="118" width="512" height="220" rx="12"/>

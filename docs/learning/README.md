@@ -20,9 +20,11 @@ social-media post draft.
 | 01 | [Every allocate is a promise to deallocate](L01-raii-pairing.md) | Object lifetime *is* resource lifetime |
 | 02 | [One owner at a time — start with unique_ptr](L02-unique-ownership.md) | At most one owner; move transfers |
 | 03 | [Sharing isn’t free — shared_ptr has a tax](L03-shared-ownership.md) | Shared responsibility + control block |
-| 04 | [delete is just the default last rite for memory](L04-custom-deleters.md) | Finalize then reclaim (policy) |
+| 04 | [delete is just the default last rite for memory](L04-custom-deleters.md) | Pool: finalize then reclaim; owners die first |
+| 04a | [The Arena may die while handles remain](L04a-arena-tracked-deleters.md) | Tracked deleters; dispose with outstanding owners |
+| 04b | [Almost no arena lets the handle outlive dispose](L04b-post-destroy-arena-owners.md) | Arena handle-after-dispose is uncommon; using the object is still invalid |
 | 05 | [What must already be gone when construction throws?](L05-exception-safety.md) | Strong guarantee for array factories |
-| — | [Five steps off the raw-pointer happy path](R1-foundations-path.md) | How L01→L05 fit together |
+| — | [Steps off the raw-pointer happy path](R1-foundations-path.md) | How L01→L05 fit together |
 
 ### Composition & layout
 
@@ -42,7 +44,7 @@ library lessons** — not LinkedIn article/post kits.
 ## How to read
 
 1. Start with [L00](L00-spallocator-prologue.md) for context, then L01–L05
-   (+ R1), then L06–L10 (+ R2).
+   (including L04a and L04b; + R1), then L06–L10 (+ R2).
 2. Skim the hero SVG, then the article body.
 3. Follow links into [CONCEPTS.md](../CONCEPTS.md) / [API.md](../API.md) for
    mechanics.

@@ -51,9 +51,14 @@ auto q = std::move(p);   // q owns; p does not
 ```
 
 Application code still thinks in “exclusive handle.” The custom deleter
-specializes finalize + reclaim (and arena no-ops when the domain is already
-gone — later notes) without changing uniqueness. Prefer unique pool handles
-until sharing is a real requirement in that domain too.
+specializes finalize + reclaim without changing uniqueness. On Pool that last
+rite always runs, and the Pool object outlives the handle
+([L04](L04-custom-deleters.md)). Arena no-ops when the domain is already gone
+([L04a](L04a-arena-tracked-deleters.md)). Prefer unique handles until sharing
+is a real requirement in that domain too.
+
+`make_arena_unique` is the same exclusive model on Arena
+(`unique_arena_ptr`).
 
 ## Takeaways
 

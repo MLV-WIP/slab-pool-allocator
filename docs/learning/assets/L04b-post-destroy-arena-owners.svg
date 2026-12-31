@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">L04b — Post-destroy Arena owners</title>
+  <desc id="desc">After Arena dispose a leftover handle may still be destroyed; using the object is invalid. Pool remains owners-first.</desc>
+  <defs>
+    <style>
+      .bg { fill: #E6EBF0; }
+      .ink { fill: #0E1820; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .muted { fill: #5C6D7C; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; }
+      .accent { fill: #0A7A6C; }
+      .amber { fill: #A67C1A; }
+      .warn { fill: #A67C1A; }
+      .panel { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step { fill: #FFFFFF; stroke: #B8C4D0; stroke-width: 1.5; }
+      .step-on { fill: #E8F5F2; stroke: #0A7A6C; stroke-width: 2; }
+      .num { fill: #FFFFFF; font-family: "IBM Plex Sans", "DejaVu Sans", sans-serif; font-weight: 700; }
+      .mono { font-family: "IBM Plex Mono", "DejaVu Sans Mono", monospace; }
+    </style>
+    <marker id="arrT" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#0A7A6C"/>
+    </marker>
+    <marker id="arrW" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#A67C1A"/>
+    </marker>
+  </defs>
+  <rect class="bg" width="1200" height="630"/>
+  <text class="ink" x="48" y="56" font-size="28" font-weight="600">L04b · Post-destroy Arena owners</text>
+  <text class="muted" x="48" y="92" font-size="18">the handle may outlive dispose — using the object may not</text>
+
+  <!-- Domain gone -->
+  <rect class="panel" x="48" y="130" width="340" height="400" rx="12"/>
+  <circle class="amber" cx="88" cy="180" r="18"/>
+  <text class="num" x="88" y="186" text-anchor="middle" font-size="16">1</text>
+  <text class="ink" x="118" y="186" font-size="18" font-weight="600">Arena gone</text>
+  <rect class="step" x="80" y="230" width="270" height="80" rx="10" stroke="#A67C1A"/>
+  <text class="ink mono" x="215" y="268" text-anchor="middle" font-size="16">dispose / ~Arena</text>
+  <text class="muted" x="215" y="292" text-anchor="middle" font-size="14">slabs reclaimed</text>
+  <text class="muted" x="215" y="360" text-anchor="middle" font-size="15">handles may remain</text>
+  <path d="M215 390 V480" stroke="#A67C1A" stroke-width="3" marker-end="url(#arrW)"/>
+  <text class="muted" x="215" y="510" text-anchor="middle" font-size="14">yes-test starts here</text>
+
+  <!-- Handle destroy rescued -->
+  <rect class="panel" x="430" y="130" width="340" height="400" rx="12"/>
+  <circle class="accent" cx="470" cy="180" r="18"/>
+  <text class="num" x="470" y="186" text-anchor="middle" font-size="16">2</text>
+  <text class="ink" x="500" y="186" font-size="18" font-weight="600">Handle drop later</text>
+
+  <rect class="step" x="470" y="230" width="260" height="90" rx="10"/>
+  <text class="ink mono" x="600" y="270" text-anchor="middle" font-size="15">unique / shared</text>
+  <text class="muted" x="600" y="298" text-anchor="middle" font-size="14">ArenaDeleter runs</text>
+
+  <path d="M600 320 V350" stroke="#0A7A6C" stroke-width="3" marker-end="url(#arrT)"/>
+
+  <rect class="step-on" x="470" y="360" width="260" height="90" rx="10"/>
+  <text class="ink" x="600" y="400" text-anchor="middle" font-size="18" font-weight="600">Rescued</text>
+  <text class="muted mono" x="600" y="428" text-anchor="middle" font-size="15">skip ~T and free</text>
+
+  <!-- Object use invalid -->
+  <rect class="panel" x="812" y="130" width="340" height="400" rx="12"/>
+  <circle class="amber" cx="852" cy="180" r="18"/>
+  <text class="num" x="852" y="186" text-anchor="middle" font-size="16">3</text>
+  <text class="ink" x="882" y="186" font-size="18" font-weight="600">Object use</text>
+
+  <rect class="step" x="850" y="230" width="260" height="100" rx="10"/>
+  <text class="ink mono" x="980" y="275" text-anchor="middle" font-size="15">*p / methods</text>
+  <text class="muted" x="980" y="305" text-anchor="middle" font-size="14">storage already gone</text>
+
+  <rect class="step" x="850" y="360" width="260" height="70" rx="10" stroke="#A67C1A"/>
+  <text class="warn" x="980" y="402" text-anchor="middle" font-size="16" font-weight="600">still invalid</text>
+
+  <rect class="step" x="850" y="450" width="260" height="50" rx="10" stroke="#A67C1A"/>
+  <text class="warn" x="980" y="482" text-anchor="middle" font-size="15" font-weight="600">Pool is owners-first</text>
+
+  <text class="muted" x="48" y="590" font-size="15">Arena Y = leftover typed owners after dispose · Pool N = destroy owners first, then ~Pool</text>
+</svg>

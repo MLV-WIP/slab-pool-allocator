@@ -6,7 +6,7 @@
 
 using namespace spallocator;
 
-// alignas(8): Pool::allocate rejects alignof < 4 (empty types are often 1).
+// alignas(8) is optional here: factories raise alignof < 4 to kMinAlignment.
 struct alignas(8) ThrowOnNth {
     inline static int throw_at = -1;
     inline static int constructed = 0;

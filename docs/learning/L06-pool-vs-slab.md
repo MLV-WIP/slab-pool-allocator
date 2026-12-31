@@ -20,7 +20,8 @@ Debates collapse when you mix levels:
 
 - “Should we lock the pool?” might mean routing, freemap work, or whole-domain
   isolation.
-- “Is this an arena?” might mean bulk reclaim on `~Pool`, not “slabs are gone.”
+- “Is this an arena?” might mean **Arena** dispose / bulk reclaim, not “slabs
+  are gone,” and not Pool (Pool is owners-first).
 - Speeding up alloc/free of 64-byte objects is primarily a **slab** concern;
   naming “memory for this request handler” is primarily a **pool** concern.
 
@@ -30,12 +31,12 @@ metaphor for three jobs, onboarding will invent a fourth.
 ## How spallocator composes them
 
 ```text
-Pool → Slab → Block → Slot
+Pool / Arena → Slab → Block → Slot
 ```
 
 | Layer | Role |
 |-------|------|
-| **Pool** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header, own the eager set of Slabs, `trim` / accounting |
+| **Pool / Arena** | Public facades: lock-free routing by footprint + alignment, write/validate the allocation header, own the eager set of Slabs, `trim` / accounting |
 | **Slab** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
 | **Block** | Mapped chunk + freemap + generation |
 | **Slot** | Fixed cell; user pointer = slot base + header |

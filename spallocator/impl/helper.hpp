@@ -165,7 +165,8 @@ namespace spallocator
     inline constexpr std::size_t kMaxClassBytes =
         static_cast<std::size_t>(SPALLOCATOR_MAX_CLASS_BYTES);
 
-    // Largest ladder slot today is 16384 (alignment class 64); max header is 64.
+    // These floors predate alignment class 128 (largest slot 24576, header 128).
+    // They still check the class-64 limits: 16384 slot, 64 header.
     static_assert(kMaxAllocationBytes >= 16384u + 64u,
         "kMaxAllocationBytes must cover largest size-class footprint plus header");
     static_assert(kMaxClassBytes >= static_cast<std::size_t>(16u) * 16384u,

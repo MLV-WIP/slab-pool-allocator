@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
   <title id="title">L07 — Size classes &amp; fragmentation</title>
-  <desc id="desc">Ladder rungs with internal waste shaded; footprint equals user plus header; over-max goes to proxy.</desc>
+  <desc id="desc">Ladder rungs with internal waste shaded; footprint equals user plus header; over-max goes to proxy on Pool and throws on Arena.</desc>
   <defs>
     <style>
       .bg { fill: #E6EBF0; }
@@ -42,7 +42,7 @@
   <text class="ink mono" x="524" y="238" text-anchor="middle" font-size="14" font-weight="700">128</text>
   <text class="muted mono" x="600" y="238" text-anchor="middle" font-size="18">…</text>
 
-  <text class="muted" x="400" y="290" text-anchor="middle" font-size="14">16 rungs per alignment class · policy, not a law of nature</text>
+  <text class="muted" x="400" y="290" text-anchor="middle" font-size="14">16 rungs per class (15 for align 128) · policy, not a law of nature</text>
 
   <!-- footprint example -->
   <text class="ink" x="100" y="340" font-size="16" font-weight="600">Footprint = user + header</text>
@@ -70,8 +70,8 @@
   <text class="muted" x="966" y="388" text-anchor="middle" font-size="14">exact-fit heap search tax</text>
 
   <rect class="rung" x="812" y="434" width="308" height="70" rx="10"/>
-  <text class="ink mono" x="966" y="462" text-anchor="middle" font-size="14">over-max → SlabProxy</text>
-  <text class="muted" x="966" y="486" text-anchor="middle" font-size="13">new[] / delete[] fallback</text>
+  <text class="ink mono" x="966" y="462" text-anchor="middle" font-size="14">over-max: Pool → SlabProxy</text>
+  <text class="muted" x="966" y="486" text-anchor="middle" font-size="13">Arena → throws out_of_range</text>
 
   <text class="muted" x="600" y="580" text-anchor="middle" font-size="15">Never quote bare user size when the hot path pays for headers and alignment</text>
 </svg>

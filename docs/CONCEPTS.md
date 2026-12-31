@@ -11,8 +11,8 @@ isolation* boundary for a set of allocations. A slab is a *layout and recycling*
 strategy for fixed-size slots. This library’s `Pool` type *uses* many `Slab`s
 (plus a large-allocation path); neither concept subsumes the other.
 
-**Terminology:** Pool → **Slab** (size-class engine) → **Block** (mapped chunk) →
-**Slot**. See [terminology-glossary.md](terminology-glossary.md).
+**Terminology:** Pool / Arena → **Slab** (size-class engine) → **Block** (mapped
+chunk) → **Slot**. See [terminology-glossary.md](terminology-glossary.md).
 
 For signatures, parameters, and contracts, see [API.md](API.md). Build and run
 instructions stay in the [root README](../README.md).
@@ -28,6 +28,7 @@ to weaken them.
 
 - [How to read this guide](#how-to-read-this-guide)
   - [Reading path (short tour)](#reading-path-short-tour)
+- [Pool vs Arena use cases](#pool-vs-arena-use-cases)
 - [What is a pool, and why use one?](#what-is-a-pool-and-why-use-one)
 - [What is a slab, and why use one?](#what-is-a-slab-and-why-use-one)
 - [How this library composes them](#how-this-library-composes-them)
@@ -43,7 +44,7 @@ to weaken them.
 - [Choosing a memory strategy](#choosing-a-memory-strategy)
 - [Terminology](#terminology)
 - [Further reading](#further-reading)
-- Short ownership path: [learning/](learning/) (L01–L05)
+- Short ownership path: [learning/](learning/) (L01–L05, including L04a and L04b)
 
 ---
 
@@ -54,8 +55,9 @@ Suggested path:
 1. [Root README](../README.md) — build, test, demos; get something running  
 2. **This doc** — build intuition for the moving parts  
 3. Optional short tour: [learning/](learning/) — prologue + ownership
-   foundations (L00, then RAII → unique → shared → deleters → throw-safe
-   factories) with diagrams  
+   foundations (L00, then RAII → unique → shared → Pool deleters → Arena
+   tracked deleters → post-destroy Arena owners → throw-safe factories)
+   with diagrams  
 4. [API.md](API.md) — call the types correctly  
 5. [IMPLEMENTATION.md](IMPLEMENTATION.md) — invariants and trade-offs when you
    change or audit the code  
@@ -68,29 +70,30 @@ mechanics.
 
 A compact tour of the ideas that matter most in production use of this library
 (and as a checklist when auditing or teaching from the repo). Links stay inside
-spa/mlvlib docs and demos — not a separate course outline.
+slab-pool-allocator / mlvlib docs and demos — not a separate course outline.
 
-1. [What is a pool, and why use one?](#what-is-a-pool-and-why-use-one) — named
+1. [Pool vs Arena use cases](#pool-vs-arena-use-cases) — which type, and stack/scope vs heap  
+2. [What is a pool, and why use one?](#what-is-a-pool-and-why-use-one) — named
    lifetime / isolation domain  
-2. [What is a slab, and why use one?](#what-is-a-slab-and-why-use-one) — fixed-size
+3. [What is a slab, and why use one?](#what-is-a-slab-and-why-use-one) — fixed-size
    recycling (orthogonal to “pool”)  
-3. [How this library composes them](#how-this-library-composes-them) — hierarchy
-   Pool → Slab → Block → Slot; Item vs user pointer  
-4. [Size classes & fragmentation](#size-classes--fragmentation) — footprint +
+4. [How this library composes them](#how-this-library-composes-them) — hierarchy
+   Pool / Arena → Slab → Block → Slot; Item vs user pointer  
+5. [Size classes & fragmentation](#size-classes--fragmentation) — footprint +
    alignment classes, not bare `sizeof(T)`  
-5. [Headers beside the payload](#headers-beside-the-payload) — free recovers
+6. [Headers beside the payload](#headers-beside-the-payload) — free recovers
    layout without a caller size  
-6. [Slots, bitsets, and growth](#slots-bitsets-and-growth) — freemaps, durable
+7. [Slots, bitsets, and growth](#slots-bitsets-and-growth) — freemaps, durable
    Block indices, trim shells  
-7. [Finding a pointer’s owning Block](#finding-a-pointers-owning-block) — O(1)
+8. [Finding a pointer’s owning Block](#finding-a-pointers-owning-block) — O(1)
    verified hints vs cold fallback  
-8. [Locking & contention](#locking--contention) — lock-free Pool routing;
+9. [Locking & contention](#locking--contention) — lock-free Pool routing;
    per-Shard locks; `SpinLock` lives in **mlvlib**  
-9. [RAII on a custom pool](#raii-on-a-custom-pool) — orderly vs arena;
-   `PoolLifetimeToken` vs `PoolHandle` ([API](API.md#poollifetimetoken-vs-poolhandle))  
-10. [Choosing a memory strategy](#choosing-a-memory-strategy) — when *not* to use
-    a pool; bump peer deferred  
-11. [IMPLEMENTATION — Future work](IMPLEMENTATION.md#future-work) — Done /
+10. [RAII on a custom pool](#raii-on-a-custom-pool) — orderly **Pool** vs dispose
+   **Arena**; tokens / handles ([API](API.md#lifetime-models))  
+11. [Choosing a memory strategy](#choosing-a-memory-strategy) — Pool vs Arena;
+    bump peer deferred  
+12. [IMPLEMENTATION — Future work](IMPLEMENTATION.md#future-work) — Done /
     Deferred / Abandoned backlog (measure-gated)  
 
 **Runnable companions** (after `make demo`):
@@ -101,10 +104,83 @@ spa/mlvlib docs and demos — not a separate course outline.
 | [`demo_unique_move`](../demos/demo_unique_move.cpp) | Exclusive ownership moves across a call |
 | [`demo_shared_minimal`](../demos/demo_shared_minimal.cpp) | Shared ownership / `use_count` |
 | [`demo_token_vs_handle`](../demos/demo_token_vs_handle.cpp) | Token vs handle pins / heap retire |
-| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly vs arena; deleter observes liveness |
+| [`demo_orderly_vs_arena`](../demos/demo_orderly_vs_arena.cpp) | Orderly **Pool** vs **Arena** dispose/reset (production peer sketch) |
 | [`demo_exception_array`](../demos/demo_exception_array.cpp) | Array factory strong guarantee |
 
 Vocabulary lock: [terminology-glossary.md](terminology-glossary.md).
+
+---
+
+## Pool vs Arena use cases
+
+**Pool** and **Arena** are both first-class, production-ready public types. They
+share slab storage underneath. They differ in **when the domain object may die
+relative to the allocations stored in it**. `Domain` is optional prose for “a
+Pool or an Arena”; callers construct **Pool** or **Arena**.
+
+### Two scopes
+
+Keep these lifetimes separate:
+
+- **Domain object scope** — the Pool or Arena itself: `Pool pool;`,
+  `std::unique_ptr<Pool>`, `Arena arena;`, `std::unique_ptr<Arena>`,
+  `PoolHandle::create()`.
+- **Allocation scope** — things stored *in* that domain:
+  `make_pool_unique<Type>`, `make_pool_shared<Type>`,
+  `make_arena_unique<Type>`, `make_arena_shared<Type>`, and containers.
+
+`Type` from `make_pool_unique<Type>` / `make_pool_shared<Type>` lives in the
+Pool’s slabs. The smart pointer that holds it is a separate handle. Same for
+`make_arena_unique<Type>` / `make_arena_shared<Type>`. Stack/scope versus heap
+below is about the **Pool or Arena object**, not about those allocation smart
+pointers.
+
+### Two primary use cases
+
+**Use Pool** when the allocation domain is a long-lived **namespace**:
+
+- Many independent allocate / free cycles over the life of a service, shard, or
+  component.
+- Allocated objects have real destructors, or you use STL containers
+  (`PoolAllocator`, Pool PMR).
+- Death order is orderly: destroy `make_pool_unique<Type>`,
+  `make_pool_shared<Type>`, and containers **first**, then destroy the Pool
+  object. A `weak_ptr` from `make_pool_shared` still holds the combined Pool
+  block until that weak pointer drops.
+
+**Use Arena** when the allocation domain is a **phase**:
+
+- A request, job, connection, or other bounded unit of work allocates freely
+  while the phase runs.
+- You want one bulk reclaim (`dispose` / `reset` / `~Arena`) at the end of the
+  phase.
+- Quiesce every Arena call that touches `engine_` before
+  `dispose` / `reset` / `~Arena`: allocate, free (`deallocate` /
+  `try_deallocate`), factories, live-handle destruction, `trim()`,
+  `stats()`, `live_allocation_count()`, `isThreadSafe()`, and
+  `lockPolicyName()`. Leftover `make_arena_unique<Type>` /
+  `make_arena_shared<Type>` results may still exist after that quiescent
+  phase end; their deleters no-op and skip `~T()`. Concurrent leftover
+  handle drop during phase end is undefined. `make_arena_shared` payloads
+  derived from `std::enable_shared_from_this` must be destroyed while the
+  Arena is still live. Prefer orderly teardown on Arena while it is still
+  alive when destructors must run.
+
+### Two primary sub-use-cases: stack/scope vs heap
+
+After you pick Pool or Arena, pick **where the Pool or Arena object lives**.
+
+| | **Stack / scope** | **Heap** |
+|--|-------------------|----------|
+| **Pool** | `Pool pool;` in a function, handler, or member. Scope exit (or the enclosing object’s destructor) runs `~Pool` after `make_pool_unique<Type>` / `make_pool_shared<Type>` results and other Pool allocations are gone. | `PoolHandle::create()` when the Pool object must outlive any one stack frame. The heap Pool retires when the last handle drops **and** live allocations are zero. `std::unique_ptr<Pool>` / `new Pool` is also heap storage for the Pool object; the caller still destroys that Pool. |
+| **Arena** | `Arena arena;` in a function or phase scope. Quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then `~Arena`, `dispose`, or `reset`. Leftover `make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that quiescent phase end; destroying those handles is rescued, using the objects is not. Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live. | `std::unique_ptr<Arena>`, a heap member, or `new Arena` when the Arena object lives outside one stack frame. The caller still quiesces, then disposes or destroys the Arena object. |
+
+Stack/scope is the default whenever a C++ scope already matches the **domain
+object** lifetime. Heap is for sharing the Pool or Arena object across calls,
+threads, or holders whose lifetime is not a single stack frame.
+
+API: [API.md — Lifetime models](API.md#lifetime-models).  
+README: [Pool or Arena?](../README.md#pool-or-arena).
 
 ---
 
@@ -122,16 +198,22 @@ The pool idea stands on its own.
 
 ### Why pools show up in servers
 
-**Disposable lifetime (arena / region style).**  
-Create a pool for a request, a connection, or a job; allocate freely while that
-unit of work runs; destroy the pool and reclaim everything without chasing each
+**Disposable lifetime (dispose / region style).**  
+Create an **Arena** for a request, a connection, or a job; allocate freely while
+that unit of work runs; dispose and reclaim everything without chasing each
 pointer. Apache’s APR pools popularized this model for decades: pools nested by
 lifetime, cleared or destroyed when the request or process phase ended. The win
 is operational — bulk reclaim and fewer leaked “forgot to free” paths — not
-necessarily faster individual `malloc`s. In this library that is the **arena**
-path: `~Pool` frees slabs while `unique_pool_ptr` deleters no-op (and skip
-`~T()`). Prefer **orderly** teardown (destroy smart pointers first) whenever
-objects need real destructors.
+necessarily faster individual `malloc`s. In this library that is **`Arena`**:
+after callers quiesce every Arena call that touches `engine_`:
+allocate, free (`deallocate` / `try_deallocate`), factories, live-handle
+destruction, `trim()`, `stats()`, `live_allocation_count()`,
+`isThreadSafe()`, and `lockPolicyName()`, `dispose` / `~Arena` frees slabs
+while leftover `ArenaDeleter`s no-op (and skip `~T()`). Concurrent leftover
+drop during phase end is undefined.
+Prefer **orderly** teardown (destroy smart pointers first) whenever objects need
+real destructors — on Arena while alive, or on **Pool** for long-lived
+namespaces.
 
 **Isolation.**  
 Separate pools keep one subsystem’s memory (and failures) from silently sharing
@@ -235,15 +317,19 @@ API: [API.md — Slab & SlabProxy](API.md#slab--slabproxy).
 
 ```mermaid
 flowchart TB
-  Pool["Pool — lifetime / routing / isolation"]
+  Pool["Pool — long-lived / orderly"]
+  Arena["Arena — dispose / reset"]
+  Engine["DomainEngine — shared impl"]
   Slab["Slab&lt;Alignment, Lock&gt; — size-class engine"]
-  Proxy["SlabProxy — oversized new[] / delete[]"]
+  Proxy["SlabProxy — Pool overflow only"]
   Block["Block — mapped chunk + freemap"]
   Slot["Slot — fixed cell / slot base"]
   User["user pointer = slot base + header"]
 
-  Pool --> Slab
-  Pool --> Proxy
+  Pool --> Engine
+  Arena --> Engine
+  Engine --> Slab
+  Pool -.-> Proxy
   Slab --> Block
   Block --> Slot
   Slot --> User
@@ -251,27 +337,34 @@ flowchart TB
 
 ```text
   Item (allocateItem) = backend allocation at the slab layer (= slot base for Slab).
-  User pointer (Pool::allocate) = slot base + header.
+  User pointer (Pool::allocate / Arena::allocate) = slot base + header.
+  Arena: size-class Slabs only (no SlabProxy). Pool: Slabs + SlabProxy overflow.
 ```
 
 | Concept | Role here |
 |---------|-----------|
-| **`Pool`** | Public facade: lock-free routing by footprint + alignment, write/validate the allocation header (including routing hints), own the eager set of Slabs, provide `trim` / accounting |
+| **`Pool`** | First-class public API: long-lived namespaces; lock-free routing, headers, `trim` / accounting; **orderly** teardown (`make_pool_unique<Type>` / `make_pool_shared<Type>` results, leftover `weak_ptr`s, and containers die before the Pool object); **includes `SlabProxy`** for oversized |
+| **`Arena`** | First-class public API: size-class ladder only; quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then **`dispose` / `reset` / `~Arena`** with `ArenaDeleter` no-op after that phase end; concurrent leftover drop during phase end is undefined; oversized throws |
+| **`DomainEngine`** | Shared `impl/` under both (ladders, registries, header glue) — not a public product type; Proxy optional per façade |
 | **`Slab`** | Per–alignment-ladder size-class engine (`Slab<Alignment, Lock>`): runtime `elem_size`, sharded Blocks, freemaps, growth, reclaim |
 | **`Block`** | Single backing chunk: aligned raw memory (detached to `nullptr` when trimmed), generation tag, live count, freemap |
-| **`SlabProxy`** | Same *interface* as a size-class backend, different *strategy* (direct `new[]`/`delete[]`, no Block/Slot recycling) |
+| **`SlabProxy`** | Pool-only overflow backend (`new[]`/`delete[]`); **not** installed on Arena (delete cannot be guaranteed across dispose/reset) |
 
-Destroying a `Pool` destroys its slabs and drops that whole allocation domain.
-Using several `Pool` instances isolates domains (for example per shard). Speeding
-up alloc/free of 64-byte objects is primarily a **slab** concern; naming “the
-memory for this request handler” is primarily a **pool** concern.
+Disposing an `Arena` reclaims that whole allocation set. Destroying a `Pool`
+releases its retained Blocks once its owners are gone.
+Arena never routes oversized footprints to Proxy — those requests throw.
+Several `Pool` / `Arena` instances isolate namespaces (for example per shard).
+Speeding up alloc/free of 64-byte objects is primarily a **slab** concern;
+naming “the memory for this request handler” is primarily a **Pool or Arena**
+concern (pick by lifetime contract).
 
 The sections below (size classes, bitsets, address lookup) describe slab
-mechanics and how the pool *routes* into them — not a single blended “slab pool”
-abstraction.
+mechanics and how Pool/Arena *route* into them — not a single blended
+“slab pool” abstraction.
 
-**Takeaway:** Pool → Slab → Block → Slot is the locked stack; Item is the slab
-slot base, not the pointer callers free.
+**Takeaway:** Pool / Arena → Slab → Block → Slot is the locked stack
+(`DomainEngine` shared underneath); Item is the slab slot base, not the pointer
+callers free.
 
 ---
 
@@ -402,8 +495,8 @@ of alignment padding that would otherwise sit unused.
 This library packs **routing hints** into those padding bytes: the owning
 `Block`'s durable index (`block_index`), the `Slot` index (`slot_index`), and
 the `Block`'s `generation`. On free, instead of searching an ordered map of
-Block addresses and dividing by `ElemSize`, the `Slab` indexes directly into
-`blocks_[block_index]` and verifies `generation` and
+Block addresses and dividing by `ElemSize`, the `Slab` decodes the Shard and
+local index, indexes directly into `shard.blocks_[local_idx]`, and verifies `generation` and
 `item == blk.slotAddress(slot_index)` in **O(1)**.
 
 Requests with `align ≤ 8` keep an 8-byte **compact** header that still carries
@@ -468,17 +561,18 @@ OS allocators, databases).
 
 ### Growth and reclaim
 
-When every Block for a class is full, that **Slab** allocates another **Block**.
+When every Block in the target Shard of a class is full, that **Slab**
+allocates another **Block** in that Shard (subject to the class-wide cap).
 When a Block becomes completely empty, the Slab **keeps it mapped by default**
 (monotonic growth):
 
 - Pros: alloc/free avoid mmap/munmap thrash; the next burst is warm  
 - Cons: RSS stays at the high-water mark until you ask to shrink  
 
-Reclaim is exposed on the **Pool** as `Pool::trim()`, which synchronously asks
-each size-class Slab to drop empty `Block` backing buffers — a pool-level
+Reclaim is exposed as `Pool::trim()` and `Arena::trim()`, which synchronously
+ask each size-class Slab to drop empty `Block` backing buffers — a domain-level
 policy knob over slab-level storage, with **no background cleanup thread**.
-Large (`SlabProxy`) allocations already return memory on each free.
+Large (`SlabProxy`, Pool only) allocations already return memory on each free.
 
 ### Durable Block indices, trimmed shells, and ABA generations
 
@@ -487,7 +581,7 @@ renumber surviving Blocks when `trim()` reclaims an empty Block (the classic
 "swap-with-last" vector trick would silently invalidate every `block_index`
 stored in live headers of the moved Block).
 
-Instead, each `Block` lives at a **durable index** in `Slab::blocks_`:
+Instead, each `Block` lives at a **durable index** in its Shard's `blocks_` table:
 
 - **Trim detaches the buffer, not live indices:** `reclaimEmptyBlocks` scans
   empty Blocks high-to-low, frees each large aligned backing chunk (≥8 KiB)
@@ -495,7 +589,7 @@ Instead, each `Block` lives at a **durable index** in `Slab::blocks_`:
   `blocks_` (plus best-effort `shrink_to_fit` after large spikes) — never during
   ordinary `deallocate`. Any interior trimmed shell below a still-live
   higher-index Block stays as a tiny empty shell (`buffer_ == nullptr`,
-  ~24–80 B) for O(1) reuse on the next growth. Surviving live Blocks never move
+  ~32–88 B) for O(1) reuse on the next growth. Surviving live Blocks never move
   indices.
 - **Why a generation counter is still needed (ABA):** when a trimmed shell at
   index `k` is later refilled with a brand-new backing buffer, a stale or forged
@@ -544,9 +638,13 @@ Notice the security / safety principle on *both* paths: **hints are verified,
 never blindly trusted.** On the indexed path, `Slab` checks shard/block bounds,
 live state, generation match, and exact address (`item == blk.slotAddress(slot_index)`) in
 O(1) — zero tree traversal and zero integer division. On the unhinted fallback,
-`findBlockForSlot` checks interval containment and exact slot alignment. In both
-cases, interior frees (`p + 1`) and stale pointers fail loudly instead of
-flipping a neighboring object’s freemap bit.
+`findBlockForSlotInShardLocked` checks interval containment and exact slot alignment. In both
+cases, interior frees (`p + 1`) and hints from an earlier Block generation
+fail loudly instead of flipping a neighboring object’s freemap bit. These are
+best-effort misuse checks on size-class Slots. If a freed Slot has already
+been reused, a stale free of the old pointer releases the new owner’s Slot.
+A pointer from outside the library can fault when its header is read, and
+`SlabProxy` verifies no hints.
 
 **Teaching angle:** combining a **fast verified hint** (hot path) with a
 **general interval structure** (cold fallback) is a recurring systems design
@@ -554,8 +652,8 @@ trade-off: get O(1) speed in the common case without losing full validation or
 forcing every caller (such as 8-byte-aligned allocations) to pay a bigger
 header.
 
-**Takeaway:** hints accelerate free; verification keeps them from becoming a
-forgery attack surface.
+**Takeaway:** hints accelerate free, and verification catches many misuses
+early. Callers must still free only live pointers from the same domain.
 
 ---
 
@@ -571,8 +669,8 @@ central bottleneck when many threads allocate different sizes.
 This library avoids a Pool lock altogether:
 
 1. **Pool routing — lock-free:** every size-class `Slab` across alignment
-   classes 16, 32, 64, and 128 is installed eagerly in `Pool()` and never replaced
-   (cold classes simply start with zero mapped Blocks). `Pool::resolveSlab` only
+   classes 16, 32, 64, and 128 is installed eagerly when the `DomainEngine` is built and never replaced
+   (cold classes simply start with zero mapped Blocks). `DomainEngine::resolve_slab_by_index` only
    reads immutable pointers — **zero Pool lock** on allocate or free.
 2. **Per-Shard locks — fine-grained:** each `Slab` owns compile-time selectable
    `Lock`s (`mlvlib::SpinLock` by default, `std::mutex`, or zero-overhead
@@ -614,10 +712,10 @@ This project’s `SpinLock` escalates:
 1. **Test-and-test-and-set (TTAS)** — read until the lock *looks* free, then try
    to acquire. Blind test-and-set makes every waiter write the cache line;
    TTAS lets waiters mostly read (shared state) until a chance appears.  
-2. **Escalating backoff** — sleep a little longer after repeated failure so
-   threads do not stampede when the lock opens.  
-3. **Block** — `atomic_flag::wait` after enough failures, so prolonged contention
-   does not burn a core forever.  
+2. **Escalating backoff** — double the number of CPU pauses between attempts,
+   then yield once, so threads do not stampede when the lock opens.  
+3. **Block** — mark the three-state lock word (`std::atomic<std::uint32_t>`)
+   contended and `wait` on it, so prolonged contention does not burn a core.  
 
 **RAII:** prefer `std::scoped_lock` / `std::unique_lock` over bare `lock()` /
 `unlock()` so an exception cannot leave the lock held.
@@ -668,23 +766,33 @@ resource lifetime.
 
 | Helper | Role |
 |--------|------|
-| `make_pool_unique` | Exclusive ownership; `PoolDeleter` runs `~T()` and returns memory (or no-ops if the pool already died — arena) |
-| `make_pool_shared` | Shared ownership; pool object + heap CB via `PoolDeleter` |
-| `PoolAllocator<T>` | Lets STL containers (`vector`, maps’ nodes, etc.) draw from the pool (preferred type-based path) |
-| `PoolMemoryResource` | `std::pmr::memory_resource` adapter for polymorphic / composable PMR use (`pool_pmr.hpp`) |
-| `PoolHandle` | Optional heap domain pin; `create()` auto-retires the pool when handles and live allocs are both zero |
+| `make_pool_unique` / `make_pool_shared` | Exclusive / shared ownership on a **Pool**. Unique uses `PoolDeleter` (`~T` + freemap free). Shared uses `allocate_shared`: object and control block share one Pool block; a `weak_ptr` keeps that block until the last weak drops |
+| `make_arena_unique` / `make_arena_shared` | Exclusive / shared ownership on an **Arena**. Both use `ArenaDeleter`, which holds `ArenaLifetimeToken` (alive + epoch). Shared is split-block: the object lives in the Arena and the control block on the ordinary heap |
+| `PoolAllocator<T>` / `ArenaAllocator<T>` | Lets STL containers draw from a Pool or an Arena (preferred type-based path). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`; only `make_arena_unique` / `make_arena_shared` results get the leftover rescue |
+| `PoolMemoryResource` / `ArenaMemoryResource` | `std::pmr::memory_resource` adapters (`pool_pmr.hpp` / `arena_pmr.hpp`). Destroy containers on an Arena before `dispose` / `reset` / `~Arena`, as with `ArenaAllocator` |
+| `PoolHandle` | Optional heap Pool pin; `create()` auto-retires when handles and live allocs are both zero |
 
 Arrays destroy elements in **reverse** construction order — the same rule as
 stack arrays and `delete[]`, so dependents tear down safely.
 
-**Two teardown stories:** orderly (pointers first — primary, full RAII) vs
-arena (pool first — bulk reclaim; documented destructor-skip for
-`unique_pool_ptr`). Details:
-[IMPLEMENTATION.md — Pool lifetime](IMPLEMENTATION.md#pool-lifetime-controlblock--poolhandle).
-Side-by-side demo: [`demos/demo_orderly_vs_arena.cpp`](../demos/demo_orderly_vs_arena.cpp).
+**Two first-class teardown contracts** (both production-ready):
 
-**Takeaway:** pair every pool allocation with RAII; pick orderly vs arena
-deliberately — arena skips `~T()` on leftover `unique_pool_ptr`s by design.
+| Type | Contract |
+|------|----------|
+| **Pool** (long-lived) | **Orderly:** destroy smart pointers / containers first, then the Pool. A `make_pool_shared` `weak_ptr` still holds the combined block until it drops. |
+| **Arena** (dispose) | **`dispose` / `reset` / `~Arena`:** quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()`, then bulk reclaim. `reset` bumps the epoch, clears the freemaps, assigns new Block generations, and keeps the Blocks mapped for the next phase. Outstanding `ArenaDeleter`s **no-op** after that phase end (`!alive` or stale epoch → skip `~T` and free). Concurrent leftover drop during phase end is undefined. `enable_shared_from_this` payloads must die while the Arena is live; leftover handles of those types can leak the heap control block. |
+
+Details: [API.md — Lifetime models](API.md#lifetime-models),
+[terminology-glossary.md](terminology-glossary.md). `PoolDeleter` always runs
+`~T` and free; destroying a Pool object while `make_pool_unique<Type>` /
+`make_pool_shared<Type>` results (or leftover `weak_ptr`s) remain is misuse
+and undefined behavior. Dispose rescue lives only on Arena.
+
+**Takeaway:** pair every allocation with RAII; use **Pool** when the Pool object
+outlives `make_pool_unique<Type>` / `make_pool_shared<Type>` results, **Arena**
+when quick teardown-and-dispose (with leftover `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results) is the job. Both are valid production APIs
+and teaching surfaces.
 
 ### Finalization vs reclamation
 
@@ -692,25 +800,33 @@ It helps to name two distinct steps that `delete` usually bundles together:
 
 | Term | Meaning | In this library |
 |------|---------|-----------------|
-| **Finalization** | Run `~T()` (release non-memory resources, break invariants) | Orderly path: `PoolDeleter` always finalizes while the pool is alive |
-| **Reclamation** | Return or drop the underlying storage | Orderly: return the slot to a slab freemap. Arena: `~Pool` drops slabs in bulk |
+| **Finalization** | Run `~T()` (release non-memory resources, break invariants) | Orderly path: deleter finalizes while the Pool/Arena is alive |
+| **Reclamation** | Return or drop the underlying storage | Orderly: return the slot to a freemap. Dispose: `~Arena` / `dispose` drops engine slabs in bulk. Reset: `Arena::reset` frees every Slot in bulk and keeps the Blocks mapped |
 
 **Orderly teardown** does both, in the usual C++ order: finalize then reclaim,
 per object, under smart-pointer / container lifetime.
 
-**Arena teardown** (`~Pool` while `unique_pool_ptr` / `make_pool_shared` owners
-may still exist) **skips finalization and per-object reclaim** in `PoolDeleter`
-when the control block is already `!alive`, then reclaims storage by destroying
-slabs. That matches deferred-reclamation thinking: reclaim a whole domain at a
-chosen moment. It is safe for byte buffers and **trivially destructible**
-payloads; for types with meaningful destructors, prefer orderly teardown (or
-accept that `~T()` will not run). Do not rely on one arena-reclaimed object
-observing another during skipped finalization - there is no destruction order.
+**Arena dispose** (`dispose` / `~Arena` while `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results may still exist) **skips finalization and per-object
+reclaim** in `ArenaDeleter` when the token is already dead or epoch-stale, then
+reclaims storage by destroying the engine. Safe for byte buffers and **trivially
+destructible** payloads; for types with meaningful destructors, prefer orderly
+free inside the phase (or accept that `~T()` will not run). Do not rely on one
+disposed object observing another during skipped finalization — there is no
+destruction order.
 
-`PoolDeleter` is **stateful** (it holds a `PoolLifetimeToken`). Empty / EBO-friendly
-deleters are preferable when size matters, but the token is required so arena
-`~Pool` can be observed safely without parking the control block in the slab.
-That size cost is intentional.
+`ArenaDeleter` is **stateful** (it holds an `ArenaLifetimeToken`). That pin cost sits
+only on Arena — the product place where dispose while `make_arena_unique<Type>` /
+`make_arena_shared<Type>` results still exist is supported. Callers must
+quiesce every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` before phase
+end. Destroying leftover handles after that quiescent phase end is rescued;
+concurrent leftover drop during phase end is undefined. Using the objects
+after dispose is invalid. `make_arena_shared` payloads derived from
+`std::enable_shared_from_this` must be destroyed while the Arena is still
+live: skip-`~T` leaves the internal `weak_ptr` alive, so leftover handles of
+those types can leak the heap control block. See also
+[allocator-comparison-matrix.md — post-destroy smart pointers](allocator-comparison-matrix.md#smart-pointers-outlive-domain-dispose)
+and [L04b](learning/L04b-post-destroy-arena-owners.md).
 
 ### Destroying delete (future, type-local)
 
@@ -719,18 +835,17 @@ full knowledge of `T`, so one function can finalize and reclaim together.
 That can be attractive for **type-specific** pools (custom `new`/`delete` on a
 `final` class, Roy Ch.7 theme).
 
-This library’s default path stays **generic**: `make_pool_unique` /
-`make_pool_shared` + `PoolDeleter` work for any `T` under the pool’s alignment
-cap and remain arena-observable via `PoolLifetimeToken`. Replacing that with
-destroying delete is an explicit **non-goal** for the generic pool; it remains
-a possible future for a narrowly typed facade, not for `Pool` itself.
+This library’s default path stays **generic**: `make_pool_*` / `make_arena_*`
+work for any `T` under the Pool/Arena alignment cap. Arena dispose observability
+uses `ArenaLifetimeToken`. Replacing factories with destroying delete is an
+explicit **non-goal** for the generic Pool / Arena APIs.
 Details: [IMPLEMENTATION.md — Smart pointers](IMPLEMENTATION.md#smart-pointers-design).
 
 ### Exception safety (the strong guarantee)
 
 When constructing an array of `N` elements, if element *k* throws:
 
-1. Destroy elements `k-1 … 0`  
+1. Destroy the elements already built (`make_pool_unique` and the Arena factories go in reverse, `k-1 … 0`; `make_pool_shared` leaves the order to `std::allocate_shared`)  
 2. Return the block to the pool  
 3. Propagate the exception  
 
@@ -767,7 +882,7 @@ An intrusive **liveness** helper (inspired by `shared_ptr` / `weak_ptr`):
 
 | Piece | Role |
 |-------|------|
-| **Owner** reference | Held by the live object (or copies that share ownership semantics) |
+| **Owner** reference | Held by the live object. An owner copy gets its own control block and tracks only the new object |
 | **`getObserver()`** | Hands out a **weak** view that does *not* keep the object alive |
 | **`isAlive()`** | Asks: “is there still an owner ref?” via atomic counts |
 
@@ -778,6 +893,11 @@ Compare patterns:
 | Model | Shared ownership | Intrusive weak-from-`this` | Intrusive weak **liveness** |
 | Upgrade to own | `weak_ptr::lock()` | Via existing `shared_ptr` world | Not a strong pin — by design |
 | Typical fit | Share ownership for real | Already using `shared_ptr` | Check liveness without full sharing |
+
+On Arena, `make_arena_shared` of a type derived from
+`std::enable_shared_from_this` stores that intrusive `weak_ptr` in Arena
+storage. Destroy those payloads while the Arena is still live, before
+`dispose`, `reset`, or `~Arena`.
 
 ### Same-thread / single-strand vs cross-thread
 
@@ -800,8 +920,9 @@ This is the same rule as any shared mutable object — not a gap in `isAlive()`.
 
 ### Teaching pitfalls
 
-1. **Capturing an owner copy in the callback** — that keeps the object alive
-   accidentally; use `getObserver()`.  
+1. **Capturing a copy in the callback** — an owner copy tracks only that
+   copy’s lifetime, and the public copy constructor makes an observer. Neither
+   keeps the original alive. Use `getObserver()` to be explicit.  
 2. **Treating `isAlive()` as a pin** — it answers liveness; it does not extend
    lifetime.  
 3. **Skipping the check** — any deferred callback can UAF.  
@@ -820,7 +941,7 @@ API contracts and snippets: [mlvlib API — LifetimeObserver](../mlvlib/docs/API
 A typical service-shaped use of the library:
 
 ```text
-Pool                         ← your disposable / isolatable allocation domain
+Pool                         ← your long-lived, isolatable allocation domain
   ├── routes to Slab<…>      ← fixed-size slot recycling per class
   ├── routes to SlabProxy    ← oversized system allocations
   └── make_pool_* / PoolAllocator  ← typed RAII on top of the pool
@@ -836,7 +957,7 @@ profile **slabs** for size-class recycling behavior.
 
 | Demo / test | Concepts |
 |-------------|----------|
-| `demo_spalloc_shared_ptr` | Pool as domain + shared ownership + STL allocator |
+| `demo_spalloc_shared_ptr` | Pool as domain + shared ownership + `shared_ptr`s held in a container |
 | `demo_pool_pmr` | `PoolMemoryResource` + `pmr::vector`, vs `PoolAllocator`, tracing decorator |
 | mlvlib `demo_lifetime_observer` | Single-strand vs cross-thread liveness |
 | `make test` | Slab growth/trim, pool routing/alignment, threads, locks |
@@ -895,19 +1016,23 @@ that meets the workload; re-check after compiler or standard-library upgrades.
 
 ### When to use what
 
+Start with [Pool vs Arena use cases](#pool-vs-arena-use-cases): pick **Pool** or
+**Arena**, then stack/scope or heap.
+
 | Need | Prefer | Why |
 |------|--------|-----|
 | General-purpose alloc/free; no special lifetime story | `new` / `delete`, `std::allocator`, containers as usual | Highly tuned; zero maintenance in *your* code |
 | STL containers with a shared runtime resource; stack buffers; easy composition | `std::pmr` (`monotonic_buffer_resource`, `synchronized_pool_resource` / `unsynchronized_pool_resource`, custom `memory_resource`) | Value-based allocators; virtual dispatch is usually cheap vs allocation itself |
-| Concurrent service churn across many sizes; shardable domains; RAII / STL on a pool; optional arena bulk reclaim | **`spallocator::Pool`** (this library) | Size-class recycling slabs + large fallback + smart pointers / `PoolAllocator` |
-| Bounded phase (request / scene / level); allocate forward; almost no individual free; reclaim everything at end | **Arena `~Pool`** (shipped bulk reclaim); dedicated bump facility **deferred** | Bump placement (cursor, no reuse) is not slab recycling - they only share buffer-growth / domain-destroy. Use orderly teardown when `~T()` must run; see backlog if a true bump peer is revived |
+| Long-lived namespace(s); concurrent churn; size-class recycle; RAII / STL; **`make_pool_unique<Type>` / `make_pool_shared<Type>` results die before the Pool object** | **`spallocator::Pool`** — stack/scope `Pool pool;`, or heap `PoolHandle::create()` / `unique_ptr<Pool>` | Size-class slabs + large fallback + `make_pool_*` / `PoolAllocator` |
+| Phase / scratch; allocate then **dispose** after quiescing every Arena call that touches `engine_`: allocate, free (`deallocate` / `try_deallocate`), factories, live-handle destruction, `trim()`, `stats()`, `live_allocation_count()`, `isThreadSafe()`, and `lockPolicyName()` (`make_arena_unique<Type>` / `make_arena_shared<Type>` results may still exist after that phase end; handle destruction is rescued); concurrent leftover drop during phase end is undefined; `enable_shared_from_this` payloads must die while the Arena is live; freemap free OK while alive; **size-class only** | **`spallocator::Arena`** — stack/scope `Arena arena;`, or heap `unique_ptr<Arena>` | Same slab engine **without Proxy**; `dispose` / `reset`+epoch + `ArenaDeleter` no-op; oversized → use **Pool** |
+| Bounded phase; allocate forward; almost no individual free; visit-order pack | **BumpArena** (**deferred**) | Monotonic cursor — not this slab-backed Arena. Prefer Arena (above) when size-class recycle + dispose rescue matter |
 
 If profiling cannot show a win over the standard library (or over `std::pmr`
 pool resources) for your sizes and thread model, stay with the standard tools.
 
 For a side-by-side landscape (libc / jemalloc / mimalloc / snmalloc / bump
-arenas and peers vs this Pool/Slab domain), see
-[allocator-comparison-matrix.md](allocator-comparison-matrix.md).
+regions vs Pool/Arena) — including how rare **post-destroy typed owners** are —
+see [allocator-comparison-matrix.md](allocator-comparison-matrix.md).
 
 ### How this library maps to common teaching patterns
 
@@ -917,10 +1042,10 @@ line up with - or deliberately differ from - this codebase:
 | Pattern (Roy) | Role | Here |
 |---------------|------|------|
 | **Chunked pool** (`ChunkSizedAllocator`-style size categories, smallest fit, overflow path) | Academic multi-size pool | Production analogue: size-class `Slab`s + `SlabProxy`, with **reuse**, growth, headers, and `trim` |
-| **Size-based bump arena** (sequential allocate, empty individual free, destroy domain to reclaim) | Scene / level / bounded N | Closest shipped: arena `~Pool` bulk reclaim. Dedicated bump **deferred** (peer domain later, not a Pool façade / dual-mode `Slab`) - this `Pool` still classifies and recycles on the hot path |
-| **Deferred reclamation** | Finalize and/or reclaim a group at a chosen moment | Arena path: skip per-object finalization in `PoolDeleter` when `!alive`, reclaim storage with the pool. Prefer orderly teardown when `~T()` must run |
-| **Traditional (type-based) allocator** | Compile-time allocator in the container type | `PoolAllocator<T>` (POCCA/POCMA/POCS false; equality by control block) |
-| **PMR (`memory_resource`)** | Runtime resource pointer; easy to compose | `PoolMemoryResource` in `pool_pmr.hpp` (additive include). Prefer `PoolAllocator<T>` when the type can bake the allocator in (no virtual dispatch) |
+| **Size-based bump arena** (sequential allocate, empty individual free, destroy domain to reclaim) | Scene / level / bounded N | Closest shipped: **`Arena`** `dispose` / `~Arena` bulk reclaim (still size-class recycle while alive). Dedicated bump **deferred** (peer type later, not a Pool/Arena mode or dual-mode `Slab`) |
+| **Deferred reclamation** | Finalize and/or reclaim a group at a chosen moment | **`Arena`**: skip per-object finalization in `ArenaDeleter` when `!alive` / epoch-stale; reclaim with dispose. Prefer orderly teardown when `~T()` must run |
+| **Traditional (type-based) allocator** | Compile-time allocator in the container type | `PoolAllocator<T>` / `ArenaAllocator<T>` (POCCA/POCMA/POCS false) |
+| **PMR (`memory_resource`)** | Runtime resource pointer; easy to compose | `PoolMemoryResource` in `pool_pmr.hpp` and `ArenaMemoryResource` in `arena_pmr.hpp` (additive includes). Prefer the typed allocator when the type can bake it in (no virtual dispatch) |
 
 **Alignment note:** Roy's academic chunked example often rounds categories to
 powers of two so contiguous slots stay aligned. This library instead uses
@@ -943,17 +1068,17 @@ More design detail:
 
 ## Terminology
 
-Locked stack: **Pool** → **Slab** (size-class engine) → **Block** (mapped chunk)
+Locked stack: **Pool / Arena** → **Slab** (size-class engine) → **Block** (mapped chunk)
 → **Slot**. **Item** = external/backend allocation name (`allocateItem`); for a
-`Slab` that Item is a **slot base**. Lifetime: `PoolLifetimeToken`;
-`PoolControlBlock` kept. Full glossary:
+`Slab` that Item is a **slot base**. Lifetime: `PoolLifetimeToken` /
+`ArenaLifetimeToken`; `PoolControlBlock` / `ArenaControlBlock` kept. Full glossary:
 [terminology-glossary.md](terminology-glossary.md).
 
 ---
 
 ## Further reading
 
-- [learning/](learning/) — short ownership path (L01–L05) with diagrams  
+- [learning/](learning/) — short ownership path (L01–L05, including L04a and L04b) with diagrams  
 - [terminology-glossary.md](terminology-glossary.md) — locked Pool / Slab / Block / Slot vocabulary  
 - [allocator-comparison-matrix.md](allocator-comparison-matrix.md) — GP heaps / bump arenas vs Pool/Slab domain (research note)  
 - Patrice Roy - *C++ Memory Management* (Packt, 2025), especially Ch. 10

@@ -36,10 +36,15 @@ Knobs can raise the prealloc ceiling; the teaching default does not.
 Request align **4/8 → class 16** keeps the header + user-pointer contract simple.
 It is intentional policy, not a missing 8-byte ladder.
 
+Raw `Pool::allocate` / `Arena::allocate` still require a power of two in
+`[4, 128]`. Typed spallocator factories and the Pool/Arena STL adapters raise
+`alignof(T)` of 1 or 2 (for example `char`) to `kMinAlignment` so those
+payloads can live in the same size-class engine.
+
 ## History / path chosen
 
 On the align-128 ladder we tried a denser packed tag encoding. **A/B and
-micro-perf** on free, plus **hot-path complexity**, favored the unlocked scheme
+micro-perf** on free, plus **hot-path complexity**, favored the unpacked scheme
 already used for the other classes (unpacked widths + one sentinel) over the
 packed variant. The packed encoding was dropped; class 128 kept the same header
 family as its peers, still without default first-Block prealloc.

@@ -15,14 +15,15 @@ Vocabulary **spallocator** uses today:
 
 ## How free slots are tracked
 
-Each Block carries a **`SlotFreemap`**: one bit per Slot (free or in use). A
-per-shard **`DynBitset`** answers the coarse question “does this Block still
-have any free Slot?” before a fine search inside a candidate.
+Each Block carries a **`SlotFreemap`**: one bit per Slot (free or in use). The
+common path checks the current Block directly. Only when that Block is full
+does a per-shard **`DynBitset`** answer the coarse question “which Block still
+has a free Slot?” before a fine search inside a candidate.
 
 Finding a free Slot resumes near the last allocation (**next-fit**) and scans
 freemap words with **count trailing zeros (CTZ)** — a cheap hardware/bit
-operation that locates the next clear bit in a word. Bits are tiny: a 4 KiB
-Block of 16-byte Slots needs ~32 bytes of freemap, not a pointer per free Slot.
+operation that locates the next clear bit in a word. Bits are tiny: the default 8 KiB
+Block of 16-byte Slots needs ~64 bytes of freemap, not a pointer per free Slot.
 
 ## Free already knows where it came from
 
